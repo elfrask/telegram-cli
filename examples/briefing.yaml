@@ -1,0 +1,49 @@
+# Formulario de ejemplo: briefing de un proyecto nuevo.
+# Uso:  tgc form --file examples/briefing.yaml --json
+name: briefing
+title: "📋 Briefing del proyecto"
+timeout: 1200
+allow_back: true
+allow_cancel: true
+summary: true
+
+questions:
+  - id: proyecto
+    text: "¿Cómo se llama el proyecto?"
+    type: text
+    required: true
+    validate: "^[a-zA-Z0-9][a-zA-Z0-9 _-]{2,39}$"
+    placeholder: "mi-proyecto"
+    help: "De 3 a 40 caracteres: letras, números, guiones y espacios."
+
+  - id: entorno
+    text: "¿Dónde se despliega primero?"
+    type: choice
+    options:
+      - label: Dev
+        value: dev
+        emoji: 🧪
+      - label: Staging
+        value: staging
+        emoji: 🧷
+      - label: Producción
+        value: production
+        emoji: 🔥
+    default: dev
+
+  - id: presupuesto
+    text: "¿Presupuesto mensual en euros?"
+    type: number
+    required: true
+    validate: "^[0-9]{1,6}(\\.[0-9]{1,2})?$"
+
+  - id: alertas
+    text: "¿Quieres alertas en Telegram?"
+    type: confirm
+    default: "si"
+
+  - id: notas
+    text: "Notas adicionales (opcional)"
+    type: text
+    required: false
+    default: ""

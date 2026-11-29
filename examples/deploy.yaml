@@ -1,0 +1,83 @@
+# Menú encadenado de ejemplo: panel de despliegue.
+# Uso:  tgc menu --file examples/deploy.yaml --json
+name: deploy
+title: Panel de despliegue
+start: main
+allow_back: true
+allow_cancel: true
+timeout: 900
+
+nodes:
+  main:
+    text: |
+      *🚀 Panel de despliegue*
+
+      ¿Qué quieres hacer?
+    options:
+      - label: Desplegar
+        value: deploy
+        emoji: 🚀
+      - label: Ver estado
+        value: status
+        emoji: 📊
+      - label: Cancelar
+        value: cancel
+        emoji: ✖
+    next:
+      deploy: confirm
+      status: status_info
+      cancel: cancelled
+
+  confirm:
+    text: |
+      *⚠️ Confirmación*
+
+      ¿Seguro que quieres desplegar a *producción*?
+    options:
+      - label: Sí, desplegar
+        value: yes
+        emoji: ✅
+      - label: No, volver
+        value: no
+        emoji: ↩️
+    next:
+      yes: environment
+      no: main
+
+  environment:
+    text: "¿A qué entorno?"
+    options:
+      - label: Staging
+        value: staging
+        emoji: 🧪
+      - label: Producción
+        value: production
+        emoji: 🔥
+    next:
+      staging: done_staging
+      production: done_production
+
+  status_info:
+    text: |
+      *📊 Estado actual*
+      • última versión: `v1.4.2`
+      • uptime: 3d 4h
+      • errores 24h: 2
+    options:
+      - label: Volver
+        value: back
+        emoji: ↩️
+    next:
+      back: main
+
+  done_staging:
+    text: "✅ Despliegue a *staging* registrado. Te aviso cuando termine."
+    terminal: true
+
+  done_production:
+    text: "✅ Despliegue a *producción* registrado. Ejecutando migraciones…"
+    terminal: true
+
+  cancelled:
+    text: "✖ Operación cancelada."
+    terminal: true

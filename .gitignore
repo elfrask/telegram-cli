@@ -1,0 +1,26 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+.eggs/
+.devlibs/
+.tmp/
+.scratch/
+.venv/
+venv/
+
+# Entorno local de telegram-cli (nunca commitear tokens)
+.telegram-cli/
+.telegram_cli/
+*.log
+
+# Entregables de demo generados
+demo-out/
+tests/tmp/

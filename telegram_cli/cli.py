@@ -1,0 +1,3444 @@
+"""Superficie de línea de comandos ``tgc``.
+
+Convierte a un agente de IA en un bot de Telegram: envia mensajes, archivos,
+fotos y videos; pregunta y espera la respuesta; ejecuta menus encadenados y
+formularios; notifica el fin de una tarea; consulta el inbox; y vincula el bot
+una sola vez por token, QR, LAN o codigo.
+
+Reglas de la superficie (ver ``docs/INTERFACES.md`` §12):
+
+* ``--json`` (o ``TGC_JSON=1``) escribe **solo** el JSON de resultado en stdout;
+  los mensajes humanos y el progreso van a stderr.
+* Sin ``--json`` el resultado principal tambien va a stdout (los agentes leen
+  stdout), en espanol y con colores ANSI solo si stdout es TTY.
+* Los exit codes son los de :mod:`telegram_cli.protocol` (``EXIT_*``).
+* Ningun comando imprime el token; ``doctor`` lo muestra redactado.
+* Este modulo no tiene efectos colaterales al importarse: los modulos internos
+  se importan dentro de cada comando.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import getpass
+import importlib
+import importlib.resources
+import inspect
+import json
+import os
+import platform
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from .protocol import (
+    API_BASE_DEFAULT,
+    DEFAULT_ASK_TIMEOUT,
+    DEFAULT_FORM_TIMEOUT,
+    DEFAULT_LINK_TIMEOUT,
+    DEFAULT_MENU_TIMEOUT,
+    ENV_API_BASE,
+    ENV_HOME,
+    ENV_JSON,
+    ENV_LOCALE,
+    EXIT_CODES,
+    EXIT_CONFLICT,
+    EXIT_DAEMON,
+    EXIT_DENIED,
+    EXIT_ERROR,
+    EXIT_NOT_LINKED,
+    EXIT_OK,
+    EXIT_QR,
+    EXIT_TELEGRAM,
+    EXIT_TIMEOUT,
+    EXIT_USAGE,
+    AskOption,
+    AskResult,
+    FormResult,
+    MenuResult,
+    Op,
+    VERSION,
+    from_dict,
+)
+
+__all__ = ["main", "build_parser", "VERSION"]
+
+APP_NAME = "tgc"
+
+_TRUTHY = {"1", "true", "yes", "y", "on", "si", "sí", "enable", "enabled"}
+_FALSY = {"0", "false", "no", "n", "off", "", "disable", "disabled"}
+
+_ANSI: dict[str, str] = {
+    "reset": "\x1b[0m",
+    "bold": "\x1b[1m",
+    "dim": "\x1b[2m",
+    "red": "\x1b[31m",
+    "green": "\x1b[32m",
+    "yellow": "\x1b[33m",
+    "blue": "\x1b[34m",
+    "magenta": "\x1b[35m",
+    "cyan": "\x1b[36m",
+    "grey": "\x1b[90m",
+}
+
+_NOTIFY_TITLES: dict[str, dict[str, str]] = {
+    "es": {
+        "done": "Tarea completada",
+        "error": "Error",
+        "info": "Información",
+        "progress": "En progreso",
+    },
+    "en": {
+        "done": "Task completed",
+        "error": "Error",
+        "info": "Information",
+        "progress": "In progress",
+    },
+}
+
+_DEFAULT_BOT_COMMANDS: dict[str, list[dict[str, str]]] = {
+    "es": [
+        {"command": "start", "description": "Iniciar y ver el estado del bot"},
+        {"command": "help", "description": "Ayuda y comandos disponibles"},
+        {"command": "status", "description": "Estado de la vinculacion y del daemon"},
+        {"command": "cancel", "description": "Cancelar la pregunta o menu pendiente"},
+    ],
+    "en": [
+        {"command": "start", "description": "Start and see the bot status"},
+        {"command": "help", "description": "Help and available commands"},
+        {"command": "status", "description": "Link and daemon status"},
+        {"command": "cancel", "description": "Cancel the pending question or menu"},
+    ],
+}
+
+_DESCRIPTION = (
+    "tgc convierte a un agente en un bot de Telegram: envia mensajes, archivos,\n"
+    "preguntas que esperan respuesta, menus encadenados, formularios y\n"
+    "notificaciones. Vinculacion unica por token, QR, LAN o codigo."
+)
+
+_EPILOG = """\
+ejemplos:
+  tgc link                                             vincula el bot (token oculto)
+  tgc notify done "Migracion completada" --duration 312
+  tgc ask "¿Despliego a produccion?" --option si --option no --timeout 600
+  tgc send "Informe semanal" --file reporte.pdf --format markdown
+  tgc menu --file deploy.json --json
+  tgc capabilities --json                              catalogo para agentes
+
+salida:
+  Con --json (o TGC_JSON=1) stdout lleva SOLO el JSON de resultado y los
+  mensajes humanos van a stderr. Codigos de salida: 0 ok, 1 error, 2 uso,
+  3 timeout, 4 no vinculado, 5 daemon, 6 denegado, 7 Telegram, 8 QR, 9 conflicto.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Errores controlados
+# ---------------------------------------------------------------------------
+class UsageError(Exception):
+    """Argumentos invalidos (exit code 2)."""
+
+
+class CliError(Exception):
+    """Error controlado con codigo estable y exit code propio."""
+
+    def __init__(self, code: str, message: str, exit_code: int = EXIT_ERROR) -> None:
+        super().__init__(message)
+        self.code = str(code or "error")
+        self.message = str(message)
+        self.exit_code = int(exit_code)
+
+
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser que no mata el proceso: los errores se capturan arriba."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise UsageError(message)
+
+
+# ---------------------------------------------------------------------------
+# E/S tolerante a consolas cp1252
+# ---------------------------------------------------------------------------
+def _reconfigure_stdio() -> None:
+    """Fuerza UTF-8 tolerante en stdin/stdout/stderr (Windows cp1252)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, OSError, ValueError, TypeError):
+            continue
+
+
+def _write(stream: Any, text: str | None) -> None:
+    """Escribe en ``stream`` sin lanzar ``UnicodeEncodeError`` ni BrokenPipe."""
+    if not text:
+        return
+    data = str(text)
+    try:
+        stream.write(data)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        try:
+            fallback = data.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except (LookupError, TypeError):
+            fallback = data.encode("ascii", errors="replace").decode("ascii")
+        try:
+            stream.write(fallback)
+        except (UnicodeEncodeError, OSError, ValueError):
+            return
+    except (BrokenPipeError, OSError, ValueError):
+        return
+    try:
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
+def _out(text: str | None = "") -> None:
+    _write(sys.stdout, text)
+
+
+def _err(text: str | None = "") -> None:
+    _write(sys.stderr, text)
+
+
+def _out_line(text: str = "") -> None:
+    _write(sys.stdout, text + "\n")
+
+
+def _err_line(text: str = "") -> None:
+    _write(sys.stderr, text + "\n")
+
+
+def _env_truthy(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY
+
+
+def _redact(text: Any) -> str:
+    """Enmascara tokens conocidos en textos de error (si crypto esta)."""
+    value = str(text)
+    try:
+        from .crypto import redact
+
+        result = redact(value)
+        return str(result) if result is not None else value
+    except Exception:
+        return value
+
+
+def _json_default(value: Any) -> Any:
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (set, frozenset, tuple)):
+        return list(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def _json_dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=_json_default)
+
+
+def _write_json(payload: Any) -> None:
+    _write(sys.stdout, _json_dumps(payload) + "\n")
+
+
+def _obj_dict(obj: Any) -> dict[str, Any]:
+    """Convierte un dataclass/dict/objeto en un dict JSON-serializable plano."""
+    if obj is None:
+        return {}
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        try:
+            result = to_dict()
+            if isinstance(result, Mapping):
+                return dict(result)
+        except Exception:
+            pass
+    try:
+        return dict(vars(obj))
+    except (TypeError, ValueError):
+        return {"value": obj}
+
+
+def _optional_module(name: str) -> Any:
+    try:
+        return importlib.import_module(f".{name}", __package__)
+    except Exception:
+        return None
+
+
+def _require_module(name: str) -> Any:
+    module = _optional_module(name)
+    if module is None:
+        raise CliError(
+            "internal",
+            f"El modulo interno '{name}' no esta disponible en esta instalacion. "
+            "Reinstala telegram-cli o revisa la instalacion del paquete.",
+            EXIT_ERROR,
+        )
+    return module
+
+
+# ---------------------------------------------------------------------------
+# Contexto de ejecucion
+# ---------------------------------------------------------------------------
+class _Ctx:
+    """Estado compartido por los handlers: argumentos, modo JSON y salida."""
+
+    def __init__(self, args: argparse.Namespace, *, json_mode: bool) -> None:
+        self.args = args
+        self.json_mode = bool(json_mode)
+        self.no_color = bool(getattr(args, "no_color", False))
+        self._paths: Any = None
+        self._settings: Any = None
+        self._colors_pref: bool | None = None
+        self._link_shown: dict[str, bool] = {}
+
+    # -- estado perezoso ---------------------------------------------------
+    @property
+    def paths(self) -> Any:
+        if self._paths is None:
+            config = _require_module("config")
+            try:
+                paths = config.Paths(getattr(self.args, "home", None))
+            except TypeError:
+                paths = config.Paths()
+            try:
+                paths.ensure()
+            except OSError as exc:
+                raise CliError(
+                    "home",
+                    f"No se pudo preparar el directorio de datos ({exc}).",
+                    EXIT_ERROR,
+                ) from exc
+            self._paths = paths
+        return self._paths
+
+    @property
+    def settings(self) -> Any:
+        if self._settings is None:
+            config = _require_module("config")
+            try:
+                settings = config.load_settings(self.paths)
+            except Exception as exc:  # config corrupta -> defaults, avisando
+                _err_line(f"Aviso: no se pudo leer la configuracion ({_redact(exc)}); uso valores por defecto.")
+                protocol = _require_module("protocol")
+                settings = protocol.Settings()
+            locale = getattr(self.args, "locale", None) or os.environ.get(ENV_LOCALE)
+            if locale:
+                try:
+                    settings.ui.locale = str(locale).strip().lower()[:2]
+                except Exception:
+                    pass
+            self._settings = settings
+        return self._settings
+
+    @property
+    def auto_start(self) -> bool:
+        if getattr(self.args, "no_daemon", False):
+            return False
+        try:
+            return bool(self.settings.actions.auto_start_daemon)
+        except Exception:
+            return True
+
+    @property
+    def locale(self) -> str:
+        value = getattr(self.args, "locale", None) or os.environ.get(ENV_LOCALE) or "es"
+        return "en" if str(value).strip().lower().startswith("en") else "es"
+
+    # -- color / progreso --------------------------------------------------
+    def use_color(self, stream: Any = None) -> bool:
+        if self.no_color:
+            return False
+        if os.environ.get("NO_COLOR") or os.environ.get("TGC_NO_COLOR"):
+            return False
+        target = stream if stream is not None else sys.stdout
+        try:
+            if not target.isatty():
+                return False
+        except Exception:
+            return False
+        if self._colors_pref is None:
+            try:
+                self._colors_pref = bool(self.settings.ui.colors)
+            except Exception:
+                self._colors_pref = True
+        return bool(self._colors_pref)
+
+    def paint(self, text: str, color: str, *, stream: Any = None) -> str:
+        if not self.use_color(stream):
+            return text
+        return f"{_ANSI.get(color, '')}{text}{_ANSI['reset']}"
+
+    def progress(self, text: str) -> None:
+        """Mensaje humano/progreso: SIEMPRE a stderr (stdout queda limpio)."""
+        _err_line(text)
+
+
+def _paint(ctx: _Ctx, text: str, color: str, *, stream: Any = None) -> str:
+    return ctx.paint(text, color, stream=stream)
+
+
+def _emit(ctx: _Ctx, payload: Mapping[str, Any], human: Any = None) -> None:
+    """Emite el resultado: JSON unico a stdout o salida humana a stdout."""
+    if ctx.json_mode:
+        _write_json(payload)
+        return
+    if callable(human):
+        human()
+    elif human is not None:
+        _out_line(str(human))
+
+
+def _emit_error(ctx: _Ctx, code: str, message: str, exit_code: int) -> int:
+    """Error: JSON a stdout (si --json) + mensaje legible SIEMPRE a stderr."""
+    text = _redact(message)
+    if ctx.json_mode:
+        _write_json({"ok": False, "error": {"code": str(code), "message": text}})
+    _err_line(f"{_paint(ctx, '✖', 'red', stream=sys.stderr)} {text}")
+    return int(exit_code)
+
+
+# ---------------------------------------------------------------------------
+# Clasificacion de excepciones -> (code, message, exit_code)
+# ---------------------------------------------------------------------------
+_LINK_ERROR_EXITS: dict[str, int] = {
+    "not_linked": EXIT_NOT_LINKED,
+    "already_linked": EXIT_CONFLICT,
+    "bad_token": EXIT_TELEGRAM,
+    "timeout": EXIT_TIMEOUT,
+    "conflict": EXIT_CONFLICT,
+    "denied": EXIT_DENIED,
+    "lan": EXIT_ERROR,
+}
+
+_LAN_ERROR_EXITS: dict[str, int] = {
+    "no_peer": EXIT_ERROR,
+    "no_code": EXIT_ERROR,
+    "denied": EXIT_DENIED,
+    "crypto": EXIT_ERROR,
+    "timeout": EXIT_TIMEOUT,
+    "protocol": EXIT_ERROR,
+}
+
+
+def _remote_exit(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return EXIT_DAEMON
+    if isinstance(raw, int) and raw in EXIT_CODES:
+        return raw
+    if isinstance(raw, str):
+        names = {name: code for code, name in EXIT_CODES.items()}
+        if raw in names:
+            return names[raw]
+        if raw in _LINK_ERROR_EXITS:
+            return _LINK_ERROR_EXITS[raw]
+    return EXIT_DAEMON
+
+
+def _remote_code(raw: Any) -> str:
+    if isinstance(raw, bool):
+        return "daemon"
+    if isinstance(raw, int):
+        return EXIT_CODES.get(raw, "daemon")
+    return str(raw or "daemon")
+
+
+def _classify(exc: BaseException) -> tuple[str, str, int]:
+    """Traduce una excepcion del producto a (codigo, mensaje, exit code)."""
+    # Enlaces y vinculacion
+    linker = _optional_module("linker")
+    if linker is not None:
+        link_error = getattr(linker, "LinkError", None)
+        if link_error is not None and isinstance(exc, link_error):
+            code = str(getattr(exc, "code", None) or "link_error")
+            message = getattr(exc, "message", None) or str(exc) or "Error de vinculacion"
+            return code, str(message), _LINK_ERROR_EXITS.get(code, EXIT_ERROR)
+    # Transporte / daemon
+    transport = _optional_module("transport")
+    if transport is not None:
+        remote_error = getattr(transport, "RemoteError", None)
+        if remote_error is not None and isinstance(exc, remote_error):
+            raw = getattr(exc, "code", None)
+            message = getattr(exc, "message", None) or str(exc) or "Error del daemon"
+            return _remote_code(raw), str(message), _remote_exit(raw)
+        auth_error = getattr(transport, "AuthError", None)
+        daemon_not_running = getattr(transport, "DaemonNotRunning", None)
+        transport_error = getattr(transport, "TransportError", None)
+        if isinstance(exc, auth_error) if auth_error is not None else False:
+            return "daemon", "No se pudo autenticar con el daemon local.", EXIT_DAEMON
+        if isinstance(exc, daemon_not_running) if daemon_not_running is not None else False:
+            return (
+                "daemon",
+                "El daemon no esta en ejecucion y el auto-arranque esta desactivado "
+                "(o fallo). Quita --no-daemon o ejecuta `tgc serve`.",
+                EXIT_DAEMON,
+            )
+        if transport_error is not None and isinstance(exc, transport_error):
+            return "daemon", f"Error de comunicacion con el daemon: {exc}", EXIT_DAEMON
+    # Bot API
+    api = _optional_module("api")
+    if api is not None:
+        telegram_error = getattr(api, "TelegramError", None)
+        if telegram_error is not None and isinstance(exc, telegram_error):
+            is_conflict = bool(getattr(exc, "is_conflict", lambda: False)())
+            description = getattr(exc, "description", None) or str(exc) or "error de Telegram"
+            code = getattr(exc, "code", None)
+            suffix = f" (codigo {code})" if code is not None else ""
+            if is_conflict:
+                return "conflict", f"Conflicto con Telegram: {description}{suffix}", EXIT_CONFLICT
+            return "telegram", f"Telegram rechazo la operacion: {description}{suffix}", EXIT_TELEGRAM
+    # QR
+    qr = _optional_module("qr")
+    if qr is not None:
+        qr_error = getattr(qr, "QRError", None)
+        if qr_error is not None and isinstance(exc, qr_error):
+            return "qr", f"No se pudo generar el QR: {exc}", EXIT_QR
+    # LAN
+    lanpair = _optional_module("lanpair")
+    if lanpair is not None:
+        lan_error = getattr(lanpair, "LanPairError", None)
+        if lan_error is not None and isinstance(exc, lan_error):
+            code = str(getattr(exc, "code", None) or "lan")
+            return code, f"Error de vinculacion LAN: {exc}", _LAN_ERROR_EXITS.get(code, EXIT_ERROR)
+    # Config / crypto
+    config = _optional_module("config")
+    if config is not None:
+        config_error = getattr(config, "ConfigError", None)
+        if config_error is not None and isinstance(exc, config_error):
+            return "config", f"Error de configuracion: {exc}", EXIT_ERROR
+    crypto = _optional_module("crypto")
+    if crypto is not None:
+        crypto_error = getattr(crypto, "CryptoError", None)
+        if crypto_error is not None and isinstance(exc, crypto_error):
+            return "crypto", f"Error de cifrado: {exc}", EXIT_ERROR
+    # Menus / formularios
+    menus = _optional_module("menus")
+    if menus is not None:
+        menu_error = getattr(menus, "MenuError", None)
+        if menu_error is not None and isinstance(exc, menu_error):
+            return "menu", str(exc) or "Error del menu o formulario", EXIT_ERROR
+    # Errores estandar
+    if isinstance(exc, TimeoutError):
+        return "timeout", "Tiempo de espera agotado.", EXIT_TIMEOUT
+    if isinstance(exc, FileNotFoundError):
+        return "not_found", f"No se encontro el archivo: {exc}", EXIT_USAGE
+    if isinstance(exc, PermissionError):
+        return "permission", f"Permiso denegado: {exc}", EXIT_ERROR
+    if isinstance(exc, (ConnectionError,)):
+        return "network", f"Error de red: {exc}", EXIT_ERROR
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted", "Operacion interrumpida por el usuario.", 130
+    name = type(exc).__name__
+    message = str(exc) or name
+    if isinstance(exc, ImportError):
+        return "internal", f"Falta un modulo interno: {message}", EXIT_ERROR
+    return "error", f"{name}: {message}", EXIT_ERROR
+
+
+def _is_link_error(exc: BaseException, code: str | None = None) -> bool:
+    linker = _optional_module("linker")
+    if linker is None:
+        return False
+    link_error = getattr(linker, "LinkError", None)
+    if link_error is None or not isinstance(exc, link_error):
+        return False
+    if code is None:
+        return True
+    return str(getattr(exc, "code", None) or "") == code
+
+
+# ---------------------------------------------------------------------------
+# Helpers de producto
+# ---------------------------------------------------------------------------
+def _require_linked(ctx: _Ctx) -> Any:
+    config = _require_module("config")
+    link = config.load_link(ctx.paths)
+    if not getattr(link, "is_linked", False):
+        raise CliError(
+            "not_linked",
+            "No hay ninguna vinculacion. Ejecuta `tgc link` para vincular el bot.",
+            EXIT_NOT_LINKED,
+        )
+    return link
+
+
+def _new_client(ctx: _Ctx) -> Any:
+    transport = _require_module("transport")
+    return transport.Client(ctx.paths, auto_start=ctx.auto_start)
+
+
+def _new_linker(ctx: _Ctx) -> Any:
+    linker_mod = _require_module("linker")
+    try:
+        return linker_mod.Linker(ctx.paths, settings=ctx.settings)
+    except TypeError:
+        return linker_mod.Linker(ctx.paths)
+
+
+def _param_names(obj: Any, method_name: str) -> set[str] | None:
+    try:
+        signature = inspect.signature(getattr(obj, method_name))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return set(signature.parameters)
+
+
+def _request_timeout(ctx: _Ctx, default: float = 35.0) -> float:
+    try:
+        value = float(ctx.settings.actions.request_timeout)
+        return value if value > 0 else default
+    except Exception:
+        return default
+
+
+def _is_transport_failure(exc: BaseException) -> bool:
+    transport = _optional_module("transport")
+    if transport is None:
+        return False
+    remote_error = getattr(transport, "RemoteError", None)
+    auth_error = getattr(transport, "AuthError", None)
+    transport_error = getattr(transport, "TransportError", None)
+    if remote_error is not None and isinstance(exc, remote_error):
+        return False
+    if auth_error is not None and isinstance(exc, auth_error):
+        return False
+    return bool(transport_error is not None and isinstance(exc, transport_error))
+
+
+def _ipc_call(
+    ctx: _Ctx,
+    op: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    timeout: float = 30.0,
+    retries: int = 1,
+) -> dict[str, Any]:
+    """Llama una operacion IPC; reconecta una vez si el daemon se cayo."""
+    transport = _require_module("transport")
+    attempt = 0
+    while True:
+        client = None
+        try:
+            client = transport.Client(ctx.paths, auto_start=ctx.auto_start)
+            result = client.call(op, dict(params or {}), timeout=timeout)
+            if isinstance(result, Mapping):
+                return dict(result)
+            return {"result": result}
+        except Exception as exc:
+            if attempt < retries and _is_transport_failure(exc):
+                attempt += 1
+                ctx.progress("Reconectando con el daemon...")
+                time.sleep(0.4)
+                continue
+            raise
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
+def _ipc_stream_events(
+    ctx: _Ctx,
+    op: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    timeout: float | None = None,
+    retries: int = 1,
+) -> list[dict[str, Any]]:
+    """Consume un stream IPC y devuelve la lista de eventos (con un reintento)."""
+    transport = _require_module("transport")
+    attempt = 0
+    while True:
+        client = None
+        events: list[dict[str, Any]] = []
+        try:
+            client = transport.Client(ctx.paths, auto_start=ctx.auto_start)
+            stream = client.stream(op, dict(params or {}), timeout=timeout)
+            for event in stream:
+                if isinstance(event, Mapping):
+                    events.append(dict(event))
+            return events
+        except Exception as exc:
+            if attempt < retries and not events and _is_transport_failure(exc):
+                attempt += 1
+                ctx.progress("Reconectando con el daemon...")
+                time.sleep(0.4)
+                continue
+            raise
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
+def _result_from_events(events: Iterable[Mapping[str, Any]], result_cls: type) -> Any:
+    """Extrae el resultado final (AskResult) de los eventos de un stream."""
+    accepted: dict[str, Any] = {}
+    last: dict[str, Any] = {}
+    final: dict[str, Any] | None = None
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        name = str(event.get("event") or "")
+        data = event.get("data")
+        data = dict(data) if isinstance(data, Mapping) else {}
+        if name == "accepted":
+            accepted = data
+        elif name in ("answer", "timeout", "cancelled", "progress"):
+            if name != "progress":
+                last = data
+        elif name == "done":
+            final = data
+        elif name == "error":
+            raw_code = data.get("code")
+            message = str(data.get("message") or "error del daemon")
+            raise CliError(_remote_code(raw_code), message, _remote_exit(raw_code))
+    data = final if final else last
+    if not data:
+        raise CliError("daemon", "El daemon no devolvio ningun resultado.", EXIT_DAEMON)
+    # Algunos daemons envuelven el resultado en "result".
+    if "result" in data and isinstance(data["result"], Mapping) and "status" not in data:
+        data = dict(data["result"])
+    result = from_dict(result_cls, data)
+    if not getattr(result, "request_id", "") and accepted.get("request_id"):
+        result.request_id = str(accepted["request_id"])
+    if getattr(result, "message_id", None) is None and accepted.get("message_id") is not None:
+        result.message_id = accepted["message_id"]
+    if not getattr(result, "started_at", 0.0) and accepted.get("started_at"):
+        result.started_at = float(accepted["started_at"])
+    try:
+        if (
+            getattr(result, "elapsed", None) is None
+            and getattr(result, "answered_at", None)
+            and getattr(result, "started_at", 0.0)
+        ):
+            result.elapsed = float(result.answered_at) - float(result.started_at)
+    except (TypeError, ValueError):
+        pass
+    return result
+
+
+def _emit_ask_result(ctx: _Ctx, result: Any) -> int:
+    payload = _obj_dict(result)
+    status = str(payload.get("status") or "error")
+    payload["ok"] = status == "answered"
+
+    def human() -> None:
+        elapsed = payload.get("elapsed")
+        suffix = f" ({float(elapsed):.1f} s)" if elapsed else ""
+        if status == "answered":
+            values = payload.get("values") or []
+            if values:
+                shown = ", ".join(str(item) for item in values)
+            else:
+                label = payload.get("label")
+                text = payload.get("text")
+                value = payload.get("value")
+                shown = str(label or text or value or "")
+                if label and text and str(text) != str(label):
+                    shown = f"{label} — {text}"
+            _out_line(f"{_paint(ctx, '✅', 'green')} Respuesta: {shown}{suffix}")
+        elif status == "timeout":
+            _out_line(f"{_paint(ctx, '⌛', 'yellow')} Sin respuesta (timeout).")
+        elif status == "cancelled":
+            _out_line(f"{_paint(ctx, '✖', 'yellow')} Pregunta cancelada por el usuario.")
+        else:
+            _out_line(f"{_paint(ctx, '✖', 'red')} Error: {payload.get('error') or 'desconocido'}")
+
+    _emit(ctx, payload, human)
+    if status == "answered":
+        return EXIT_OK
+    if status in ("timeout", "cancelled"):
+        return EXIT_TIMEOUT
+    return EXIT_ERROR
+
+
+def _emit_interaction_result(ctx: _Ctx, result: Any, kind: str) -> int:
+    payload = _obj_dict(result)
+    status = str(payload.get("status") or "error")
+    payload["ok"] = status == "completed"
+    elapsed = payload.get("elapsed")
+    suffix = f" ({float(elapsed):.1f} s)" if elapsed else ""
+
+    def human() -> None:
+        if kind == "menu":
+            if status == "completed":
+                path = payload.get("path") or []
+                _out_line(f"{_paint(ctx, '✅', 'green')} Menu completado{suffix}")
+                if path:
+                    _out_line(f"  Ruta: {' → '.join(str(item) for item in path)}")
+                answers = payload.get("answers") or {}
+                for key, value in answers.items():
+                    _out_line(f"  · {key}: {value}")
+            elif status == "timeout":
+                _out_line(f"{_paint(ctx, '⌛', 'yellow')} Menu sin respuesta (timeout).")
+            elif status == "cancelled":
+                _out_line(f"{_paint(ctx, '✖', 'yellow')} Menu cancelado por el usuario.")
+            else:
+                _out_line(f"{_paint(ctx, '✖', 'red')} Error del menu: {payload.get('error') or 'desconocido'}")
+        else:
+            if status == "completed":
+                responses = payload.get("responses") or {}
+                _out_line(
+                    f"{_paint(ctx, '✅', 'green')} Formulario completado"
+                    f" ({len(responses)} respuestas{suffix})"
+                )
+                for key, value in responses.items():
+                    _out_line(f"  · {key}: {value}")
+            elif status == "timeout":
+                _out_line(f"{_paint(ctx, '⌛', 'yellow')} Formulario sin respuesta (timeout).")
+            elif status == "cancelled":
+                _out_line(f"{_paint(ctx, '✖', 'yellow')} Formulario cancelado por el usuario.")
+            else:
+                _out_line(f"{_paint(ctx, '✖', 'red')} Error del formulario: {payload.get('error') or 'desconocido'}")
+
+    _emit(ctx, payload, human)
+    if status == "completed":
+        return EXIT_OK
+    if status in ("timeout", "cancelled"):
+        return EXIT_TIMEOUT
+    return EXIT_ERROR
+
+
+def _prepare_text(fmt: str, text: str) -> tuple[str, str | None]:
+    """Prepara el texto segun --format html|markdown|plain.
+
+    * ``plain``: se envia tal cual, sin parse mode.
+    * ``markdown``: se convierte a HTML de Telegram (parse_mode HTML).
+    * ``html``: el usuario aporta HTML valido; se envia tal cual con parse_mode HTML.
+    """
+    mode = (fmt or "plain").strip().lower()
+    if mode == "plain":
+        return text, None
+    if mode == "markdown":
+        formats = _require_module("formats")
+        prepared, parse_mode = formats.prepare_text(text, "markdown")
+        return str(prepared), parse_mode
+    if mode == "html":
+        return text, "HTML"
+    raise UsageError(f"Formato desconocido: {fmt!r} (usa html, markdown o plain)")
+
+
+def _detect_media_kind(path: Path) -> str | None:
+    formats = _optional_module("formats")
+    if formats is None:
+        return None
+    try:
+        return str(formats.detect_media_kind(path))
+    except Exception:
+        return None
+
+
+def _human_bytes(value: Any) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return str(value)
+    formats = _optional_module("formats")
+    if formats is not None:
+        try:
+            return str(formats.human_bytes(number))
+        except Exception:
+            pass
+    units = ("B", "KB", "MB", "GB")
+    size = float(number)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{number} B"
+
+
+def _format_ts(value: Any) -> str:
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    if ts <= 0:
+        return "?"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (OSError, ValueError):
+        return "?"
+
+
+def _format_seconds(value: Any) -> str:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if seconds < 0:
+        seconds = 0.0
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    minutes, rest = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m {rest:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _clip(text: Any, limit: int = 90) -> str:
+    value = str(text)
+    value = value.replace("\r", " ").replace("\n", " ")
+    if len(value) <= limit:
+        return value
+    return value[: max(0, limit - 3)] + "..."
+
+
+def _best_effort_home(home: str | None = None) -> str:
+    if home:
+        return str(Path(home).expanduser().resolve())
+    env_home = os.environ.get(ENV_HOME)
+    if env_home:
+        return str(Path(env_home).expanduser().resolve())
+    config = _optional_module("config")
+    if config is not None:
+        try:
+            return str(config.resolve_home(None))
+        except Exception:
+            pass
+    return str((Path.home() / ".telegram-cli").resolve())
+
+
+# ---------------------------------------------------------------------------
+# Catalogo de comandos (fuente unica de parser + capabilities + skill)
+# ---------------------------------------------------------------------------
+_META: dict[str, dict[str, Any]] = {
+    "link": {
+        "summary": "Vincula el bot (token, QR, LAN o codigo)",
+        "description": (
+            "Vincula el bot de Telegram con tu cuenta (una sola vez). Por defecto\n"
+            "pide el token con la entrada oculta y muestra deep link, codigo de\n"
+            "vinculacion y QR ASCII mientras espera tu confirmacion."
+        ),
+        "usage": "tgc link [--method token|qr|lan|code] [--token T] [--api-base URL] [--force] [--no-qr] [--timeout S]",
+        "examples": [
+            "tgc link",
+            "tgc link --method code",
+            "tgc link --method qr",
+            "tgc link lan --serve --yes",
+            "tgc link lan --join --code ABCDEFGH",
+            "TGC_BOT_TOKEN=123:abc tgc link --json",
+        ],
+        "json_output": {
+            "ok": "true si la vinculacion se completo",
+            "method": "token|qr|lan|code",
+            "bot_username": "usuario del bot (sin @)",
+            "owner": "owner de Telegram {user_id, username, first_name}",
+            "deep_link": "https://t.me/<bot>?start=<codigo>",
+            "pairing_code": "codigo de vinculacion de 8 caracteres",
+            "qr_ascii": "QR en ASCII (null si no aplica)",
+            "qr_png": "ruta del QR PNG (opcional)",
+            "url": "URL de la pagina LAN one-time (solo --method qr)",
+            "warnings": "avisos no fatales",
+        },
+    },
+    "unlink": {
+        "summary": "Desvincula el bot y borra el token",
+        "description": "Borra el owner y el token (o solo el owner con --keep-token) y para el daemon.",
+        "usage": "tgc unlink [--keep-token] [--yes]",
+        "examples": ["tgc unlink --yes", "tgc unlink --keep-token --yes"],
+        "json_output": {"ok": "siempre true", "unlinked": "si habia algo que borrar", "kept_token": "si se conservo el token"},
+    },
+    "status": {
+        "summary": "Estado del daemon y de la vinculacion",
+        "description": "Consulta el daemon; si no esta en ejecucion informa 'sin daemon' sin fallar (exit 0).",
+        "usage": "tgc status",
+        "examples": ["tgc status", "tgc status --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "running": "daemon en ejecucion",
+            "linked": "bot vinculado",
+            "daemon": "DaemonStatus (running, pid, port, uptime, bot_username, owner_username, pending...)",
+            "home": "directorio de datos",
+        },
+    },
+    "doctor": {
+        "summary": "Diagnostico de la instalacion",
+        "description": (
+            "Comprueba python, home y permisos, cifrado, vinculacion, token (getMe\n"
+            "redactado), daemon, QR, dependencias opcionales y api_base. Siempre\n"
+            "sale 0: la salud se expone en el campo 'healthy'."
+        ),
+        "usage": "tgc doctor",
+        "examples": ["tgc doctor", "tgc doctor --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "healthy": "false si alguna comprobacion falla",
+            "checks": "lista [{name, status: ok|warn|fail, detail, hint?}]",
+            "home": "directorio de datos",
+            "version": "version de tgc",
+        },
+    },
+    "serve": {
+        "summary": "Arranca el daemon (en segundo plano o --foreground)",
+        "description": "Arranca el daemon que centraliza el polling del bot. Idempotente si ya corre.",
+        "usage": "tgc serve [--foreground]",
+        "examples": ["tgc serve", "tgc serve --foreground"],
+        "json_output": {
+            "ok": "siempre true",
+            "started": "daemon arrancado ahora",
+            "already_running": "ya estaba en ejecucion (started=false)",
+            "pid": "pid del daemon",
+            "port": "puerto IPC loopback",
+            "version": "version del daemon",
+            "home": "directorio de datos",
+        },
+    },
+    "stop": {
+        "summary": "Para el daemon",
+        "description": "Detiene el daemon en ejecucion (si lo hay).",
+        "usage": "tgc stop",
+        "examples": ["tgc stop", "tgc stop --json"],
+        "json_output": {"ok": "siempre true", "stopped": "si habia un daemon y se paro"},
+    },
+    "logs": {
+        "summary": "Muestra el log del daemon",
+        "description": "Imprime las ultimas lineas de logs/daemon.log; con --follow lo sigue.",
+        "usage": "tgc logs [--follow] [--lines N]",
+        "examples": ["tgc logs", "tgc logs --lines 200", "tgc logs --follow"],
+        "json_output": {
+            "ok": "siempre true",
+            "path": "ruta del log",
+            "lines": "lineas (array) sin --follow",
+            "follow": "si esta siguiendo el fichero",
+            "exists": "si el fichero existia",
+        },
+    },
+    "send": {
+        "summary": "Envia un mensaje y/o archivos",
+        "description": "Envia texto, archivos, fotos, videos, audio o documentos al owner.",
+        "usage": "tgc send [TEXTO] [--file P ...] [--photo P] [--video P] [--audio P] [--document P] [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]",
+        "examples": [
+            "tgc send 'Despliegue terminado'",
+            "tgc send 'Informe semanal' --file reporte.pdf --format markdown",
+            "tgc send --photo captura.png --caption 'Estado de la UI'",
+            "tgc send --json 'Hola'",
+        ],
+        "json_output": {
+            "ok": "siempre true",
+            "message_ids": "ids de los mensajes enviados",
+            "sent_at": "timestamp unix del envio",
+        },
+    },
+    "ask": {
+        "summary": "Pregunta al owner y espera la respuesta",
+        "description": (
+            "Envia una pregunta con botones inline y espera la respuesta. Devuelve\n"
+            "status answered|timeout|cancelled y el valor elegido. Con --no-wait\n"
+            "devuelve request_id y sale inmediatamente (recuperable con `tgc wait`)."
+        ),
+        "usage": "tgc ask TEXTO [--option VAL[,ETIQUETA]]... [--options 'a,b,c'] [--free-text] [--multi] [--timeout S] [--header T] [--no-wait]",
+        "examples": [
+            "tgc ask '¿Despliego a produccion?' --option si --option no --timeout 600",
+            "tgc ask 'Elige entorno' --option prod,Produccion --option staging,Staging --free-text",
+            "tgc ask '¿Como lo llamo?' --free-text --timeout 120",
+            "tgc ask --json '¿Sigo?' --option si --option no --no-wait",
+        ],
+        "json_output": {
+            "ok": "true solo si status=answered",
+            "status": "answered|timeout|cancelled|error|pending",
+            "request_id": "id de la pregunta",
+            "value": "valor elegido",
+            "label": "etiqueta mostrada",
+            "text": "texto libre respondido",
+            "values": "valores (--multi)",
+            "elapsed": "segundos hasta la respuesta",
+        },
+    },
+    "wait": {
+        "summary": "Espera el resultado de una pregunta lanzada con --no-wait",
+        "description": "Recupera la respuesta de un request_id, esperando si hace falta.",
+        "usage": "tgc wait RID [--timeout S]",
+        "examples": ["tgc wait a1b2c3d4", "tgc wait a1b2c3d4 --timeout 120 --json"],
+        "json_output": {"ok": "true solo si status=answered", "status": "answered|timeout|cancelled|error", "request_id": "id", "value": "valor", "label": "etiqueta", "text": "texto", "elapsed": "segundos"},
+    },
+    "cancel": {
+        "summary": "Cancela una pregunta pendiente",
+        "description": "Cancela una pregunta identificada por request_id.",
+        "usage": "tgc cancel RID",
+        "examples": ["tgc cancel a1b2c3d4", "tgc cancel a1b2c3d4 --json"],
+        "json_output": {"ok": "siempre true", "request_id": "id cancelado", "cancelled": "true"},
+    },
+    "pending": {
+        "summary": "Lista las preguntas pendientes",
+        "description": "Muestra las preguntas/menus abiertos que esperan respuesta.",
+        "usage": "tgc pending",
+        "examples": ["tgc pending", "tgc pending --json"],
+        "json_output": {"ok": "siempre true", "items": "lista [{request_id, kind, chat_id, text, created_at, seconds_left}]", "count": "numero de items"},
+    },
+    "menu": {
+        "summary": "Envia un menu encadenado y espera la navegacion",
+        "description": "Ejecuta un menu declarado en JSON/YAML editando el mismo mensaje al navegar.",
+        "usage": "tgc menu [--file SPEC|--inline JSON] [--start NODE] [--timeout S]",
+        "examples": [
+            "tgc menu --file deploy.json --json",
+            "tgc menu --file deploy.yaml --start main --timeout 900",
+            "tgc menu --inline '{\"nodes\":{\"main\":{\"text\":\"Hola\",\"options\":[\"si\"],\"terminal\":true}}}'",
+        ],
+        "json_output": {"ok": "true si status=completed", "status": "completed|cancelled|timeout|error", "menu": "nombre", "path": "nodos recorridos", "answers": "respuestas por id de opcion", "final_node": "nodo final", "elapsed": "segundos", "error": "detalle si fallo"},
+    },
+    "form": {
+        "summary": "Envia un formulario y espera las respuestas",
+        "description": "Ejecuta preguntas secuenciales tipadas (text, number, choice, confirm, multi) con validacion.",
+        "usage": "tgc form [--file SPEC|--inline JSON] [--timeout S]",
+        "examples": ["tgc form --file briefing.yaml --json", "tgc form --file briefing.json"],
+        "json_output": {"ok": "true si status=completed", "status": "completed|cancelled|timeout|error", "form": "nombre", "responses": "respuestas por id de pregunta", "elapsed": "segundos", "error": "detalle si fallo"},
+    },
+    "notify": {
+        "summary": "Notificacion 'tarea terminada' (done/error/info/progress)",
+        "description": "Compone y envia una notificacion con plantilla, titulo, detalles K=V, duracion y adjunto opcional.",
+        "usage": "tgc notify done|error|info|progress TEXTO [--title T] [--details K=V ...] [--duration S] [--file P]",
+        "examples": [
+            "tgc notify done 'Migracion completada' --details filas=1240 --duration 312",
+            "tgc notify error 'Fallo el build' --details log=build.log --file build.log",
+            "tgc notify info 'Despliegue en curso'",
+        ],
+        "json_output": {"ok": "siempre true", "kind": "done|error|info|progress", "message_ids": "ids enviados", "sent_at": "timestamp unix"},
+    },
+    "inbox": {"summary": "Archivos recibidos del owner", "description": "Lista o recupera los archivos que el owner envio al bot."},
+    "inbox list": {
+        "summary": "Lista los archivos recibidos",
+        "usage": "tgc inbox list [--limit N]",
+        "examples": ["tgc inbox list", "tgc inbox list --limit 50 --json"],
+        "json_output": {"ok": "siempre true", "items": "lista de archivos indexados", "count": "numero"},
+    },
+    "inbox get": {
+        "summary": "Detalle de un archivo del inbox",
+        "usage": "tgc inbox get ID",
+        "examples": ["tgc inbox get 20260101-3f2a1b"],
+        "json_output": {"ok": "siempre true", "item": "entrada del inbox"},
+    },
+    "history": {
+        "summary": "Historial de mensajes y operaciones",
+        "description": "Muestra el historial redactado (entradas y salidas).",
+        "usage": "tgc history [--limit N]",
+        "examples": ["tgc history --limit 20", "tgc history --json"],
+        "json_output": {"ok": "siempre true", "items": "HistoryRecord[]", "count": "numero"},
+    },
+    "config": {"summary": "Configuracion (show/get/set)", "description": "Lee o modifica settings.json con claves punteadas (security.*, ui.*, actions.*, defaults.*, templates.*)."},
+    "config show": {
+        "summary": "Muestra la configuracion completa",
+        "usage": "tgc config show",
+        "examples": ["tgc config show", "tgc config show --json"],
+        "json_output": {"ok": "siempre true", "settings": "objeto Settings completo", "home": "directorio de datos"},
+    },
+    "config get": {
+        "summary": "Lee una clave de configuracion",
+        "usage": "tgc config get CLAVE",
+        "examples": ["tgc config get ui.locale", "tgc config get security.allow_groups"],
+        "json_output": {"ok": "siempre true", "key": "clave pedida", "value": "valor actual"},
+    },
+    "config set": {
+        "summary": "Modifica una clave de configuracion",
+        "usage": "tgc config set CLAVE VALOR",
+        "examples": ["tgc config set ui.locale en", "tgc config set security.allow_groups true", "tgc config set defaults.ask_timeout 600"],
+        "json_output": {"ok": "siempre true", "key": "clave", "value": "valor guardado", "settings_file": "ruta de settings.json"},
+    },
+    "commands": {
+        "summary": "Publica los comandos del bot en Telegram (setMyCommands)",
+        "description": "Sincroniza la lista de comandos /start /help /status /cancel con setMyCommands.",
+        "usage": "tgc commands",
+        "examples": ["tgc commands", "tgc commands --json"],
+        "json_output": {"ok": "siempre true", "commands": "lista publicada", "count": "numero"},
+    },
+    "capabilities": {
+        "summary": "Catalogo machine-readable del CLI",
+        "description": "Devuelve comandos, argumentos, ejemplos, esquemas JSON y exit codes para que un agente descubra el CLI.",
+        "usage": "tgc capabilities",
+        "examples": ["tgc capabilities --json"],
+        "json_output": {"ok": "siempre true", "name": "tgc", "version": "version", "global_options": "opciones globales", "commands": "catalogo de comandos", "exit_codes": "codigos de salida", "env": "variables de entorno"},
+    },
+    "skill": {
+        "summary": "Imprime o instala el SKILL.md para agentes",
+        "usage": "tgc skill [--print|--install DIR]",
+        "examples": ["tgc skill --print", "tgc skill --install .claude/skills/telegram-cli"],
+        "json_output": {"ok": "siempre true", "installed": "si se instalo", "path": "ruta del SKILL.md", "content": "contenido (solo con --print)"},
+    },
+    "version": {
+        "summary": "Muestra version, Python y home",
+        "usage": "tgc version",
+        "examples": ["tgc version", "tgc version --json"],
+        "json_output": {"ok": "siempre true", "version": "version de tgc", "python": "version de Python", "platform": "plataforma", "home": "directorio de datos"},
+    },
+}
+
+# Orden estable para help/capabilities (hoja por hoja).
+_LEAF_ORDER: list[str] = [
+    "link",
+    "unlink",
+    "status",
+    "doctor",
+    "serve",
+    "stop",
+    "logs",
+    "send",
+    "ask",
+    "wait",
+    "cancel",
+    "pending",
+    "menu",
+    "form",
+    "notify",
+    "inbox list",
+    "inbox get",
+    "history",
+    "config show",
+    "config get",
+    "config set",
+    "commands",
+    "capabilities",
+    "skill",
+    "version",
+]
+
+_EXIT_DESCRIPTIONS: dict[int, str] = {
+    EXIT_OK: "ok",
+    EXIT_ERROR: "error generico",
+    EXIT_USAGE: "argumentos invalidos",
+    EXIT_TIMEOUT: "timeout o cancelado por el usuario",
+    EXIT_NOT_LINKED: "sin vinculacion",
+    EXIT_DAEMON: "daemon no disponible / error IPC",
+    EXIT_DENIED: "denegado por seguridad",
+    EXIT_TELEGRAM: "error de la Bot API",
+    EXIT_QR: "QR no representable",
+    EXIT_CONFLICT: "conflicto (ya vinculado, etc.)",
+}
+
+_GLOBAL_DESTS: set[str] = {"json", "home", "no_color", "no_daemon", "locale"}
+
+_ENV_DOCS: dict[str, str] = {
+    ENV_HOME: "directorio de datos (por defecto ~/.telegram-cli)",
+    ENV_JSON: "1 equivale a --json",
+    ENV_API_BASE: "base de la Bot API (por defecto https://api.telegram.org)",
+    ENV_LOCALE: "idioma de plantillas: es|en",
+    "TGC_BOT_TOKEN": "token del bot para `tgc link` sin prompt",
+    "TGC_LOG_LEVEL": "nivel de log del daemon: debug|info|warning|error",
+}
+
+_REGISTRY: dict[str, argparse.ArgumentParser] = {}
+_COMMON_PARSER: argparse.ArgumentParser | None = None
+
+
+def _common_parent() -> argparse.ArgumentParser:
+    """Opciones globales compartidas por el parser raiz y cada subcomando."""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="salida JSON por stdout (solo el resultado); TGC_JSON=1 equivale",
+    )
+    parent.add_argument(
+        "--home",
+        metavar="DIR",
+        default=argparse.SUPPRESS,
+        help="directorio de datos (por defecto TGC_HOME o ~/.telegram-cli)",
+    )
+    parent.add_argument(
+        "--no-color",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="sin colores ANSI",
+    )
+    parent.add_argument(
+        "--no-daemon",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="no arrancar el daemon automaticamente",
+    )
+    parent.add_argument(
+        "--locale",
+        choices=["es", "en"],
+        default=argparse.SUPPRESS,
+        help="idioma de los textos (es|en)",
+    )
+    return parent
+
+
+def _localize_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Titulos de ayuda en espanol (argparse usa gettext del sistema)."""
+    try:
+        parser._optionals.title = "opciones"  # noqa: SLF001 - cosmético
+        parser._positionals.title = "argumentos"  # noqa: SLF001
+    except Exception:
+        pass
+    for action in parser._actions:  # noqa: SLF001
+        if isinstance(action, argparse._HelpAction):
+            action.help = "muestra esta ayuda y sale"
+        elif isinstance(action, argparse._SubParsersAction):
+            action.title = "comandos"
+    return parser
+
+
+def _add_sub(
+    subparsers: Any,
+    name: str,
+    parents: list[argparse.ArgumentParser],
+    *,
+    parser_name: str | None = None,
+    register: bool = True,
+) -> argparse.ArgumentParser:
+    meta = _META.get(name, {})
+    summary = meta.get("summary") or ""
+    description = meta.get("description") or summary or None
+    parser = _localize_parser(
+        subparsers.add_parser(
+            parser_name or name,
+            help=summary,
+            description=description,
+            parents=parents,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog=(_examples_epilog(name)),
+        )
+    )
+    if register:
+        _REGISTRY[name] = parser
+    return parser
+
+
+def _examples_epilog(name: str) -> str | None:
+    examples = _META.get(name, {}).get("examples") or []
+    if not examples:
+        return None
+    lines = ["ejemplos:"]
+    lines.extend(f"  {example}" for example in examples)
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construye el parser argparse completo (sin efectos colaterales)."""
+    global _COMMON_PARSER
+    _REGISTRY.clear()
+    common = _common_parent()
+    _COMMON_PARSER = common
+
+    parser = _localize_parser(
+        _Parser(
+            prog=APP_NAME,
+            description=_DESCRIPTION,
+            epilog=_EPILOG,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            parents=[common],
+        )
+    )
+    subparsers = parser.add_subparsers(
+        dest="command",
+        title="comandos",
+        metavar="COMANDO",
+        parser_class=_Parser,
+    )
+
+    parents = [common]
+
+    # -- vinculacion -------------------------------------------------------
+    link = _add_sub(subparsers, "link", parents)
+    link.add_argument(
+        "method_pos",
+        nargs="?",
+        choices=["token", "qr", "lan", "code"],
+        metavar="METODO",
+        help="metodo: token|qr|lan|code (alternativa a --method; p.ej. `tgc link lan --join`)",
+    )
+    link.add_argument("--method", choices=["token", "qr", "lan", "code"], help="metodo de vinculacion (por defecto token)")
+    link.add_argument("--token", metavar="TOKEN", help="token del bot (si falta se pide oculto o se usa TGC_BOT_TOKEN)")
+    link.add_argument("--api-base", metavar="URL", help="base de la Bot API (por defecto la guardada o TGC_API_BASE)")
+    link.add_argument("--force", action="store_true", help="re-vincular aunque ya haya owner (guarda link.bak)")
+    link.add_argument("--no-qr", action="store_true", help="no mostrar el QR ASCII")
+    link.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera para confirmar (por defecto {int(DEFAULT_LINK_TIMEOUT)})")
+    lan_group = link.add_mutually_exclusive_group()
+    lan_group.add_argument("--serve", action="store_true", help="(LAN) publicar este bot para otro equipo")
+    lan_group.add_argument("--join", action="store_true", help="(LAN) recibir la vinculacion de otro equipo")
+    link.add_argument("--yes", action="store_true", help="(LAN) aprobar automaticamente la transferencia")
+    link.add_argument("--code", metavar="CODIGO", help="(LAN) codigo de un solo uso del otro equipo")
+    link.add_argument("--peer", metavar="IP:PUERTO", help="(LAN join) peer concreto, sin descubrimiento UDP")
+
+    unlink = _add_sub(subparsers, "unlink", parents)
+    unlink.add_argument("--keep-token", action="store_true", help="conservar el token y borrar solo el owner")
+    unlink.add_argument("--yes", action="store_true", help="no pedir confirmacion")
+
+    _add_sub(subparsers, "status", parents)
+    _add_sub(subparsers, "doctor", parents)
+    serve = _add_sub(subparsers, "serve", parents)
+    serve.add_argument("--foreground", action="store_true", help="ejecutar en primer plano (logs en la terminal)")
+    _add_sub(subparsers, "stop", parents)
+    logs = _add_sub(subparsers, "logs", parents)
+    logs.add_argument("--follow", action="store_true", help="seguir el log en tiempo real")
+    logs.add_argument("--lines", type=int, default=50, metavar="N", help="numero de lineas (por defecto 50)")
+
+    # -- envios ------------------------------------------------------------
+    send = _add_sub(subparsers, "send", parents)
+    send.add_argument("text", nargs="?", help="texto del mensaje (opcional si envias archivos)")
+    send.add_argument("--file", action="append", default=[], metavar="P", help="archivo a enviar (repetible; tipo autodetectado)")
+    send.add_argument("--photo", action="append", default=[], metavar="P", help="foto (repetible)")
+    send.add_argument("--video", action="append", default=[], metavar="P", help="video (repetible)")
+    send.add_argument("--audio", action="append", default=[], metavar="P", help="audio (repetible)")
+    send.add_argument("--document", action="append", default=[], metavar="P", help="documento (repetible)")
+    send.add_argument("--caption", metavar="C", help="pie de foto del primer archivo")
+    send.add_argument("--format", choices=["html", "markdown", "plain"], default="plain", help="formato del texto (por defecto plain)")
+    send.add_argument("--silent", action="store_true", help="enviar sin notificacion push")
+    send.add_argument("--reply-to", type=int, metavar="ID", help="responder a un mensaje")
+
+    # -- preguntas ---------------------------------------------------------
+    ask = _add_sub(subparsers, "ask", parents)
+    ask.add_argument("text", help="texto de la pregunta")
+    ask.add_argument("--option", action="append", default=[], metavar="VAL[,ETIQUETA]", help="opcion del boton (repetible)")
+    ask.add_argument("--options", action="append", default=[], metavar="a,b,c", help="lista de opciones separadas por comas")
+    ask.add_argument("--free-text", action="store_true", help="permitir respuesta de texto libre")
+    ask.add_argument("--multi", action="store_true", help="permitir elegir varias opciones")
+    ask.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera (por defecto {int(DEFAULT_ASK_TIMEOUT)})")
+    ask.add_argument("--header", metavar="T", help="texto de cabecera antes de la pregunta")
+    ask.add_argument("--no-wait", action="store_true", help="no esperar: imprime request_id y sale")
+
+    wait = _add_sub(subparsers, "wait", parents)
+    wait.add_argument("rid", metavar="RID", help="request_id de la pregunta")
+    wait.add_argument("--timeout", type=float, metavar="S", help="segundos maximos de espera")
+
+    cancel = _add_sub(subparsers, "cancel", parents)
+    cancel.add_argument("rid", metavar="RID", help="request_id a cancelar")
+
+    _add_sub(subparsers, "pending", parents)
+
+    # -- interaccion -------------------------------------------------------
+    menu = _add_sub(subparsers, "menu", parents)
+    menu_source = menu.add_mutually_exclusive_group(required=False)
+    menu_source.add_argument("--file", metavar="SPEC", help="spec JSON/YAML del menu")
+    menu_source.add_argument("--inline", metavar="JSON", help="spec del menu en JSON inline")
+    menu.add_argument("--start", metavar="NODO", help="nodo inicial (por defecto el del spec)")
+    menu.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera (por defecto {int(DEFAULT_MENU_TIMEOUT)})")
+
+    form = _add_sub(subparsers, "form", parents)
+    form_source = form.add_mutually_exclusive_group(required=False)
+    form_source.add_argument("--file", metavar="SPEC", help="spec JSON/YAML del formulario")
+    form_source.add_argument("--inline", metavar="JSON", help="spec del formulario en JSON inline")
+    form.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera (por defecto {int(DEFAULT_FORM_TIMEOUT)})")
+
+    notify = _add_sub(subparsers, "notify", parents)
+    notify.add_argument("kind", choices=["done", "error", "info", "progress"], help="tipo de notificacion")
+    notify.add_argument("text", help="cuerpo de la notificacion")
+    notify.add_argument("--title", metavar="T", help="titulo (por defecto segun el tipo)")
+    notify.add_argument("--details", action="append", default=[], metavar="K=V", help="detalle clave=valor (repetible)")
+    notify.add_argument("--duration", type=float, metavar="S", help="duracion de la tarea en segundos")
+    notify.add_argument("--file", metavar="P", help="archivo adjunto")
+
+    # -- inbox / historial -------------------------------------------------
+    inbox = _add_sub(subparsers, "inbox", parents)
+    inbox_sub = inbox.add_subparsers(dest="inbox_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser)
+    inbox_list = _add_sub(inbox_sub, "inbox list", parents, parser_name="list")
+    inbox_list.add_argument("--limit", type=int, default=20, metavar="N", help="maximo de entradas (por defecto 20)")
+    inbox_get = _add_sub(inbox_sub, "inbox get", parents, parser_name="get")
+    inbox_get.add_argument("id", metavar="ID", help="id del archivo en el inbox")
+
+    history = _add_sub(subparsers, "history", parents)
+    history.add_argument("--limit", type=int, default=50, metavar="N", help="maximo de entradas (por defecto 50)")
+
+    # -- configuracion -----------------------------------------------------
+    config_cmd = _add_sub(subparsers, "config", parents)
+    config_sub = config_cmd.add_subparsers(dest="config_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser)
+    _add_sub(config_sub, "config show", parents, parser_name="show")
+    config_get = _add_sub(config_sub, "config get", parents, parser_name="get")
+    config_get.add_argument("key", metavar="CLAVE", help="clave punteada (security.*, ui.*, actions.*, defaults.*, templates.*)")
+    config_set = _add_sub(config_sub, "config set", parents, parser_name="set")
+    config_set.add_argument("key", metavar="CLAVE", help="clave punteada")
+    config_set.add_argument("value", metavar="VALOR", help="nuevo valor (JSON, true/false, numero o texto)")
+
+    _add_sub(subparsers, "commands", parents)
+    _add_sub(subparsers, "capabilities", parents)
+
+    skill = _add_sub(subparsers, "skill", parents)
+    skill_group = skill.add_mutually_exclusive_group()
+    skill_group.add_argument("--print", dest="print_skill", action="store_true", help="imprimir el SKILL.md (por defecto)")
+    skill_group.add_argument("--install", metavar="DIR", help="copiar el SKILL.md a DIR/SKILL.md")
+
+    _add_sub(subparsers, "version", parents)
+
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Capacidades (introspeccion del parser + metadatos)
+# ---------------------------------------------------------------------------
+def _type_name(action: argparse.Action) -> str:
+    if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse._StoreConstAction)):
+        return "boolean"
+    if isinstance(action, argparse._AppendAction):
+        return "list"
+    if isinstance(action, argparse._CountAction):
+        return "integer"
+    action_type = getattr(action, "type", None)
+    if action_type is not None:
+        name = getattr(action_type, "__name__", None)
+        if name in ("int", "float", "str"):
+            return name
+        return str(name or "string")
+    return "string"
+
+
+def _describe_actions(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
+    described: list[dict[str, Any]] = []
+    for action in parser._actions:  # noqa: SLF001 - introspeccion deliberada
+        if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
+            continue
+        entry: dict[str, Any] = {
+            "flags": list(action.option_strings),
+            "dest": action.dest,
+            "required": bool(getattr(action, "required", False)),
+            "positional": not action.option_strings,
+            "type": _type_name(action),
+            "repeatable": isinstance(action, (argparse._AppendAction, argparse._CountAction)),
+            "help": (action.help or "").strip(),
+        }
+        if action.choices:
+            entry["choices"] = [str(choice) for choice in action.choices]
+        nargs = getattr(action, "nargs", None)
+        if nargs not in (None, "?", 0):
+            entry["nargs"] = nargs if isinstance(nargs, int) else str(nargs)
+        if action.dest in _GLOBAL_DESTS:
+            entry["global"] = True
+        default = getattr(action, "default", None)
+        if default is not argparse.SUPPRESS and default not in (None, False) and not isinstance(default, list):
+            entry["default"] = default
+        described.append(entry)
+    return described
+
+
+def _capabilities_payload() -> dict[str, Any]:
+    global_options = _describe_actions(_COMMON_PARSER or _common_parent())
+    commands: list[dict[str, Any]] = []
+    for name in _LEAF_ORDER:
+        parser = _REGISTRY.get(name)
+        if parser is None:
+            continue
+        meta = _META.get(name, {})
+        commands.append(
+            {
+                "name": f"{APP_NAME} {name}",
+                "command": name,
+                "summary": meta.get("summary") or (parser.description or ""),
+                "usage": meta.get("usage") or parser.format_usage().removeprefix("usage: ").strip(),
+                # Las opciones globales se documentan una sola vez en
+                # ``global_options``; repetirlas en cada comando infla el JSON.
+                "options": [
+                    option
+                    for option in _describe_actions(parser)
+                    if not option.get("global")
+                ],
+                "examples": list(meta.get("examples") or []),
+                "json_output": dict(meta.get("json_output") or {}),
+            }
+        )
+    exit_codes = [
+        {"code": code, "name": name, "description": _EXIT_DESCRIPTIONS.get(code, "")}
+        for code, name in sorted(EXIT_CODES.items())
+    ]
+    command_names = [entry["command"] for entry in commands]
+    return {
+        "ok": True,
+        "name": APP_NAME,
+        "version": VERSION,
+        "description": _DESCRIPTION,
+        "command_names": command_names,
+        "count": len(commands),
+        "json": {
+            "enabled_by": ["--json", f"{ENV_JSON}=1"],
+            "stdout": "SOLO el objeto JSON de resultado",
+            "stderr": "mensajes humanos y progreso",
+            "error_shape": {"ok": False, "error": {"code": "string", "message": "string"}},
+        },
+        "global_options": global_options,
+        "commands": commands,
+        "exit_codes": exit_codes,
+        "exit_code_map": {str(code): name for code, name in sorted(EXIT_CODES.items())},
+        "env": dict(_ENV_DOCS),
+        "notes": [
+            "Todos los comandos aceptan --json y las opciones globales.",
+            "En modo JSON el progreso y los mensajes legibles van a stderr.",
+            "Nunca se imprime el token; doctor lo muestra redactado.",
+            "Con TGC_HOME se aisla el directorio de datos (util en tests).",
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Comandos: informacion
+# ---------------------------------------------------------------------------
+def _cmd_version(ctx: _Ctx, args: argparse.Namespace) -> int:
+    home = _best_effort_home(getattr(args, "home", None))
+    payload = {
+        "ok": True,
+        "version": VERSION,
+        "python": platform.python_version(),
+        "platform": sys.platform,
+        "home": home,
+    }
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, APP_NAME, 'bold')} {VERSION}")
+        _out_line(f"Python {payload['python']} ({payload['platform']})")
+        _out_line(f"Home: {home}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_capabilities(ctx: _Ctx, args: argparse.Namespace) -> int:
+    build_parser()  # refresca el registro de parsers
+    payload = _capabilities_payload()
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, APP_NAME, 'bold')} {VERSION} — capacidades")
+        _out_line("")
+        _out_line(_paint(ctx, "Opciones globales:", "bold"))
+        for option in payload["global_options"]:
+            flags = ", ".join(option["flags"]) or option["dest"]
+            _out_line(f"  {flags:<22} {option['help']}")
+        _out_line("")
+        _out_line(_paint(ctx, "Comandos:", "bold"))
+        for command in payload["commands"]:
+            _out_line(f"  {command['command']:<15} {command['summary']}")
+        _out_line("")
+        _out_line(_paint(ctx, "Codigos de salida:", "bold"))
+        for item in payload["exit_codes"]:
+            _out_line(f"  {item['code']} {item['name']:<10} {item['description']}")
+        _out_line("")
+        _out_line("JSON completo para agentes: tgc capabilities --json")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _skill_resource() -> Any:
+    try:
+        base = importlib.resources.files("telegram_cli")
+        return base.joinpath("skill", "SKILL.md")
+    except Exception:
+        return None
+
+
+def _skill_path() -> Path:
+    resource = _skill_resource()
+    if resource is not None:
+        try:
+            path = Path(str(resource))
+            if path.is_file():
+                return path
+        except Exception:
+            pass
+    return Path(__file__).resolve().parent / "skill" / "SKILL.md"
+
+
+def _read_skill_md() -> str:
+    resource = _skill_resource()
+    if resource is not None:
+        try:
+            if resource.is_file():
+                return str(resource.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    path = _skill_path()
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliError(
+            "skill",
+            f"No se encontro el SKILL.md empaquetado ({path}): {exc}",
+            EXIT_ERROR,
+        ) from exc
+
+
+def _cmd_skill(ctx: _Ctx, args: argparse.Namespace) -> int:
+    content = _read_skill_md()
+    install_dir = getattr(args, "install", None)
+    if install_dir:
+        directory = Path(str(install_dir)).expanduser()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise CliError("skill", f"No se pudo crear el directorio {directory}: {exc}", EXIT_ERROR) from exc
+        destination = directory / "SKILL.md"
+        try:
+            destination.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            raise CliError("skill", f"No se pudo escribir {destination}: {exc}", EXIT_ERROR) from exc
+        payload = {
+            "ok": True,
+            "installed": True,
+            "path": str(destination),
+            "bytes": len(content.encode("utf-8")),
+        }
+        _emit(ctx, payload, f"Skill instalada en: {destination}")
+        return EXIT_OK
+
+    payload = {
+        "ok": True,
+        "installed": False,
+        "path": str(_skill_path()),
+        "content": content,
+    }
+    if ctx.json_mode:
+        _write_json(payload)
+    else:
+        _write(sys.stdout, content if content.endswith("\n") else content + "\n")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Comandos: vinculacion
+# ---------------------------------------------------------------------------
+class _Countdown(threading.Thread):
+    """Cuenta atras discreta en stderr mientras se espera al owner."""
+
+    def __init__(self, ctx: _Ctx, total: float | None) -> None:
+        super().__init__(name="tgc-countdown", daemon=True)
+        self._ctx = ctx
+        self._total = max(1, int(total)) if total else None
+        self._stop_event = threading.Event()
+        self._tgc_started = False
+        self._tty = False
+
+    def start(self) -> None:  # type: ignore[override]
+        if self._tgc_started:
+            return
+        self._tgc_started = True
+        try:
+            self._tty = bool(sys.stderr.isatty())
+        except Exception:
+            self._tty = False
+        if not self._tty:
+            _err_line(f"Esperando confirmacion del owner (hasta {self._total or int(DEFAULT_LINK_TIMEOUT)} s)...")
+            return
+        super().start()
+
+    def run(self) -> None:
+        started = time.monotonic()
+        total = self._total or int(DEFAULT_LINK_TIMEOUT)
+        while not self._stop_event.wait(1.0):
+            left = max(0, int(total - (time.monotonic() - started)))
+            _write(sys.stderr, f"\r  ⏳ Esperando confirmacion... {left:3d} s ")
+            if left <= 0:
+                break
+        _write(sys.stderr, "\r" + " " * 48 + "\r")
+
+    def stop(self) -> None:
+        if not self._tgc_started:
+            return
+        self._stop_event.set()
+        if self._tty and self.is_alive():
+            self.join(timeout=1.5)
+
+
+def _merge_pairing_capture(result: Any, captured: Mapping[str, Any]) -> Any:
+    """Completa el LinkResult final con datos del provisional si faltan.
+
+    El linker consume el codigo al vincular y puede devolver el resultado final
+    con ``pairing_code=None``; el contrato del CLI (§12) pide incluir el codigo
+    usado en el JSON (ya consumido: un solo uso). Solo rellenamos huecos.
+    """
+    for key, value in captured.items():
+        if value in (None, "", [], {}):
+            continue
+        if getattr(result, key, None) in (None, "", [], {}):
+            try:
+                setattr(result, key, value)
+            except Exception:
+                pass
+    return result
+
+
+def _link_timeout(ctx: _Ctx, args: argparse.Namespace) -> float:
+    if getattr(args, "timeout", None) is not None:
+        value = float(args.timeout)
+        if value <= 0:
+            raise UsageError("--timeout debe ser mayor que 0.")
+        return value
+    try:
+        return float(ctx.settings.default("link_timeout", DEFAULT_LINK_TIMEOUT))
+    except Exception:
+        return float(DEFAULT_LINK_TIMEOUT)
+
+
+def _render_qr_ascii(text: str) -> str | None:
+    qr = _optional_module("qr")
+    if qr is None:
+        return None
+    try:
+        code = qr.encode(text)
+        try:
+            charset = qr.pick_charset(sys.stderr)
+        except Exception:
+            charset = "ascii"
+        return str(qr.render_ascii(code, charset=charset))
+    except Exception:
+        return None
+
+
+def _show_link_instructions(
+    ctx: _Ctx,
+    result: Any,
+    timeout: float | None,
+    *,
+    render_qr: bool = True,
+) -> None:
+    """Instrucciones humanas de vinculacion SIEMPRE a stderr (nunca stdout).
+
+    Se puede llamar varias veces durante el flujo (el metodo QR avisa primero con
+    la URL de la pagina y despues con el deep link); cada llamada imprime solo lo
+    que aun no se ha mostrado.
+    """
+    shown = ctx._link_shown
+    try:
+        payload = _obj_dict(result)
+        link = payload.get("link") if isinstance(payload.get("link"), Mapping) else {}
+        bot = payload.get("bot_username") or link.get("bot_username")
+        code = payload.get("pairing_code")
+        deep = payload.get("deep_link")
+        if not deep and bot and code:
+            deep = f"https://t.me/{bot}?start={code}"
+        url = payload.get("url")
+        message = payload.get("message")
+
+        lines: list[str] = []
+        if not shown.get("header"):
+            lines.append("")
+            lines.append(_paint(ctx, "─" * 62, "dim", stream=sys.stderr))
+            lines.append(_paint(ctx, "Vincula tu cuenta de Telegram (solo una vez)", "bold", stream=sys.stderr))
+            if bot:
+                lines.append(f"  Bot: @{bot}")
+            shown["header"] = True
+        if url and not shown.get("url"):
+            lines.append("  • Abre esta URL en el navegador del movil (misma WiFi) y pega ahi el token:")
+            lines.append(f"     {url}")
+            lines.append("     El token se transfiere cifrado; nunca se muestra en pantalla.")
+            shown["url"] = True
+        if deep and not shown.get("deep"):
+            lines.append("  • O abre este enlace en el movil y pulsa Start:")
+            lines.append(f"     {deep}")
+            shown["deep"] = True
+        if code and not shown.get("code"):
+            lines.append("  • O envia al bot este mensaje:")
+            lines.append(f"     /start {code}")
+            lines.append("")
+            # Formato EXACTO que parsean los tests y documenta la skill.
+            lines.append(f"Código de vinculación: {code}")
+            shown["code"] = True
+        if code and timeout and not shown.get("ttl"):
+            lines.append(_paint(ctx, f"  Caduca en {int(timeout)} s y es de un solo uso.", "dim", stream=sys.stderr))
+            shown["ttl"] = True
+        if message and not shown.get("message"):
+            lines.append(_paint(ctx, f"  {message}", "dim", stream=sys.stderr))
+            shown["message"] = True
+        if lines:
+            _write(sys.stderr, "\n".join(lines) + "\n")
+
+        if render_qr and deep and not shown.get("qr"):
+            shown["qr"] = True
+            qr_ascii = payload.get("qr_ascii") or getattr(result, "qr_ascii", None)
+            if not qr_ascii:
+                qr_ascii = _render_qr_ascii(str(deep))
+                try:
+                    setattr(result, "qr_ascii", qr_ascii)
+                except Exception:
+                    pass
+            if qr_ascii:
+                _write(sys.stderr, str(qr_ascii).rstrip("\n") + "\n")
+            else:
+                qr_png = payload.get("qr_png") or getattr(result, "qr_png", None)
+                if qr_png:
+                    _err_line(f"QR en imagen: {qr_png}")
+                else:
+                    _err_line("Aviso: no se pudo dibujar el QR; usa el enlace o el codigo de arriba.")
+    except Exception as exc:  # nunca romper la vinculacion por un fallo de impresion
+        try:
+            fallback_code = _obj_dict(result).get("pairing_code")
+            if fallback_code and not shown.get("code"):
+                shown["code"] = True
+                _err_line(f"Código de vinculación: {fallback_code}")
+        except Exception:
+            pass
+        _err_line(f"Aviso: no se pudieron mostrar todas las instrucciones ({_redact(exc)}).")
+
+
+def _link_payload(result: Any) -> dict[str, Any]:
+    payload = _obj_dict(result)
+    payload.setdefault("ok", True)
+    payload["ok"] = bool(payload.get("ok", True))
+    link = payload.get("link")
+    if isinstance(link, Mapping):
+        owner = link.get("owner")
+        if isinstance(owner, Mapping) and owner:
+            payload.setdefault(
+                "owner",
+                {
+                    "user_id": owner.get("user_id") or owner.get("id"),
+                    "username": owner.get("username"),
+                    "first_name": owner.get("first_name"),
+                },
+            )
+        if not payload.get("bot_username"):
+            payload["bot_username"] = link.get("bot_username")
+    payload.setdefault("method", None)
+    payload.setdefault("pairing_code", None)
+    payload.setdefault("deep_link", None)
+    payload.setdefault("warnings", [])
+    return payload
+
+
+def _finish_link(ctx: _Ctx, result: Any, *, timeout: float | None, render_qr: bool) -> int:
+    if render_qr:
+        payload = _obj_dict(result)
+        if not payload.get("qr_ascii") and payload.get("deep_link"):
+            qr_ascii = _render_qr_ascii(str(payload["deep_link"]))
+            if qr_ascii:
+                try:
+                    setattr(result, "qr_ascii", qr_ascii)
+                except Exception:
+                    pass
+    payload = _link_payload(result)
+
+    def human() -> None:
+        bot = payload.get("bot_username") or "bot"
+        _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion completada con @{bot}")
+        owner = payload.get("owner") or {}
+        if isinstance(owner, Mapping) and owner:
+            who = f"@{owner.get('username')}" if owner.get("username") else str(owner.get("user_id") or "?")
+            _out_line(f"  Owner: {who}")
+        _out_line(f"  Metodo: {payload.get('method') or 'token'}")
+
+    _emit(ctx, payload, human)
+    for warning in payload.get("warnings") or []:
+        if warning:
+            ctx.progress(f"Aviso: {warning}")
+    return EXIT_OK
+
+
+def _cmd_link(ctx: _Ctx, args: argparse.Namespace) -> int:
+    method_pos = getattr(args, "method_pos", None)
+    method_flag = getattr(args, "method", None)
+    if method_pos and method_flag and method_pos != method_flag:
+        raise UsageError(f"Metodo contradictorio: posicional {method_pos!r} y --method {method_flag!r}.")
+    method = method_flag or method_pos or "token"
+
+    if method == "lan":
+        if args.serve and args.join:
+            raise UsageError("Usa solo uno de --serve o --join.")
+        if not args.serve and not args.join:
+            raise UsageError("`tgc link lan` requiere --serve o --join.")
+        return _cmd_link_lan(ctx, args, "serve" if args.serve else "join")
+    if args.serve or args.join:
+        raise UsageError("--serve y --join solo se usan con `tgc link lan`.")
+
+    if method == "qr":
+        return _cmd_link_qr(ctx, args)
+
+    token = (getattr(args, "token", None) or os.environ.get("TGC_BOT_TOKEN") or "").strip()
+    if not token:
+        if not sys.stdin.isatty():
+            raise UsageError(
+                "Falta el token: usa --token TOKEN o la variable TGC_BOT_TOKEN "
+                "(no hay TTY para pedirlo de forma oculta)."
+            )
+        try:
+            token = getpass.getpass("Token del bot (@BotFather), no se mostrara: ").strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise CliError("cancelled", "Vinculacion cancelada.", EXIT_ERROR) from exc
+    if not token:
+        raise UsageError("El token esta vacio.")
+
+    timeout = _link_timeout(ctx, args)
+    render_qr = method != "code" and not bool(args.no_qr)
+    linker = _new_linker(ctx)
+    api_base = getattr(args, "api_base", None) or None
+    countdown = _Countdown(ctx, timeout)
+    captured: dict[str, Any] = {}
+
+    def on_pairing(provisional: Any) -> None:
+        info = _obj_dict(provisional)
+        for key in ("pairing_code", "deep_link", "qr_ascii", "qr_png", "url", "bot_username"):
+            if info.get(key):
+                captured.setdefault(key, info[key])
+        _show_link_instructions(ctx, provisional, timeout, render_qr=render_qr)
+        countdown.start()
+
+    supports = _param_names(linker, "link_with_token")
+    try:
+        try:
+            if supports is not None and "on_pairing" in supports:
+                result = linker.link_with_token(
+                    token,
+                    api_base=api_base,
+                    method=method,
+                    force=bool(args.force),
+                    pair_timeout=timeout,
+                    render_qr=render_qr,
+                    on_pairing=on_pairing,
+                )
+            else:
+                raise TypeError("on_pairing no soportado")
+        except TypeError as exc:
+            text = str(exc)
+            if "on_pairing" not in text and "unexpected keyword" not in text:
+                raise
+            if supports is not None and "on_pairing" in supports:
+                # La firma dice aceptarlo pero la implementacion no: degradamos.
+                ctx.progress(
+                    "Aviso: esta version de linker no acepta on_pairing; "
+                    "las instrucciones se mostraran al terminar."
+                )
+            else:
+                ctx.progress(
+                    "Aviso: esta version de linker no soporta on_pairing; "
+                    "las instrucciones se mostraran al terminar."
+                )
+            result = linker.link_with_token(
+                token,
+                api_base=api_base,
+                method=method,
+                force=bool(args.force),
+                pair_timeout=timeout,
+                render_qr=render_qr,
+            )
+            _show_link_instructions(ctx, result, timeout, render_qr=render_qr)
+    finally:
+        countdown.stop()
+    _merge_pairing_capture(result, captured)
+    return _finish_link(ctx, result, timeout=timeout, render_qr=render_qr)
+
+
+def _cmd_link_qr(ctx: _Ctx, args: argparse.Namespace) -> int:
+    timeout = _link_timeout(ctx, args)
+    render_qr = not bool(args.no_qr)
+    linker = _new_linker(ctx)
+    api_base = getattr(args, "api_base", None) or None
+    countdown = _Countdown(ctx, timeout)
+    captured: dict[str, Any] = {}
+
+    def on_pairing(provisional: Any) -> None:
+        info = _obj_dict(provisional)
+        for key in ("pairing_code", "deep_link", "qr_ascii", "qr_png", "url", "bot_username"):
+            if info.get(key):
+                captured.setdefault(key, info[key])
+        _show_link_instructions(ctx, provisional, timeout, render_qr=render_qr)
+        countdown.start()
+
+    supports = _param_names(linker, "link_qr")
+    try:
+        try:
+            if supports is not None and "on_pairing" in supports:
+                result = linker.link_qr(
+                    token=getattr(args, "token", None) or None,
+                    api_base=api_base,
+                    force=bool(args.force),
+                    timeout=timeout,
+                    on_pairing=on_pairing,
+                )
+            else:
+                raise TypeError("on_pairing no soportado")
+        except TypeError as exc:
+            text = str(exc)
+            if "on_pairing" not in text and "unexpected keyword" not in text:
+                raise
+            ctx.progress(
+                "Aviso: esta version de linker no soporta on_pairing; "
+                "las instrucciones se mostraran al terminar."
+            )
+            result = linker.link_qr(
+                token=getattr(args, "token", None) or None,
+                api_base=api_base,
+                force=bool(args.force),
+                timeout=timeout,
+            )
+            _show_link_instructions(ctx, result, timeout, render_qr=render_qr)
+    finally:
+        countdown.stop()
+    _merge_pairing_capture(result, captured)
+    return _finish_link(ctx, result, timeout=timeout, render_qr=render_qr)
+
+
+def _cmd_link_lan(ctx: _Ctx, args: argparse.Namespace, role: str) -> int:
+    timeout = _link_timeout(ctx, args)
+    linker = _new_linker(ctx)
+    if role == "serve" and not args.yes and not sys.stdin.isatty():
+        raise CliError(
+            "denied",
+            "Publicar el link por LAN requiere aprobacion explicita: usa --yes.",
+            EXIT_DENIED,
+        )
+    try:
+        result = linker.link_lan(
+            role=role,
+            code=getattr(args, "code", None),
+            peer=getattr(args, "peer", None),
+            timeout=timeout,
+            auto_approve=bool(args.yes),
+        )
+    except TypeError:
+        result = linker.link_lan(
+            role=role,
+            code=getattr(args, "code", None),
+            peer=getattr(args, "peer", None),
+            timeout=timeout,
+        )
+    payload = _link_payload(result)
+
+    def human() -> None:
+        if role == "serve":
+            _out_line(f"{_paint(ctx, '✅', 'green')} Link publicado para transferencia LAN.")
+            code = payload.get("pairing_code")
+            if code:
+                _out_line(f"  Código de vinculación: {code}")
+                _out_line(f"  En el otro equipo: tgc link lan --join --code {code}")
+            else:
+                _out_line("  En el otro equipo: tgc link lan --join --code <CODIGO>")
+        else:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion recibida por LAN.")
+            bot = payload.get("bot_username")
+            if bot:
+                _out_line(f"  Bot: @{bot}")
+        for warning in payload.get("warnings") or []:
+            if warning:
+                ctx.progress(f"Aviso: {warning}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _confirm(ctx: _Ctx, prompt: str) -> bool:
+    if not sys.stdin.isatty():
+        ctx.progress("Sin TTY para confirmar: continuando (equivalente a --yes).")
+        return True
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in _TRUTHY
+
+
+def _cmd_unlink(ctx: _Ctx, args: argparse.Namespace) -> int:
+    linker = _new_linker(ctx)
+    if not args.yes and not _confirm(ctx, "¿Desvincular el bot y borrar el token? [s/N] "):
+        raise CliError("cancelled", "Operacion cancelada por el usuario.", EXIT_ERROR)
+    unlinked = True
+    try:
+        linker.unlink(keep_token=bool(args.keep_token))
+    except Exception as exc:
+        if _is_link_error(exc, "not_linked"):
+            unlinked = False
+        else:
+            raise
+    payload = {"ok": True, "unlinked": unlinked, "kept_token": bool(args.keep_token)}
+
+    def human() -> None:
+        if unlinked:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion eliminada.")
+            if args.keep_token:
+                _out_line("  El token se conservo; solo se borro el owner.")
+        else:
+            _out_line("No habia ninguna vinculacion que eliminar.")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Comandos: estado y daemon
+# ---------------------------------------------------------------------------
+def _cmd_status(ctx: _Ctx, args: argparse.Namespace) -> int:
+    config = _require_module("config")
+    transport = _require_module("transport")
+    paths = ctx.paths
+    link = config.load_link(paths)
+    running = False
+    status_data: dict[str, Any] | None = None
+    info = None
+    try:
+        info = transport.daemon_info(paths)
+        if info is not None:
+            running = bool(transport.is_alive(paths))
+    except Exception:
+        running = False
+    if running:
+        try:
+            data = _ipc_call(ctx, Op.STATUS, {}, timeout=5.0, retries=0)
+            if isinstance(data, Mapping):
+                status_data = dict(data)
+        except Exception as exc:
+            # El daemon sigue vivo aunque la op status falle: no lo damos por caido.
+            ctx.progress(f"Aviso: no se pudo consultar el estado del daemon ({_redact(exc)}).")
+    if status_data is None:
+        status_data = _status_from_disk(link, paths)
+    status_data["running"] = bool(running)
+    status_data.setdefault("linked", bool(getattr(link, "is_linked", False)))
+    payload = {
+        "ok": True,
+        "running": bool(running),
+        "linked": bool(status_data.get("linked", getattr(link, "is_linked", False))),
+        "daemon": status_data,
+        "home": str(paths.root),
+    }
+
+    def human() -> None:
+        if running:
+            pid = payload["daemon"].get("pid")
+            port = payload["daemon"].get("port")
+            uptime = payload["daemon"].get("uptime")
+            uptime_txt = f", uptime {_format_seconds(uptime)}" if uptime else ""
+            _out_line(
+                f"{_paint(ctx, '●', 'green')} Daemon: en ejecucion "
+                f"(pid {pid}, puerto {port}{uptime_txt})"
+            )
+        else:
+            _out_line(f"{_paint(ctx, '○', 'grey')} Daemon: sin daemon")
+        linked = payload["linked"]
+        bot = payload["daemon"].get("bot_username")
+        owner = payload["daemon"].get("owner_username")
+        if linked:
+            detail = f"si — @{bot}" if bot else "si"
+            if owner:
+                detail += f" (owner @{owner})"
+        else:
+            detail = "no"
+        _out_line(f"  Vinculado: {detail}")
+        pending = payload["daemon"].get("pending")
+        if pending:
+            _out_line(f"  Preguntas pendientes: {pending}")
+        _out_line(f"  Home: {payload['home']}")
+        if not running:
+            _out_line(_paint(ctx, "  Pista: `tgc serve` lo arranca (o cualquier comando lo auto-arranca).", "dim"))
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _status_from_disk(link: Any, paths: Any) -> dict[str, Any]:
+    protocol = _require_module("protocol")
+    base = dataclasses.asdict(protocol.DaemonStatus.from_dict({}))
+    owner = getattr(link, "owner", None)
+    base.update(
+        {
+            "running": False,
+            "linked": bool(getattr(link, "is_linked", False)),
+            "version": VERSION,
+            "bot_username": getattr(link, "bot_username", None),
+            "owner_username": getattr(owner, "username", None) if owner else None,
+            "owner_user_id": getattr(owner, "user_id", None) if owner else None,
+            "chat_id": getattr(owner, "chat_id", None) if owner else None,
+            "api_base": getattr(link, "api_base", API_BASE_DEFAULT) or API_BASE_DEFAULT,
+            "home": str(paths.root),
+        }
+    )
+    return base
+
+
+def _cmd_doctor(ctx: _Ctx, args: argparse.Namespace) -> int:
+    paths = ctx.paths
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, status: str, detail: str, hint: str | None = None) -> None:
+        entry: dict[str, Any] = {"name": name, "status": status, "detail": _redact(detail)}
+        if hint:
+            entry["hint"] = hint
+        checks.append(entry)
+
+    # Python
+    python_ok = sys.version_info >= (3, 10)
+    add(
+        "python",
+        "ok" if python_ok else "fail",
+        f"{platform.python_version()} ({sys.executable})",
+        None if python_ok else "Se requiere Python 3.10 o superior.",
+    )
+
+    # Home y permisos
+    try:
+        paths.ensure()
+        probe = Path(paths.root) / f".tgc-doctor-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        add("home", "ok", f"{paths.root} (escritura OK)")
+    except Exception as exc:
+        add("home", "fail", f"{paths.root}: {_redact(exc)}", "Revisa permisos del directorio o usa --home.")
+
+    # Cifrado del token
+    crypto = _optional_module("crypto")
+    if crypto is None:
+        add("crypto", "fail", "modulo crypto no disponible")
+    else:
+        try:
+            has_backend = bool(crypto.has_crypto_backend())
+        except Exception:
+            has_backend = False
+        if has_backend:
+            key_file = getattr(paths, "key_file", None)
+            key_exists = bool(key_file and Path(key_file).exists())
+            detail = "cryptography disponible"
+            detail += " · clave local presente" if key_exists else " · la clave local se creara al primer uso"
+            add("crypto", "ok", detail)
+        else:
+            add(
+                "crypto",
+                "warn",
+                "sin cryptography: token en base64 (0600) y vinculacion LAN deshabilitada",
+                "Instala telegram-cli[crypto] para cifrado real.",
+            )
+
+    # Vinculacion
+    link = None
+    config = _optional_module("config")
+    if config is None:
+        add("link", "fail", "modulo config no disponible")
+    else:
+        try:
+            link = config.load_link(paths)
+            if getattr(link, "is_linked", False):
+                owner = getattr(link, "owner", None)
+                who = (
+                    f"@{getattr(owner, 'username', '')}"
+                    if owner and getattr(owner, "username", None)
+                    else str(getattr(owner, "user_id", "?"))
+                )
+                add("link", "ok", f"vinculado a @{getattr(link, 'bot_username', '?')} (owner {who})")
+            else:
+                add("link", "warn", "sin vincular", "Ejecuta `tgc link`.")
+        except Exception as exc:
+            add("link", "fail", f"no se pudo leer link.json: {_redact(exc)}")
+
+    # Token (getMe redactado)
+    if link is not None and getattr(link, "is_linked", False):
+        try:
+            token = crypto.decrypt_secret(paths, link.token_enc) if crypto is not None else ""
+            api = _require_module("api")
+            client = api.TelegramAPI(
+                token,
+                base_url=getattr(link, "api_base", API_BASE_DEFAULT) or API_BASE_DEFAULT,
+                timeout=10.0,
+                retries=1,
+            )
+            me = client.get_me()
+            username = (me or {}).get("username") if isinstance(me, Mapping) else None
+            redacted = _redact(token)
+            add("token", "ok", f"getMe OK: @{username or '?'} (token {redacted})")
+        except Exception as exc:
+            api_module = _optional_module("api")
+            telegram_error = getattr(api_module, "TelegramError", None) if api_module else None
+            code = getattr(exc, "code", None)
+            hard_fail = bool(telegram_error is not None and isinstance(exc, telegram_error) and code in (401, 404))
+            add(
+                "token",
+                "fail" if hard_fail else "warn",
+                f"getMe fallo: {_redact(exc)}",
+                "Revisa el token; si cambio, `tgc link --force`."
+                if hard_fail
+                else "Puede ser un problema de red o del api_base.",
+            )
+    else:
+        add("token", "warn", "sin token (no vinculado)")
+
+    # Daemon
+    transport = _optional_module("transport")
+    if transport is None:
+        add("daemon", "fail", "modulo transport no disponible")
+    else:
+        try:
+            info = transport.daemon_info(paths)
+            if info is not None and transport.is_alive(paths):
+                add(
+                    "daemon",
+                    "ok",
+                    f"en ejecucion (pid {getattr(info, 'pid', '?')}, "
+                    f"puerto {getattr(info, 'port', '?')}, version {getattr(info, 'version', '?')})",
+                )
+            else:
+                add(
+                    "daemon",
+                    "warn",
+                    "sin daemon (se auto-arranca al usar un comando)",
+                    "`tgc serve` lo arranca explicitamente.",
+                )
+        except Exception as exc:
+            add("daemon", "warn", f"no se pudo comprobar: {_redact(exc)}")
+
+    # QR
+    qr_module = _optional_module("qr")
+    if qr_module is None:
+        add("qr", "warn", "encoder QR no disponible", "El QR ASCII podria no funcionar.")
+    else:
+        try:
+            charset = str(qr_module.pick_charset(sys.stdout))
+        except Exception:
+            charset = "?"
+        try:
+            pillow = bool(qr_module.has_pillow())
+        except Exception:
+            pillow = False
+        add(
+            "qr",
+            "ok",
+            f"encoder QR disponible · charset {charset} · PNG {'si' if pillow else 'no (Pillow opcional)'}",
+        )
+
+    # Dependencias opcionales
+    available: list[str] = []
+    missing: list[str] = []
+    for module_name, label in (("yaml", "PyYAML"), ("rich", "rich")):
+        if _optional_module(module_name) is not None:
+            available.append(label)
+        else:
+            missing.append(label)
+    status = "ok" if not missing else "warn"
+    detail = f"disponibles: {', '.join(available) or 'ninguna'}"
+    if missing:
+        detail += f" · faltan: {', '.join(missing)}"
+    add("optional", status, detail, None if not missing else "Opcionales: no afectan a lo esencial.")
+
+    # api_base
+    base = (
+        os.environ.get(ENV_API_BASE)
+        or (getattr(link, "api_base", None) if link is not None else None)
+        or API_BASE_DEFAULT
+    )
+    secure = str(base).startswith("https://") or str(base).startswith(("http://127.0.0.1", "http://localhost"))
+    add(
+        "api_base",
+        "ok" if secure else "warn",
+        str(base),
+        None if secure else "Sin TLS: usa solo en una LAN de confianza.",
+    )
+
+    healthy = not any(check["status"] == "fail" for check in checks)
+    payload = {"ok": True, "healthy": healthy, "checks": checks, "home": str(paths.root), "version": VERSION}
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, 'tgc doctor', 'bold')} — diagnostico de la instalacion")
+        for check in checks:
+            status = check["status"]
+            label = {"ok": " OK  ", "warn": "AVISO", "fail": "FALLO"}.get(status, status.upper())
+            color = {"ok": "green", "warn": "yellow", "fail": "red"}.get(status, "grey")
+            _out_line(f"  [{_paint(ctx, label, color)}] {check['name']}: {check['detail']}")
+            if check.get("hint"):
+                _out_line(f"          → {check['hint']}")
+        fails = sum(1 for check in checks if check["status"] == "fail")
+        warns = sum(1 for check in checks if check["status"] == "warn")
+        if healthy:
+            summary = f"saludable ({fails} fallos, {warns} avisos)"
+        else:
+            summary = f"con problemas ({fails} fallos, {warns} avisos)"
+        _out_line("")
+        _out_line(f"Resultado: {_paint(ctx, summary, 'green' if healthy else 'red')}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_serve(ctx: _Ctx, args: argparse.Namespace) -> int:
+    paths = ctx.paths
+    daemon_module = _optional_module("daemon")
+    if args.foreground:
+        if daemon_module is None:
+            raise CliError("daemon", "El modulo daemon no esta disponible.", EXIT_DAEMON)
+        ctx.progress("Daemon en primer plano (Ctrl+C para detenerlo)...")
+        if ctx.json_mode:
+            _write_json({"ok": True, "event": "started", "foreground": True, "pid": os.getpid()})
+        code = int(daemon_module.run_daemon(paths) or 0)
+        if ctx.json_mode:
+            _write_json({"ok": True, "event": "stopped", "foreground": True, "exit_code": code})
+        return code
+
+    transport = _require_module("transport")
+    alive = False
+    info = None
+    try:
+        info = transport.daemon_info(paths)
+        if info is not None:
+            alive = bool(transport.is_alive(paths))
+    except Exception:
+        alive = False
+    if alive:
+        payload = {
+            "ok": True,
+            "started": False,
+            "already_running": True,
+            "pid": getattr(info, "pid", None),
+            "port": getattr(info, "port", None),
+            "version": getattr(info, "version", None),
+            "home": str(paths.root),
+        }
+        _emit(
+            ctx,
+            payload,
+            f"{_paint(ctx, '●', 'green')} El daemon ya estaba en ejecucion "
+            f"(pid {payload['pid']}, puerto {payload['port']}).",
+        )
+        return EXIT_OK
+    ctx.progress("Arrancando daemon...")
+    spawned = transport.spawn_daemon(paths, wait=20.0)
+    payload = {
+        "ok": True,
+        "started": True,
+        "already_running": False,
+        "pid": getattr(spawned, "pid", None),
+        "port": getattr(spawned, "port", None),
+        "version": getattr(spawned, "version", None),
+        "home": str(paths.root),
+    }
+    _emit(
+        ctx,
+        payload,
+        f"{_paint(ctx, '✅', 'green')} Daemon iniciado (pid {payload['pid']}, puerto {payload['port']}).",
+    )
+    return EXIT_OK
+
+
+def _cmd_stop(ctx: _Ctx, args: argparse.Namespace) -> int:
+    transport = _require_module("transport")
+    was_running = False
+    try:
+        info = transport.daemon_info(ctx.paths)
+        was_running = bool(info is not None and transport.is_alive(ctx.paths))
+    except Exception:
+        was_running = False
+    result = bool(transport.stop_daemon(ctx.paths, wait=5.0))
+    payload = {"ok": True, "stopped": bool(was_running and result)}
+
+    def human() -> None:
+        if payload["stopped"]:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Daemon detenido.")
+        else:
+            _out_line("No habia ningun daemon en ejecucion.")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_logs(ctx: _Ctx, args: argparse.Namespace) -> int:
+    path = Path(ctx.paths.log_file)
+    limit = max(1, int(getattr(args, "lines", 50) or 50))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        exists = True
+    except FileNotFoundError:
+        text = ""
+        exists = False
+    except OSError as exc:
+        raise CliError("logs", f"No se pudo leer el log {path}: {exc}", EXIT_ERROR) from exc
+    lines = text.splitlines()[-limit:] if text else []
+    if args.follow:
+        return _follow_logs(ctx, path, lines)
+    payload = {"ok": True, "path": str(path), "lines": lines, "follow": False, "exists": exists}
+
+    def human() -> None:
+        if not exists:
+            _out_line("Aun no hay logs (el daemon no se ha ejecutado).")
+            return
+        if not lines:
+            _out_line("(log vacio)")
+            return
+        for line in lines:
+            _out_line(line)
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _follow_logs(ctx: _Ctx, path: Path, initial: list[str]) -> int:
+    if ctx.json_mode:
+        _write_json({"ok": True, "path": str(path), "lines": initial, "follow": True, "event": "following"})
+    else:
+        for line in initial:
+            _out_line(line)
+        ctx.progress("Siguiendo el log (Ctrl+C para salir)...")
+    try:
+        while not path.exists():
+            time.sleep(0.3)
+        handle = open(path, "r", encoding="utf-8", errors="replace")  # noqa: SIM115 - se cierra abajo
+    except (OSError, KeyboardInterrupt):
+        return EXIT_OK
+    try:
+        handle.seek(0, os.SEEK_END)
+        while True:
+            line = handle.readline()
+            if not line:
+                try:
+                    time.sleep(0.3)
+                except KeyboardInterrupt:
+                    break
+                continue
+            clean = line.rstrip("\n")
+            if ctx.json_mode:
+                _write_json({"ok": True, "event": "line", "line": clean, "path": str(path)})
+            else:
+                _out_line(clean)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            handle.close()
+        except Exception:
+            pass
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Comandos: envios
+# ---------------------------------------------------------------------------
+def _build_files(ctx: _Ctx, args: argparse.Namespace) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    specs: list[tuple[str, str | None]] = []
+    for raw in getattr(args, "file", []) or []:
+        specs.append((str(raw), None))
+    for attr, kind in (("photo", "photo"), ("video", "video"), ("audio", "audio"), ("document", "document")):
+        for raw in getattr(args, attr, []) or []:
+            specs.append((str(raw), kind))
+    for raw, kind in specs:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_file():
+            raise UsageError(f"Archivo no encontrado: {raw}")
+        entry: dict[str, Any] = {"path": str(candidate.resolve())}
+        resolved_kind = kind or _detect_media_kind(candidate)
+        if resolved_kind:
+            entry["kind"] = resolved_kind
+        files.append(entry)
+    caption = getattr(args, "caption", None)
+    if caption:
+        if not files:
+            raise UsageError("--caption requiere al menos un archivo.")
+        files[0]["caption"] = caption
+    return files
+
+
+def _cmd_send(ctx: _Ctx, args: argparse.Namespace) -> int:
+    files = _build_files(ctx, args)
+    text = getattr(args, "text", None)
+    if not text and not files:
+        raise UsageError(
+            "Nada que enviar: escribe un texto o usa --file/--photo/--video/--audio/--document."
+        )
+    _require_linked(ctx)
+    params: dict[str, Any] = {}
+    if text:
+        prepared, parse_mode = _prepare_text(getattr(args, "format", "plain"), text)
+        params["text"] = prepared
+        if parse_mode:
+            params["parse_mode"] = parse_mode
+    if files:
+        params["files"] = files
+    if getattr(args, "silent", False):
+        params["disable_notification"] = True
+    if getattr(args, "reply_to", None) is not None:
+        params["reply_to"] = int(args.reply_to)
+    ctx.progress("Enviando...")
+    data = _ipc_call(ctx, Op.SEND, params, timeout=max(120.0, _request_timeout(ctx) * 2))
+    message_ids = data.get("message_ids")
+    if not isinstance(message_ids, list):
+        single = data.get("message_id")
+        message_ids = [single] if single is not None else []
+    payload = {
+        "ok": True,
+        "message_ids": message_ids,
+        "sent_at": data.get("sent_at"),
+    }
+
+    def human() -> None:
+        count = len(message_ids)
+        ids = ", ".join(str(item) for item in message_ids) if message_ids else "?"
+        suffix = "s" if count != 1 else ""
+        _out_line(f"{_paint(ctx, '✅', 'green')} Enviado ({count} mensaje{suffix}; ids {ids}).")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _build_ask_options(args: argparse.Namespace) -> list[dict[str, Any]]:
+    raw_values: list[str] = []
+    for raw in getattr(args, "option", []) or []:
+        raw_values.append(str(raw))
+    for chunk in getattr(args, "options", []) or []:
+        for piece in str(chunk).split(","):
+            if piece.strip():
+                raw_values.append(piece.strip())
+    options: list[AskOption] = []
+    for raw in raw_values:
+        value = raw.strip()
+        if not value:
+            continue
+        if "," in value:
+            raw_value, raw_label = value.split(",", 1)
+            raw_value = raw_value.strip()
+            label = raw_label.strip() or raw_value
+            options.append(AskOption(label=label, value=raw_value))
+        else:
+            options.append(AskOption(label=value, value=value))
+    if getattr(args, "multi", False) and not options:
+        raise UsageError("--multi requiere al menos una opcion (--option o --options).")
+    return [dataclasses.asdict(option) for option in options]
+
+
+def _cmd_ask(ctx: _Ctx, args: argparse.Namespace) -> int:
+    options = _build_ask_options(args)
+    timeout = (
+        float(args.timeout)
+        if getattr(args, "timeout", None) is not None
+        else float(ctx.settings.default("ask_timeout", DEFAULT_ASK_TIMEOUT))
+    )
+    if timeout <= 0:
+        raise UsageError("--timeout debe ser mayor que 0.")
+    _require_linked(ctx)
+    params: dict[str, Any] = {"text": args.text, "options": options, "timeout": timeout}
+    params["allow_free_text"] = bool(getattr(args, "free_text", False)) or not options
+    if getattr(args, "multi", False):
+        params["multi"] = True
+    if getattr(args, "header", None):
+        params["header"] = args.header
+
+    if getattr(args, "no_wait", False):
+        data = _ipc_call(ctx, Op.ASK_START, params, timeout=30.0)
+        payload = {
+            "ok": True,
+            "status": "pending",
+            "request_id": data.get("request_id"),
+            "message_id": data.get("message_id"),
+        }
+
+        def human() -> None:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Pregunta enviada: {payload['request_id']}")
+            _out_line(f"  Recoge la respuesta con: tgc wait {payload['request_id']}")
+            _out_line("  (tambien puedes verla con `tgc pending`)")
+
+        _emit(ctx, payload, human)
+        return EXIT_OK
+
+    ctx.progress("Pregunta enviada. Esperando respuesta...")
+    events = _ipc_stream_events(ctx, Op.ASK, params, timeout=timeout + 30.0)
+    result = _result_from_events(events, AskResult)
+    return _emit_ask_result(ctx, result)
+
+
+def _cmd_wait(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    params: dict[str, Any] = {"request_id": args.rid}
+    if getattr(args, "timeout", None) is not None:
+        timeout = float(args.timeout)
+        if timeout <= 0:
+            raise UsageError("--timeout debe ser mayor que 0.")
+        params["timeout"] = timeout
+    ctx.progress(f"Esperando la respuesta de {args.rid}...")
+    events = _ipc_stream_events(
+        ctx,
+        Op.ASK_RESULT,
+        params,
+        timeout=(params.get("timeout", 0) + 30.0) if params.get("timeout") else None,
+    )
+    result = _result_from_events(events, AskResult)
+    return _emit_ask_result(ctx, result)
+
+
+def _cmd_cancel(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    _ipc_call(ctx, Op.CANCEL, {"request_id": args.rid}, timeout=15.0)
+    payload = {"ok": True, "request_id": args.rid, "cancelled": True}
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, '✅', 'green')} Pregunta cancelada: {args.rid}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_pending(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    data = _ipc_call(ctx, Op.PENDING, {}, timeout=15.0)
+    items = data.get("items")
+    if not isinstance(items, list):
+        items = []
+    payload = {"ok": True, "items": items, "count": len(items)}
+
+    def human() -> None:
+        if not items:
+            _out_line("No hay preguntas pendientes.")
+            return
+        _out_line(f"Preguntas pendientes ({len(items)}):")
+        for item in items:
+            if not isinstance(item, Mapping):
+                _out_line(f"  · {item}")
+                continue
+            rid = item.get("request_id") or "?"
+            kind = item.get("kind") or "ask"
+            text = _clip(item.get("text") or "", 60)
+            left = item.get("seconds_left")
+            left_txt = f" · quedan {_format_seconds(left)}" if left is not None else ""
+            _out_line(f"  · {rid} ({kind}) — {text}{left_txt}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Comandos: menus y formularios
+# ---------------------------------------------------------------------------
+def _load_spec(args: argparse.Namespace) -> Any:
+    menus = _require_module("menus")
+    file_arg = getattr(args, "file", None)
+    inline_arg = getattr(args, "inline", None)
+    if bool(file_arg) == bool(inline_arg):
+        raise UsageError("Usa exactamente uno de --file SPEC o --inline JSON.")
+    if file_arg:
+        path = Path(str(file_arg)).expanduser()
+        if not path.is_file():
+            raise UsageError(f"No existe el archivo de spec: {file_arg}")
+        try:
+            return menus.load_spec(path)
+        except Exception as exc:
+            raise CliError("spec", f"No se pudo leer el spec {path}: {_redact(exc)}", EXIT_ERROR) from exc
+    try:
+        data = json.loads(str(inline_arg))
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"--inline no es JSON valido: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise UsageError("--inline debe ser un objeto JSON.")
+    return dict(data)
+
+
+def _spec_kind(data: Any) -> str:
+    if isinstance(data, Mapping):
+        menus = _optional_module("menus")
+        if menus is not None:
+            try:
+                return str(menus.detect_spec_kind(dict(data)))
+            except Exception:
+                pass
+        return "form" if "questions" in data else "menu"
+    name = type(data).__name__.lower()
+    return "form" if "form" in name else "menu"
+
+
+def _menu_spec_from(menus: Any, data: Any) -> Any:
+    if isinstance(data, Mapping):
+        return menus.menu_from_dict(dict(data))
+    return data
+
+
+def _form_spec_from(menus: Any, data: Any) -> Any:
+    if isinstance(data, Mapping):
+        return menus.form_from_dict(dict(data))
+    return data
+
+
+def _cmd_menu(ctx: _Ctx, args: argparse.Namespace) -> int:
+    menus = _require_module("menus")
+    data = _load_spec(args)
+    if _spec_kind(data) != "menu":
+        raise UsageError("Ese spec es un formulario; usa `tgc form`.")
+    try:
+        spec = _menu_spec_from(menus, data)
+    except Exception as exc:
+        raise CliError("spec", f"Spec de menu invalido: {_redact(exc)}", EXIT_ERROR) from exc
+    start = getattr(args, "start", None)
+    if start:
+        nodes = getattr(spec, "nodes", {}) or {}
+        if start not in nodes:
+            raise UsageError(
+                f"--start {start!r} no existe en el menu (nodos: {', '.join(sorted(map(str, nodes))) or 'ninguno'})."
+            )
+        spec.start = str(start)
+    timeout = (
+        float(args.timeout)
+        if getattr(args, "timeout", None) is not None
+        else float(getattr(spec, "timeout", DEFAULT_MENU_TIMEOUT) or DEFAULT_MENU_TIMEOUT)
+    )
+    if timeout <= 0:
+        raise UsageError("--timeout debe ser mayor que 0.")
+    _require_linked(ctx)
+    ctx.progress(f"Enviando menu '{getattr(spec, 'name', 'menu')}'...")
+    client = _new_client(ctx)
+    try:
+        engine = menus.MenuEngine(client, spec, timeout=timeout)
+        result = engine.run()
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    return _emit_interaction_result(ctx, result, "menu")
+
+
+def _cmd_form(ctx: _Ctx, args: argparse.Namespace) -> int:
+    menus = _require_module("menus")
+    data = _load_spec(args)
+    if _spec_kind(data) != "form":
+        raise UsageError("Ese spec es un menu; usa `tgc menu`.")
+    try:
+        spec = _form_spec_from(menus, data)
+    except Exception as exc:
+        raise CliError("spec", f"Spec de formulario invalido: {_redact(exc)}", EXIT_ERROR) from exc
+    timeout = (
+        float(args.timeout)
+        if getattr(args, "timeout", None) is not None
+        else float(getattr(spec, "timeout", DEFAULT_FORM_TIMEOUT) or DEFAULT_FORM_TIMEOUT)
+    )
+    if timeout <= 0:
+        raise UsageError("--timeout debe ser mayor que 0.")
+    _require_linked(ctx)
+    ctx.progress(f"Enviando formulario '{getattr(spec, 'name', 'form')}'...")
+    client = _new_client(ctx)
+    try:
+        engine = menus.FormEngine(client, spec, timeout=timeout)
+        result = engine.run()
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    return _emit_interaction_result(ctx, result, "form")
+
+
+# ---------------------------------------------------------------------------
+# Comandos: notificaciones, inbox, historial
+# ---------------------------------------------------------------------------
+def _cmd_notify(ctx: _Ctx, args: argparse.Namespace) -> int:
+    formats = _require_module("formats")
+    kind = str(args.kind)
+    title = getattr(args, "title", None) or _NOTIFY_TITLES[ctx.locale].get(kind, kind)
+    details: dict[str, Any] = {}
+    for raw in getattr(args, "details", []) or []:
+        text = str(raw)
+        if "=" not in text:
+            raise UsageError(f"--details espera K=V; recibido {text!r}.")
+        key, value = text.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise UsageError(f"--details tiene una clave vacia: {text!r}.")
+        details[key] = value.strip()
+    duration = getattr(args, "duration", None)
+    attach: Path | None = None
+    file_arg = getattr(args, "file", None)
+    if file_arg:
+        attach = Path(str(file_arg)).expanduser()
+        if not attach.is_file():
+            raise UsageError(f"Archivo adjunto no encontrado: {file_arg}")
+    _require_linked(ctx)
+    try:
+        message = formats.notify_message(
+            ctx.settings,
+            kind,
+            title,
+            body=args.text,
+            details=details or None,
+            duration=duration,
+        )
+    except Exception as exc:
+        raise CliError("format", f"No se pudo componer la notificacion: {_redact(exc)}", EXIT_ERROR) from exc
+    params: dict[str, Any] = {"text": message}
+    if attach is not None:
+        params["files"] = [
+            {"path": str(attach.resolve()), "kind": _detect_media_kind(attach) or "document"}
+        ]
+    ctx.progress("Enviando notificacion...")
+    data = _ipc_call(ctx, Op.SEND, params, timeout=max(120.0, _request_timeout(ctx) * 2))
+    message_ids = data.get("message_ids")
+    if not isinstance(message_ids, list):
+        single = data.get("message_id")
+        message_ids = [single] if single is not None else []
+    payload = {
+        "ok": True,
+        "kind": kind,
+        "message_ids": message_ids,
+        "sent_at": data.get("sent_at"),
+    }
+
+    def human() -> None:
+        _out_line(
+            f"{_paint(ctx, '✅', 'green')} Notificacion '{kind}' enviada "
+            f"({len(message_ids)} mensaje(s))."
+        )
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_inbox(ctx: _Ctx, args: argparse.Namespace) -> int:
+    subcommand = getattr(args, "inbox_command", None)
+    if subcommand == "list":
+        return _cmd_inbox_list(ctx, args)
+    if subcommand == "get":
+        return _cmd_inbox_get(ctx, args)
+    raise UsageError("`tgc inbox` requiere un subcomando: list o get.")
+
+
+def _cmd_inbox_list(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    limit = max(1, int(getattr(args, "limit", 20) or 20))
+    data = _ipc_call(ctx, Op.INBOX_LIST, {"limit": limit}, timeout=20.0)
+    items = data.get("items")
+    if not isinstance(items, list):
+        items = []
+    payload = {"ok": True, "items": items, "count": len(items)}
+
+    def human() -> None:
+        if not items:
+            _out_line("La bandeja de entrada esta vacia.")
+            return
+        _out_line(f"Archivos recibidos ({len(items)}):")
+        for item in items:
+            _out_line(f"  {_format_inbox_item(item)}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_inbox_get(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    data = _ipc_call(ctx, Op.INBOX_GET, {"id": args.id}, timeout=20.0)
+    item = data.get("item")
+    if item is None:
+        item = data
+    payload = {"ok": True, "item": item}
+
+    def human() -> None:
+        _out_line(_format_inbox_item(item))
+        if isinstance(item, Mapping):
+            for key in ("local_path", "path", "file_name", "mime_type", "file_size", "received_at", "ts"):
+                if item.get(key) not in (None, ""):
+                    _out_line(f"  {key}: {item[key]}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _format_inbox_item(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return str(item)
+    name = item.get("file_name") or item.get("name") or item.get("id") or "?"
+    kind = item.get("kind") or "file"
+    size = item.get("file_size") or item.get("size")
+    size_txt = f", {_human_bytes(size)}" if size else ""
+    when = _format_ts(item.get("received_at") or item.get("ts") or item.get("created_at"))
+    ident = item.get("id")
+    prefix = f"[{ident}] " if ident else ""
+    return f"{prefix}{name} ({kind}{size_txt}) — {when}"
+
+
+def _cmd_history(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    limit = max(1, int(getattr(args, "limit", 50) or 50))
+    data = _ipc_call(ctx, Op.HISTORY, {"limit": limit}, timeout=20.0)
+    items = data.get("items")
+    if not isinstance(items, list):
+        items = []
+    payload = {"ok": True, "items": items, "count": len(items)}
+
+    def human() -> None:
+        if not items:
+            _out_line("El historial esta vacio.")
+            return
+        for record in items:
+            if not isinstance(record, Mapping):
+                _out_line(f"  {record}")
+                continue
+            direction = "←" if str(record.get("direction") or "out") == "in" else "→"
+            kind = record.get("kind") or "message"
+            text = record.get("text") or record.get("file_path") or ""
+            _out_line(
+                f"  {_format_ts(record.get('ts'))} {direction} {kind}: {_clip(text)}"
+                + (f" [error: {_redact(record.get('error'))}]" if record.get("error") else "")
+            )
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Comandos: config, commands
+# ---------------------------------------------------------------------------
+_CONFIG_SECTIONS = ("security", "ui", "actions")
+
+
+def _settings_field_types() -> dict[str, Any]:
+    protocol = _require_module("protocol")
+    return {
+        "security": protocol.SecuritySettings,
+        "ui": protocol.UISettings,
+        "actions": protocol.ActionsSettings,
+    }
+
+
+def _get_setting(settings: Any, key: str) -> Any:
+    data = settings.to_dict()
+    node: Any = data
+    for part in key.split("."):
+        if not part:
+            raise UsageError("Clave de configuracion vacia.")
+        if isinstance(node, Mapping) and part in node:
+            node = node[part]
+        else:
+            raise UsageError(f"Clave de configuracion desconocida: {key}")
+    return node
+
+
+def _coerce_value(raw: str, *, target_type: str | None = None, current: Any = None) -> Any:
+    text = str(raw)
+    lowered = text.strip().lower()
+    if target_type == "bool":
+        if lowered in _TRUTHY:
+            return True
+        if lowered in _FALSY:
+            return False
+        raise UsageError(f"Valor booleano invalido: {raw!r} (usa true/false).")
+    if target_type == "int":
+        try:
+            return int(text.strip())
+        except ValueError as exc:
+            raise UsageError(f"Valor entero invalido: {raw!r}") from exc
+    if target_type == "float":
+        try:
+            return float(text.strip())
+        except ValueError as exc:
+            raise UsageError(f"Valor numerico invalido: {raw!r}") from exc
+    if target_type == "list_int":
+        values: list[Any]
+        stripped = text.strip()
+        if stripped.startswith("["):
+            try:
+                values = list(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise UsageError(f"Lista JSON invalida: {raw!r}") from exc
+        else:
+            values = [piece for piece in stripped.split(",") if piece.strip()]
+        try:
+            return [int(value) for value in values]
+        except (TypeError, ValueError) as exc:
+            raise UsageError(f"Lista de enteros invalida: {raw!r}") from exc
+    # Sin tipo declarado: inferir por el valor actual o por JSON.
+    if isinstance(current, bool):
+        return _coerce_value(raw, target_type="bool")
+    if isinstance(current, int):
+        return _coerce_value(raw, target_type="int")
+    if isinstance(current, float):
+        return _coerce_value(raw, target_type="float")
+    if isinstance(current, str):
+        return text
+    if isinstance(current, list):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        return [piece.strip() for piece in text.split(",") if piece.strip()]
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _set_setting(settings: Any, key: str, raw: str) -> Any:
+    parts = key.split(".")
+    root = parts[0]
+    if root == "log_level":
+        if len(parts) != 1:
+            raise UsageError("log_level no admite subclaves.")
+        level = str(raw).strip().lower()
+        if level not in ("debug", "info", "warning", "error", "critical"):
+            raise UsageError("log_level debe ser debug|info|warning|error|critical.")
+        settings.log_level = level
+        return level
+    if root == "defaults":
+        if len(parts) < 2:
+            raise UsageError("Usa defaults.<nombre> (ej. defaults.ask_timeout).")
+        name = ".".join(parts[1:])
+        value = _coerce_value(raw)
+        settings.defaults[name] = value
+        return value
+    if root == "templates":
+        if len(parts) < 2:
+            raise UsageError("Usa templates.<nombre> (ej. templates.done).")
+        name = ".".join(parts[1:])
+        settings.templates[name] = str(raw)
+        return str(raw)
+    sections = _settings_field_types()
+    if root in sections:
+        if len(parts) != 2:
+            raise UsageError(f"Usa {root}.<campo>.")
+        field_name = parts[1]
+        cls = sections[root]
+        fields = {field.name: field for field in dataclasses.fields(cls)}
+        if field_name not in fields:
+            valid = ", ".join(sorted(fields))
+            raise UsageError(f"Clave desconocida {root}.{field_name} (validas: {valid}).")
+        section = getattr(settings, root)
+        annotation = fields[field_name].type
+        annotation_text = str(annotation)
+        if "bool" in annotation_text:
+            target = "bool"
+        elif "list[int]" in annotation_text:
+            target = "list_int"
+        elif "float" in annotation_text:
+            target = "float"
+        elif "int" in annotation_text:
+            target = "int"
+        elif "str" in annotation_text:
+            target = "str"
+        else:
+            target = None
+        if target == "str":
+            value: Any = str(raw)
+        else:
+            value = _coerce_value(raw, target_type=target, current=getattr(section, field_name))
+        setattr(section, field_name, value)
+        return value
+    raise UsageError(f"Clave de configuracion desconocida: {key}")
+
+
+def _cmd_config(ctx: _Ctx, args: argparse.Namespace) -> int:
+    subcommand = getattr(args, "config_command", None)
+    if subcommand == "show":
+        return _cmd_config_show(ctx, args)
+    if subcommand == "get":
+        return _cmd_config_get(ctx, args)
+    if subcommand == "set":
+        return _cmd_config_set(ctx, args)
+    raise UsageError("`tgc config` requiere un subcomando: show, get o set.")
+
+
+def _cmd_config_show(ctx: _Ctx, args: argparse.Namespace) -> int:
+    paths = ctx.paths
+    settings = ctx.settings
+    payload = {"ok": True, "settings": settings.to_dict(), "home": str(paths.root)}
+
+    def human() -> None:
+        _out_line(_paint(ctx, f"Configuracion de {paths.root}", "bold"))
+        _out_line(_json_dumps({"version": 1, **settings.to_dict()}))
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_config_get(ctx: _Ctx, args: argparse.Namespace) -> int:
+    value = _get_setting(ctx.settings, args.key)
+    payload = {"ok": True, "key": args.key, "value": value}
+
+    def human() -> None:
+        if isinstance(value, (dict, list)):
+            _out_line(_json_dumps(value))
+        elif isinstance(value, bool):
+            _out_line("true" if value else "false")
+        else:
+            _out_line(str(value))
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_config_set(ctx: _Ctx, args: argparse.Namespace) -> int:
+    config = _require_module("config")
+    paths = ctx.paths
+    settings = ctx.settings
+    value = _set_setting(settings, args.key, args.value)
+    try:
+        config.save_settings(paths, settings)
+    except Exception as exc:
+        raise CliError("config", f"No se pudo guardar la configuracion: {_redact(exc)}", EXIT_ERROR) from exc
+    payload = {
+        "ok": True,
+        "key": args.key,
+        "value": value,
+        "settings_file": str(paths.settings_file),
+    }
+
+    def human() -> None:
+        shown = _json_dumps(value) if isinstance(value, (dict, list)) else str(value).lower() if isinstance(value, bool) else str(value)
+        _out_line(f"{_paint(ctx, '✅', 'green')} {args.key} = {shown}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_commands(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    commands = _DEFAULT_BOT_COMMANDS.get(ctx.locale, _DEFAULT_BOT_COMMANDS["es"])
+    ctx.progress("Publicando comandos del bot...")
+    _ipc_call(ctx, Op.SET_COMMANDS, {"commands": commands}, timeout=20.0)
+    payload = {"ok": True, "commands": commands, "count": len(commands)}
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, '✅', 'green')} Comandos del bot actualizados ({len(commands)}):")
+        for item in commands:
+            _out_line(f"  /{item['command']} — {item['description']}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Dispatch y main
+# ---------------------------------------------------------------------------
+_HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
+    "link": _cmd_link,
+    "unlink": _cmd_unlink,
+    "status": _cmd_status,
+    "doctor": _cmd_doctor,
+    "serve": _cmd_serve,
+    "stop": _cmd_stop,
+    "logs": _cmd_logs,
+    "send": _cmd_send,
+    "ask": _cmd_ask,
+    "wait": _cmd_wait,
+    "cancel": _cmd_cancel,
+    "pending": _cmd_pending,
+    "menu": _cmd_menu,
+    "form": _cmd_form,
+    "notify": _cmd_notify,
+    "inbox": _cmd_inbox,
+    "history": _cmd_history,
+    "config": _cmd_config,
+    "commands": _cmd_commands,
+    "capabilities": _cmd_capabilities,
+    "skill": _cmd_skill,
+    "version": _cmd_version,
+}
+
+
+def _resolve_handler(args: argparse.Namespace) -> Callable[[_Ctx, argparse.Namespace], int]:
+    command = getattr(args, "command", None)
+    if not command:
+        raise UsageError("Falta un comando. Usa `tgc --help` para ver los disponibles.")
+    if command == "inbox" and not getattr(args, "inbox_command", None):
+        raise UsageError("`tgc inbox` requiere un subcomando: list o get.")
+    if command == "config" and not getattr(args, "config_command", None):
+        raise UsageError("`tgc config` requiere un subcomando: show, get o set.")
+    handler = _HANDLERS.get(str(command))
+    if handler is None:
+        raise UsageError(f"Comando desconocido: {command}")
+    return handler
+
+
+def _scan_argv(raw: Sequence[str]) -> dict[str, Any]:
+    """Detecta opciones globales incluso cuando argparse aun no ha parseado."""
+    found: dict[str, Any] = {
+        "json": False,
+        "no_color": False,
+        "no_daemon": False,
+        "home": None,
+        "locale": None,
+    }
+    flags = {"--json": "json", "--no-color": "no_color", "--no-daemon": "no_daemon"}
+    index = 0
+    while index < len(raw):
+        token = str(raw[index])
+        name, sep, inline_value = token.partition("=")
+        if name in flags:
+            found[flags[name]] = True
+        elif name == "--home":
+            if sep:
+                found["home"] = inline_value
+            elif index + 1 < len(raw):
+                found["home"] = str(raw[index + 1])
+                index += 1
+        elif name == "--locale":
+            if sep:
+                found["locale"] = inline_value
+            elif index + 1 < len(raw):
+                found["locale"] = str(raw[index + 1])
+                index += 1
+        index += 1
+    return found
+
+
+def _error_ctx(raw: Sequence[str]) -> _Ctx:
+    scanned = _scan_argv(raw)
+    json_mode = bool(scanned["json"]) or _env_truthy(ENV_JSON)
+    args = argparse.Namespace(
+        home=scanned["home"],
+        locale=scanned["locale"],
+        no_color=bool(scanned["no_color"]),
+        no_daemon=bool(scanned["no_daemon"]),
+    )
+    return _Ctx(args, json_mode=json_mode)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Punto de entrada ``tgc`` / ``python -m telegram_cli``."""
+    _reconfigure_stdio()
+    raw = [str(item) for item in (list(argv) if argv is not None else sys.argv[1:])]
+    try:
+        parser = build_parser()
+        args = parser.parse_args(raw)
+    except UsageError as exc:
+        ctx = _error_ctx(raw)
+        code = _emit_error(ctx, "usage", str(exc), EXIT_USAGE)
+        _err_line("Pista: usa `tgc --help` para ver los comandos y opciones.")
+        return code
+    except SystemExit as exc:  # --help / --version de argparse
+        try:
+            return int(exc.code or 0)
+        except (TypeError, ValueError):
+            return EXIT_OK
+
+    json_mode = bool(getattr(args, "json", False)) or _env_truthy(ENV_JSON)
+    ctx = _Ctx(args, json_mode=json_mode)
+
+    if not getattr(args, "command", None):
+        if ctx.json_mode:
+            return _emit_error(ctx, "usage", "Falta un comando. Usa `tgc --help`.", EXIT_USAGE)
+        parser.print_help()
+        _out_line()
+        return EXIT_OK
+
+    try:
+        handler = _resolve_handler(args)
+        code = handler(ctx, args)
+        try:
+            return int(code)
+        except (TypeError, ValueError):
+            return EXIT_OK
+    except KeyboardInterrupt:
+        if ctx.json_mode:
+            _write_json({"ok": False, "error": {"code": "interrupted", "message": "Operacion interrumpida por el usuario."}})
+        _err_line("Operacion interrumpida por el usuario.")
+        return 130
+    except UsageError as exc:
+        code = _emit_error(ctx, "usage", str(exc), EXIT_USAGE)
+        _err_line("Pista: usa `tgc --help` para ver los comandos y opciones.")
+        return code
+    except CliError as exc:
+        return _emit_error(ctx, exc.code, exc.message, exc.exit_code)
+    except BrokenPipeError:
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - frontera del CLI
+        if _env_truthy("TGC_DEBUG"):
+            traceback.print_exc()
+        mapped_code, message, exit_code = _classify(exc)
+        return _emit_error(ctx, mapped_code, message, exit_code)
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+
+if __name__ == "__main__":  # pragma: no cover - ejecucion directa
+    raise SystemExit(main())

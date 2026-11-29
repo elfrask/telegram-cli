@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telegram-cli"
+version = "1.0.0"
+description = "Convierte a un agente en un bot de Telegram: mensajes, archivos, preguntas con espera, menus encadenados y vinculacion unica por token/QR/LAN."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "elfrask" }]
+keywords = ["telegram", "bot", "cli", "agent", "automation", "ai"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Topic :: Communications :: Chat",
+]
+# Runtime SIN dependencias obligatorias: todo stdlib.
+dependencies = []
+
+[project.optional-dependencies]
+# Cifrado real del token en reposo y del canal LAN (recomendado).
+crypto = ["cryptography>=41"]
+# QR en PNG (si no, siempre queda el QR ASCII en terminal).
+png = ["Pillow>=10"]
+# Specs .yaml para menus/formularios (si no, .json).
+yaml = ["PyYAML>=6"]
+# Salida con color/estilos.
+pretty = ["rich>=13"]
+# Todo lo anterior.
+full = ["cryptography>=41", "Pillow>=10", "PyYAML>=6", "rich>=13"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+tgc = "telegram_cli.cli:main"
+
+[tool.setuptools]
+packages = ["telegram_cli"]
+
+[tool.setuptools.package-data]
+telegram_cli = ["skill/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
