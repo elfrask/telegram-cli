@@ -37,6 +37,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from . import api as api_module
 from . import config, crypto, errors, history, transport
+from . import tunnel as tunnel_module
 from .api import TelegramAPI
 from .protocol import (
     API_BASE_DEFAULT,
@@ -54,6 +55,13 @@ from .protocol import (
     MAX_CAPTION_LEN,
     MAX_MESSAGE_LEN,
     QUEUE_MAX,
+    TUNNEL_EDIT_INTERVAL,
+    TUNNEL_EVENT_RATE_PER_MIN,
+    TUNNEL_IDLE_CLOSE,
+    TUNNEL_INPUT_TIMEOUT,
+    TUNNEL_MAX_MIRROR_CHARS,
+    TUNNEL_MAX_OPEN,
+    TUNNEL_SLASH_PREFIX,
     VERSION,
     ASK_INDEX_CANCEL,
     ASK_INDEX_DONE,
@@ -121,6 +129,23 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_text_hint": "Para responder escribí tu respuesta (o tocá «✍️ Otra respuesta»).",
         "ask_option_only": "Esta pregunta se responde con una de las opciones.",
         "ask_cancel_unavailable": "No disponible",
+        "tunnel_only_text": "🚫 En modo túnel solo se admiten mensajes de texto.",
+        "tunnel_closed": "🛰️ Túnel cerrado.",
+        "tunnel_none": "No hay ningún túnel abierto.",
+        "tunnel_cancel_sent": "⏹️ Pedido de cancelación enviado al agente.",
+        "tunnel_unknown": "Comando de túnel desconocido. Probá /tgc-help.",
+        "tunnel_status": (
+            "🛰️ Túnel {agent} · sesión {session}\n"
+            "Estado: {state}\nEventos: {events} · espejados: {mirrored}"
+        ),
+        "tunnel_help": (
+            "🛰️ *Modo túnel*\n\n"
+            "Escribí un mensaje para hablar con el agente.\n"
+            "/tgc-status — estado del túnel\n"
+            "/tgc-cancel — cancelar el trabajo del agente\n"
+            "/tgc-detach — cerrar el túnel\n"
+            "/tgc-help — esta ayuda"
+        ),
     },
     "en": {
         "start": (
@@ -158,6 +183,23 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_text_hint": "To answer, type your reply (or tap «✍️ Other answer»).",
         "ask_option_only": "This question is answered with one of the options.",
         "ask_cancel_unavailable": "Not available",
+        "tunnel_only_text": "🚫 Tunnel mode only accepts text messages.",
+        "tunnel_closed": "🛰️ Tunnel closed.",
+        "tunnel_none": "There is no open tunnel.",
+        "tunnel_cancel_sent": "⏹️ Cancel request sent to the agent.",
+        "tunnel_unknown": "Unknown tunnel command. Try /tgc-help.",
+        "tunnel_status": (
+            "🛰️ Tunnel {agent} · session {session}\n"
+            "State: {state}\nEvents: {events} · mirrored: {mirrored}"
+        ),
+        "tunnel_help": (
+            "🛰️ *Tunnel mode*\n\n"
+            "Type a message to talk to the agent.\n"
+            "/tgc-status — tunnel status\n"
+            "/tgc-cancel — cancel the agent's work\n"
+            "/tgc-detach — close the tunnel\n"
+            "/tgc-help — this help"
+        ),
     },
 }
 
@@ -398,6 +440,36 @@ class _SendJob:
     error: BaseException | None = None
 
 
+@dataclass
+class _Tunnel:
+    """Estado en memoria de un tunel/watch abierto (v1.3)."""
+
+    tunnel_id: str
+    agent: str
+    session: str
+    chat_id: int
+    renderer: Any
+    created_at: float = 0.0
+    title: str | None = None
+    cwd: str | None = None
+    notice_message_id: int | None = None
+    last_event_at: float = 0.0
+    last_input_at: float = 0.0
+    events: int = 0
+    mirrored: int = 0
+    dropped: int = 0
+    status_state: str | None = None
+    cancel_pending: bool = False
+    closed: bool = False
+    close_reason: str | None = None
+    input_queue: list[dict[str, Any]] = field(default_factory=list)
+    input_cv: threading.Condition = field(
+        default_factory=lambda: threading.Condition(threading.RLock())
+    )
+    rate_timestamps: list[float] = field(default_factory=list)
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+
 class _RedactFilter(logging.Filter):
     """Redacta tokens/codigos de todos los mensajes del log del daemon."""
 
@@ -449,6 +521,8 @@ class Daemon:
         self._results: dict[str, dict[str, Any]] = {}
 
         self._send_queue: queue.Queue[_SendJob | None] = queue.Queue(maxsize=QUEUE_MAX)
+        self._tunnels_lock = threading.RLock()
+        self._tunnels: dict[str, _Tunnel] = {}
         self._history = history.History(paths)
         self._lock: Any = None
         self.server: transport.IPCServer | None = None
@@ -473,6 +547,12 @@ class Daemon:
             Op.HISTORY: self._op_history,
             Op.SET_COMMANDS: self._op_set_commands,
             Op.SHUTDOWN: self._op_shutdown,
+            # v1.3: tunel / watch
+            Op.TUNNEL_OPEN: self._op_tunnel_open,
+            Op.TUNNEL_EVENT: self._op_tunnel_event,
+            Op.TUNNEL_CLOSE: self._op_tunnel_close,
+            Op.TUNNEL_LIST: self._op_tunnel_list,
+            Op.TUNNEL_INPUT: self._op_tunnel_input,
         }
 
     # ------------------------------------------------------------------
@@ -639,6 +719,8 @@ class Daemon:
         specs = (
             ("tgc-poll", self._poll_loop),
             ("tgc-send", self._worker_loop),
+            ("tgc-tunnel-flush", self._tunnel_flush_loop),
+            ("tgc-tunnel-idle", self._tunnel_idle_loop),
         )
         for name, target in specs:
             thread = threading.Thread(target=target, name=name, daemon=True)
@@ -963,6 +1045,11 @@ class Daemon:
                 inbound.chat_id,
                 reason,
             )
+            return
+        # v1.3: modo tunel. Si hay un tunel abierto en este chat, el texto del
+        # owner va al agente (no se espeja desde el daemon) y los slashes
+        # /tgc-* se atienden aca. Los ask/menus pendientes conservan prioridad.
+        if self._route_tunnel_message(inbound):
             return
         if (
             self.settings.security.auto_download
@@ -2638,6 +2725,444 @@ class Daemon:
             return 0
 
     # ------------------------------------------------------------------
+    # Tunel / watch (v1.3)
+    # ------------------------------------------------------------------
+    def _tunnel_latest_for_chat(self, chat_id: int) -> "_Tunnel | None":
+        with self._tunnels_lock:
+            candidates = [
+                tunnel
+                for tunnel in self._tunnels.values()
+                if not tunnel.closed and int(tunnel.chat_id) == int(chat_id)
+            ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: item.created_at)
+
+    def _tunnel_flush_loop(self) -> None:
+        """Aplica ediciones throttled del espejo (assistant deltas)."""
+        while not self._stop.wait(0.5):
+            with self._tunnels_lock:
+                tunnels = [tunnel for tunnel in self._tunnels.values() if not tunnel.closed]
+            for tunnel in tunnels:
+                renderer = tunnel.renderer
+                if renderer is None:
+                    continue
+                try:
+                    renderer.flush_pending()
+                except Exception:  # pragma: no cover - nunca debe matar el hilo
+                    log.debug("error en flush del espejo del túnel", exc_info=True)
+
+    def _tunnel_idle_loop(self) -> None:
+        """Cierra túneles inactivos (``TUNNEL_IDLE_CLOSE``)."""
+        while not self._stop.wait(30.0):
+            cutoff = now() - TUNNEL_IDLE_CLOSE
+            with self._tunnels_lock:
+                tunnels = [tunnel for tunnel in self._tunnels.values() if not tunnel.closed]
+            for tunnel in tunnels:
+                last_activity = max(
+                    float(tunnel.created_at or 0.0),
+                    float(tunnel.last_event_at or 0.0),
+                    float(tunnel.last_input_at or 0.0),
+                )
+                if last_activity and last_activity < cutoff:
+                    log.info("cerrando túnel %s por inactividad", tunnel.tunnel_id)
+                    try:
+                        self._close_tunnel(tunnel, "inactividad")
+                    except Exception:  # pragma: no cover
+                        log.debug("no se pudo cerrar el túnel inactivo", exc_info=True)
+
+    def _op_tunnel_open(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        owner = self.link.owner
+        if owner is None:
+            raise errors.LinkRequired()
+        agent = str(params.get("agent") or "").strip()
+        session = str(params.get("session") or "").strip()
+        if not agent or not session:
+            raise errors.UsageError("`tunnel_open` necesita `agent` y `session`")
+        title_value = params.get("title")
+        title = str(title_value).strip() if title_value else None
+        cwd_value = params.get("cwd")
+        cwd = str(cwd_value).strip() if cwd_value else None
+        meta = params.get("meta")
+        meta = dict(meta) if isinstance(meta, Mapping) else None
+        chat_id = int(owner.chat_id)
+        created = now()
+        with self._tunnels_lock:
+            if len(self._tunnels) >= TUNNEL_MAX_OPEN:
+                raise errors.TgcError(
+                    f"tunnel_open rechazado: máximo de túneles abiertos "
+                    f"(TUNNEL_MAX_OPEN={TUNNEL_MAX_OPEN})",
+                    exit_code=EXIT_DAEMON,
+                    hint="cerrá uno con /tgc-detach o `tgc tunnel stop`",
+                )
+            tunnel_id = new_rid(8)
+            while tunnel_id in self._tunnels:
+                tunnel_id = new_rid(8)
+            renderer = tunnel_module.TunnelRenderer(
+                self.api,
+                chat_id=chat_id,
+                agent=agent,
+                session=session,
+                title=title,
+            )
+            tunnel = _Tunnel(
+                tunnel_id=tunnel_id,
+                agent=agent,
+                session=session,
+                chat_id=chat_id,
+                renderer=renderer,
+                created_at=created,
+                title=title,
+                cwd=cwd,
+                last_event_at=created,
+                last_input_at=created,
+            )
+            self._tunnels[tunnel_id] = tunnel
+        try:
+            notice_id = renderer.notice_open()
+        except BaseException:
+            with self._tunnels_lock:
+                self._tunnels.pop(tunnel_id, None)
+            raise
+        with tunnel.lock:
+            tunnel.notice_message_id = notice_id
+        self._append_history(
+            HistoryRecord(
+                ts=created,
+                direction="out",
+                kind="tunnel",
+                chat_id=chat_id,
+                message_id=notice_id,
+                text=f"túnel abierto · {agent} · sesión {session}",
+                ok=notice_id is not None,
+                meta={
+                    "tunnel_id": tunnel_id,
+                    "agent": agent,
+                    "session": session,
+                    "title": title,
+                    "cwd": cwd,
+                    "meta": meta,
+                },
+            )
+        )
+        limits = {
+            "max_open": TUNNEL_MAX_OPEN,
+            "input_timeout": TUNNEL_INPUT_TIMEOUT,
+            "event_rate_per_min": TUNNEL_EVENT_RATE_PER_MIN,
+            "edit_interval": TUNNEL_EDIT_INTERVAL,
+            "max_mirror_chars": TUNNEL_MAX_MIRROR_CHARS,
+            "idle_close": TUNNEL_IDLE_CLOSE,
+        }
+        return {
+            "tunnel_id": tunnel_id,
+            "chat_id": chat_id,
+            "notice_message_id": notice_id,
+            "limits": limits,
+        }
+
+    def _op_tunnel_event(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        tunnel_id = str(params.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            return {"ok": False, "error": "falta `tunnel_id`"}
+        event = params.get("event")
+        if not isinstance(event, Mapping):
+            return {"ok": False, "error": "evento inválido (no es un objeto)"}
+        event_type = str(event.get("type") or "").strip()
+        if not event_type:
+            return {"ok": False, "error": "evento sin `type`"}
+        with self._tunnels_lock:
+            tunnel = self._tunnels.get(tunnel_id)
+        if tunnel is None or tunnel.closed:
+            return {"ok": False, "error": f"túnel desconocido: {tunnel_id}"}
+        current = now()
+        with tunnel.lock:
+            window = [stamp for stamp in tunnel.rate_timestamps if current - stamp < 60.0]
+            if len(window) >= TUNNEL_EVENT_RATE_PER_MIN:
+                tunnel.rate_timestamps = window
+                tunnel.dropped += 1
+                return {"ok": True, "mirrored": 0, "dropped": 1}
+            window.append(current)
+            tunnel.rate_timestamps = window
+            tunnel.events += 1
+            tunnel.last_event_at = current
+            if event_type == "status":
+                tunnel.status_state = str(event.get("state") or "").strip().lower() or None
+        try:
+            rendered = tunnel.renderer.render(event)
+        except errors.TgcError as exc:  # pragma: no cover - el renderer no lanza
+            return {"ok": False, "error": crypto.redact(str(exc))}
+        mirrored = int(rendered.get("mirrored") or 0)
+        with tunnel.lock:
+            tunnel.mirrored += mirrored
+        error = rendered.get("error")
+        if error:
+            return {"ok": False, "mirrored": mirrored, "error": str(error)}
+        return {"ok": True, "mirrored": mirrored, "dropped": 0}
+
+    def _op_tunnel_close(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        tunnel_id = str(params.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            raise errors.UsageError("falta `tunnel_id`")
+        reason = str(params.get("reason") or "cerrado por el cliente").strip()
+        with self._tunnels_lock:
+            tunnel = self._tunnels.get(tunnel_id)
+        if tunnel is None:
+            return {"ok": True, "closed": False, "mirrored": 0}
+        mirrored = self._close_tunnel(tunnel, reason)
+        return {"ok": True, "closed": True, "mirrored": mirrored}
+
+    def _op_tunnel_list(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        with self._tunnels_lock:
+            tunnels = list(self._tunnels.values())
+        items = []
+        for tunnel in sorted(tunnels, key=lambda item: item.created_at, reverse=True):
+            if tunnel.closed:
+                continue
+            items.append(
+                {
+                    "tunnel_id": tunnel.tunnel_id,
+                    "agent": tunnel.agent,
+                    "session": tunnel.session,
+                    "title": tunnel.title,
+                    "cwd": tunnel.cwd,
+                    "started_at": tunnel.created_at,
+                    "last_event_at": tunnel.last_event_at,
+                    "events": tunnel.events,
+                    "mirrored": tunnel.mirrored,
+                    "chat_id": tunnel.chat_id,
+                }
+            )
+        return {"items": items}
+
+    def _op_tunnel_input(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        tunnel_id = str(params.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            raise errors.UsageError("falta `tunnel_id`")
+        timeout_raw = params.get("timeout")
+        try:
+            timeout = (
+                float(timeout_raw)
+                if timeout_raw is not None
+                else TUNNEL_INPUT_TIMEOUT
+            )
+        except (TypeError, ValueError):
+            raise errors.UsageError("`timeout` inválido") from None
+        timeout = max(0.0, min(timeout, TUNNEL_INPUT_TIMEOUT))
+        with self._tunnels_lock:
+            tunnel = self._tunnels.get(tunnel_id)
+        if tunnel is None or tunnel.closed:
+            return {"items": [], "closed": True, "reason": "túnel cerrado"}
+        deadline = time.monotonic() + timeout
+        with tunnel.input_cv:
+            while not tunnel.input_queue and not tunnel.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                tunnel.input_cv.wait(min(remaining, 1.0))
+            items = list(tunnel.input_queue)
+            tunnel.input_queue.clear()
+            closed = bool(tunnel.closed)
+            reason = tunnel.close_reason
+            cancel = bool(tunnel.cancel_pending)
+            tunnel.cancel_pending = False
+        result: dict[str, Any] = {"items": items}
+        if cancel:
+            result["cancel"] = True
+        if closed:
+            result["closed"] = True
+            result["reason"] = reason
+        return result
+
+    def _close_tunnel(self, tunnel: _Tunnel, reason: str) -> int:
+        """Cierra un tunel, avisa al chat y despierta al long-poll del bridge."""
+        with self._tunnels_lock:
+            current = self._tunnels.get(tunnel.tunnel_id)
+            if current is not tunnel or tunnel.closed:
+                return 0
+            self._tunnels.pop(tunnel.tunnel_id, None)
+        with tunnel.lock:
+            tunnel.closed = True
+            tunnel.close_reason = reason
+        with tunnel.input_cv:
+            tunnel.input_cv.notify_all()
+        mirrored = 0
+        renderer = tunnel.renderer
+        if renderer is not None:
+            before = int(getattr(renderer, "mirrored", 0) or 0)
+            try:
+                renderer.flush_final()
+                renderer.notice_close(reason)
+            except Exception:  # pragma: no cover - la Bot API puede fallar
+                log.debug("no se pudo avisar el cierre del túnel", exc_info=True)
+            mirrored = int(getattr(renderer, "mirrored", 0) or 0) - before
+            with tunnel.lock:
+                tunnel.mirrored += mirrored
+        self._append_history(
+            HistoryRecord(
+                ts=now(),
+                direction="out",
+                kind="tunnel",
+                chat_id=tunnel.chat_id,
+                text=f"túnel cerrado · {tunnel.agent} · sesión {tunnel.session}",
+                ok=True,
+                error=None,
+                meta={
+                    "tunnel_id": tunnel.tunnel_id,
+                    "agent": tunnel.agent,
+                    "session": tunnel.session,
+                    "reason": reason,
+                    "events": tunnel.events,
+                    "mirrored": tunnel.mirrored,
+                },
+            )
+        )
+        log.info("túnel %s cerrado: %s", tunnel.tunnel_id, reason)
+        return max(0, mirrored)
+
+    def _close_all_tunnels(self, reason: str) -> None:
+        with self._tunnels_lock:
+            tunnels = list(self._tunnels.values())
+        for tunnel in tunnels:
+            try:
+                self._close_tunnel(tunnel, reason)
+            except Exception:  # pragma: no cover - cierre best effort
+                log.debug("no se pudo cerrar el túnel %s", tunnel.tunnel_id, exc_info=True)
+
+    # -- ruteo de mensajes del owner hacia el tunel ---------------------
+    def _ask_would_consume_text(self, inbound: InboundMessage) -> bool:
+        text = (inbound.text or "").strip()
+        if not text:
+            return False
+        with self._asks_lock:
+            chains = [
+                chain
+                for chain in self._asks.values()
+                if not chain.done
+                and not chain.finalizing
+                and int(chain.chat_id) == int(inbound.chat_id)
+            ]
+        if not chains:
+            return False
+        if text.lower() in ("cancelar", "cancel", "/cancel"):
+            return True
+        if inbound.reply_to_message_id:
+            for chain in chains:
+                slot = chain.slot_by_message(inbound.reply_to_message_id)
+                if (
+                    slot is not None
+                    and slot.status == "pending"
+                    and slot.index == chain.index
+                ):
+                    return True
+            return False
+        if len(chains) == 1:
+            slot = chains[0].current_slot()
+            return bool(
+                slot is not None
+                and (
+                    slot.question.allow_free_text
+                    or slot.awaiting_text
+                )
+            )
+        return False
+
+    def _route_tunnel_message(self, inbound: InboundMessage) -> bool:
+        """Rutea texto/slashes del owner a un tunel abierto; True si consumio."""
+        command = (inbound.command or "").lower()
+        if command.startswith(TUNNEL_SLASH_PREFIX):
+            self._handle_tunnel_slash(inbound)
+            return True
+        if inbound.command:
+            # Los slashes normales (/help, /status, ...) siguen su flujo.
+            return False
+        tunnel = self._tunnel_latest_for_chat(inbound.chat_id)
+        if tunnel is None:
+            return False
+        if inbound.text and self._ask_would_consume_text(inbound):
+            return False
+        if inbound.files:
+            self._audit_inbound(inbound, ok=True)
+            self._send_quick_text(
+                inbound.chat_id, _t(self.settings.ui.locale, "tunnel_only_text")
+            )
+            return True
+        text = (inbound.text or "").strip()
+        if not text:
+            return False
+        timestamp = now()
+        with tunnel.input_cv:
+            tunnel.input_queue.append(
+                {
+                    "text": text,
+                    "ts": timestamp,
+                    "from_username": inbound.from_username,
+                }
+            )
+            tunnel.last_input_at = timestamp
+            tunnel.input_cv.notify_all()
+        self._audit_inbound(inbound, ok=True)
+        log.info(
+            "túnel %s: input del owner (%d chars)",
+            tunnel.tunnel_id,
+            len(text),
+        )
+        return True
+
+    def _handle_tunnel_slash(self, inbound: InboundMessage) -> bool:
+        locale = self.settings.ui.locale
+        command = (inbound.command or "").lower()
+        tunnel = self._tunnel_latest_for_chat(inbound.chat_id)
+        if command == "/tgc-detach":
+            if tunnel is None:
+                self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_none"))
+            else:
+                self._close_tunnel(tunnel, "detach solicitado desde Telegram")
+                self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_closed"))
+            return True
+        if command == "/tgc-status":
+            if tunnel is None:
+                self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_none"))
+            else:
+                self._send_quick_text(
+                    inbound.chat_id, self._tunnel_status_text(tunnel, locale)
+                )
+            return True
+        if command == "/tgc-cancel":
+            if tunnel is None:
+                self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_none"))
+            else:
+                with tunnel.input_cv:
+                    tunnel.cancel_pending = True
+                    tunnel.input_cv.notify_all()
+                self._send_quick_text(
+                    inbound.chat_id, _t(locale, "tunnel_cancel_sent")
+                )
+            return True
+        if command == "/tgc-help":
+            self._send_quick_text(
+                inbound.chat_id, _t(locale, "tunnel_help"), parse_mode="Markdown"
+            )
+            return True
+        self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_unknown"))
+        return True
+
+    def _tunnel_status_text(self, tunnel: _Tunnel, locale: str | None) -> str:
+        state = {
+            "busy": "⏳ trabajando",
+            "idle": "💤 esperando instrucción",
+            "error": "⚠️ error",
+        }.get(str(tunnel.status_state or ""), "—")
+        return _t(
+            locale,
+            "tunnel_status",
+            agent=tunnel.agent,
+            session=tunnel.session,
+            state=state,
+            events=tunnel.events,
+            mirrored=tunnel.mirrored,
+        )
+
+    # ------------------------------------------------------------------
     # Handler IPC
     # ------------------------------------------------------------------
     def _handle(self, op: str, params: dict, conn: Any) -> Any:
@@ -3110,6 +3635,10 @@ class Daemon:
         self._cleanup_done = True
         self._stop.set()
         log.info("cerrando daemon...")
+        try:
+            self._close_all_tunnels("el daemon se está apagando")
+        except Exception:  # pragma: no cover - cierre best effort
+            log.debug("error cerrando túneles", exc_info=True)
         try:
             self._cancel_all_pending("el daemon se está apagando")
         except Exception:  # pragma: no cover - cierre best effort

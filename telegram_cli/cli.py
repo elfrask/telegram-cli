@@ -127,6 +127,8 @@ ejemplos:
   tgc set token                                        guarda el token del bot oculto
   tgc login                                            vincula tu cuenta (codigo + QR)
   tgc login lan --join --code ABCDEFGH                 recibe la sesion de otro equipo
+  tgc screenshot --display 0 --size 1280,720 --output panel.png
+  tgc send --file '$captures/panel.png' 'Estado del panel'
   tgc notify done "Migracion completada" --duration 312
   tgc ask "¿Despliego a produccion?" --option si --option no --timeout 600
   tgc send "Informe semanal" --file reporte.pdf --format markdown
@@ -1345,6 +1347,34 @@ _META: dict[str, dict[str, Any]] = {
             "sent_at": "timestamp unix del envio",
         },
     },
+    "screenshot": {
+        "summary": "Captura un monitor (o una region) y la guarda en $captures",
+        "description": (
+            "Captura el monitor principal por defecto. --display elige primary, all\n"
+            "(escritorio virtual), un indice (0, 1...) o un nombre de dispositivo;\n"
+            "--offset y --size recortan una region en pixeles.\n"
+            "El archivo se guarda bajo <home>/captures y se puede usar luego con\n"
+            "--file '$captures/nombre.png'. Sin dependencias: GDI en Windows y\n"
+            "PNG/BMP con stdlib; JPEG requiere Pillow (opcional)."
+        ),
+        "usage": "tgc screenshot [--display primary|all|N] [--offset x,y] [--size x,y] [--output nombre.png]",
+        "examples": [
+            "tgc screenshot --json",
+            "tgc screenshot --display 1 --offset 100,200 --size 800,600 --output panel.png --json",
+            "tgc send --file '$captures/panel.png' 'Estado del panel'",
+        ],
+        "json_output": {
+            "ok": "siempre true",
+            "file": "ruta relativa captures/<archivo>",
+            "variable": "$captures/<archivo> para usar en --file",
+            "path": "ruta absoluta del archivo guardado",
+            "display": "monitor usado {index, name, left, top, width, height, primary}",
+            "offset": "{x, y} aplicado",
+            "size": "{width, height} capturado",
+            "format": "png|bmp|jpg",
+            "bytes": "tamano del archivo",
+        },
+    },
     "ask": {
         "summary": "Pregunta al owner (una o varias encadenadas) y espera respuesta",
         "description": (
@@ -1513,6 +1543,128 @@ _META: dict[str, dict[str, Any]] = {
         "examples": ["tgc version", "tgc version --json"],
         "json_output": {"ok": "siempre true", "version": "version de tgc", "python": "version de Python", "platform": "plataforma", "home": "directorio de datos"},
     },
+    "tunnel": {
+        "summary": "Modo túnel/watch: espeja una sesión de agente en Telegram",
+        "description": (
+            "Espeja en el chat del owner una sesión de un agente de código (DSH,\n"
+            "opencode, pi) y permite escribirle instrucciones desde el móvil. Se abre\n"
+            "con `/tgc-tunnel` dentro del agente (plugin instalado con\n"
+            "`tgc plug-install tunnel-<agente>`); los plugins hablan con\n"
+            "`tgc tunnel bridge` por NDJSON. Sin argumentos lista los túneles abiertos;\n"
+            "`tgc tunnel AGENTE [SESION]` adjunta a ese túnel."
+        ),
+        "usage": (
+            "tgc tunnel [AGENTE] [SESION] | tgc tunnel list | tgc tunnel status [ID|AGENTE] "
+            "| tgc tunnel attach [ID] | tgc tunnel stop [ID] | tgc tunnel bridge --agent A --session S"
+        ),
+        "examples": [
+            "tgc tunnel",
+            "tgc tunnel list --json",
+            "tgc tunnel dsh mi-sesion --json",
+            "tgc tunnel attach --json",
+            "tgc tunnel status ab12cd34",
+            "tgc tunnel stop",
+            "tgc tunnel bridge --agent dsh --session s-123",
+        ],
+        "json_output": {
+            "list": "{ok, items[], count}",
+            "status": "{ok, daemon, tunnel, tunnels[], count}",
+            "attach": "NDJSON: una línea {ok,event} por evento (más {ok,event:{type:closed}} al final)",
+            "stop": "{ok, stopped, tunnel_id, tunnel?}",
+            "bridge": "NDJSON de protocolo por stdout (uso interno de los plugins)",
+        },
+    },
+    "plug-install": {
+        "summary": "Instala el plugin tunnel-* en DSH, opencode o pi",
+        "description": (
+            "Copia el plugin empaquetado `tunnel-dsh`/`tunnel-opencode`/`tunnel-pi`\n"
+            "(acepta alias dsh/opencode/pi) al agente correspondiente, sustituye el\n"
+            "placeholder del binario y opcionalmente lo registra (DSH con --register).\n"
+            "No escribe en los directorios reales con --dir/--project; --dry-run solo\n"
+            "muestra los destinos."
+        ),
+        "usage": (
+            "tgc plug-install tunnel-dsh|tunnel-opencode|tunnel-pi [--dir DEST] "
+            "[--project DIR] [--register|--no-register] [--force] [--dry-run]"
+        ),
+        "examples": [
+            "tgc plug-install tunnel-dsh --dry-run --json",
+            "tgc plug-install tunnel-opencode --json",
+            "tgc plug-install tunnel-pi --project . --json",
+            "tgc plug-install dsh --register --force",
+            "tgc plug-list --json",
+        ],
+        "json_output": {
+            "ok": "siempre true",
+            "agent": "tunnel-dsh|tunnel-opencode|tunnel-pi",
+            "files": "rutas absolutas escritas (o que se escribirian con --dry-run)",
+            "registered": "si se registro en el agente (solo dsh con --register)",
+            "restart_required": "si hay que recargar el agente",
+            "dry_run": "true si solo se mostraron los destinos (no se escribio nada)",
+            "warnings": "avisos no fatales",
+            "instructions": "instrucciones humanas (comando de registro, recarga...)",
+        },
+    },
+    "plug-list": {
+        "summary": "Lista los plugins tunnel instalados",
+        "description": "Lee el registro de instalaciones y verifica en disco qué plugins tunnel-* siguen instalados.",
+        "usage": "tgc plug-list",
+        "examples": ["tgc plug-list", "tgc plug-list --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "items": "[{agent,path,files[],origin,registered,restart_required,version}]",
+            "count": "numero de plugins instalados",
+        },
+    },
+    "tunnel list": {
+        "summary": "Lista los túneles abiertos (registro local)",
+        "usage": "tgc tunnel list",
+        "examples": ["tgc tunnel list", "tgc tunnel list --json"],
+        "json_output": {"ok": "siempre true", "items": "túneles abiertos", "count": "numero"},
+    },
+    "tunnel status": {
+        "summary": "Estado del daemon y de un túnel (o de todos)",
+        "usage": "tgc tunnel status [ID|AGENTE]",
+        "examples": ["tgc tunnel status", "tgc tunnel status ab12cd34 --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "daemon": "estado del daemon",
+            "tunnel": "entrada del túnel pedido (o null)",
+            "tunnels": "lista de túneles abiertos en el daemon",
+            "count": "numero",
+        },
+    },
+    "tunnel attach": {
+        "summary": "Adjunta la terminal a un túnel (espeja eventos y escribe prompts)",
+        "usage": "tgc tunnel attach [ID]",
+        "examples": ["tgc tunnel attach", "tgc tunnel attach dsh mi-sesion", "tgc tunnel attach --json"],
+        "json_output": {
+            "ok": "true en cada evento",
+            "event": "evento del agente/túnel {type,...} (NDJSON por stdout)",
+        },
+    },
+    "tunnel stop": {
+        "summary": "Cierra un túnel (o el más reciente) y avisa al agente",
+        "usage": "tgc tunnel stop [ID]",
+        "examples": ["tgc tunnel stop", "tgc tunnel stop ab12cd34 --json"],
+        "json_output": {"ok": "siempre true", "stopped": "si se cerro", "tunnel_id": "id", "tunnel": "entrada del túnel"},
+    },
+    "tunnel bridge": {
+        "summary": "Puente NDJSON stdio usado por los plugins (uso interno)",
+        "description": "Entrada que lanzan los plugins: habla NDJSON por stdin/stdout con el agente y reenvía eventos al daemon. stdout es solo protocolo.",
+        "usage": "tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR]",
+        "examples": [
+            "tgc tunnel bridge --agent dsh --session s-123",
+            "tgc tunnel bridge --agent opencode --session abc --cwd .",
+        ],
+        "json_output": {
+            "ready": "{type:ready, tunnel_id, chat_id, agent, session} por stdout",
+            "prompt": "{type:prompt, id, text} (mensaje del owner)",
+            "cancel": "{type:cancel}",
+            "detach": "{type:detach}",
+            "closed": "{type:closed, reason}",
+        },
+    },
 }
 
 # Orden estable para help/capabilities (hoja por hoja).
@@ -1529,6 +1681,7 @@ _LEAF_ORDER: list[str] = [
     "stop",
     "logs",
     "send",
+    "screenshot",
     "ask",
     "wait",
     "cancel",
@@ -1546,6 +1699,9 @@ _LEAF_ORDER: list[str] = [
     "capabilities",
     "skill",
     "version",
+    "tunnel",
+    "plug-install",
+    "plug-list",
 ]
 
 _EXIT_DESCRIPTIONS: dict[int, str] = {
@@ -2076,6 +2232,19 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--silent", action="store_true", help="enviar sin notificacion push")
     send.add_argument("--reply-to", type=int, metavar="ID", help="responder a un mensaje")
 
+    # -- capturas y variables de archivos ---------------------------------
+    screenshot = _add_sub(subparsers, "screenshot", parents)
+    screenshot.add_argument(
+        "--display", metavar="MONITOR", default="primary",
+        help="primary (defecto), all (escritorio virtual), indice 0..N o nombre",
+    )
+    screenshot.add_argument("--offset", metavar="x,y", help="origen relativo al monitor")
+    screenshot.add_argument("--size", metavar="x,y", help="ancho,alto en pixeles")
+    screenshot.add_argument(
+        "--output", metavar="ARCHIVO",
+        help="nombre bajo $captures (.png/.bmp/.jpg; .png por defecto)",
+    )
+
     # -- preguntas ---------------------------------------------------------
     ask = _add_sub(subparsers, "ask", parents)
     ask.add_argument(
@@ -2220,6 +2389,76 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_sub(subparsers, "version", parents)
 
+    # -- v1.3: tunel / watch ----------------------------------------------
+    tunnel = _add_sub(subparsers, "tunnel", parents)
+    tunnel_sub = tunnel.add_subparsers(
+        dest="tunnel_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser
+    )
+    _add_sub(tunnel_sub, "tunnel list", parents, parser_name="list")
+    tunnel_status = _add_sub(tunnel_sub, "tunnel status", parents, parser_name="status")
+    tunnel_status.add_argument(
+        "target",
+        nargs="?",
+        metavar="ID|AGENTE",
+        help="tunel concreto (tunnel_id o agente); sin el, todos",
+    )
+    tunnel_attach = _add_sub(tunnel_sub, "tunnel attach", parents, parser_name="attach")
+    tunnel_attach.add_argument(
+        "target",
+        nargs="?",
+        metavar="ID|AGENTE",
+        help="tunnel_id (o agente) al que adjuntarse; sin el, el mas reciente",
+    )
+    tunnel_attach.add_argument(
+        "session",
+        nargs="?",
+        metavar="SESION",
+        help="sesion del agente (si target es un agente)",
+    )
+    tunnel_stop = _add_sub(tunnel_sub, "tunnel stop", parents, parser_name="stop")
+    tunnel_stop.add_argument(
+        "target",
+        nargs="?",
+        metavar="ID|AGENTE",
+        help="tunnel_id (o agente) a cerrar; sin el, el mas reciente",
+    )
+    tunnel_bridge = _add_sub(tunnel_sub, "tunnel bridge", parents, parser_name="bridge")
+    tunnel_bridge.add_argument("--agent", required=True, metavar="A", help="dsh|opencode|pi")
+    tunnel_bridge.add_argument("--session", required=True, metavar="S", help="id de la sesion del agente")
+    tunnel_bridge.add_argument("--title", metavar="T", help="titulo del tunel")
+    tunnel_bridge.add_argument("--cwd", metavar="DIR", help="directorio de trabajo del agente")
+
+    # -- v1.3: plugins del tunel ------------------------------------------
+    plug_install = _add_sub(subparsers, "plug-install", parents)
+    plug_install.add_argument(
+        "agent",
+        metavar="AGENTE",
+        help="tunnel-dsh|tunnel-opencode|tunnel-pi (o dsh|opencode|pi)",
+    )
+    plug_install.add_argument("--dir", metavar="DEST", help="destino exacto (no usar con --project)")
+    plug_install.add_argument(
+        "--project",
+        metavar="DIR",
+        help="raiz del proyecto para opencode/pi (global si se omite)",
+    )
+    register_group = plug_install.add_mutually_exclusive_group()
+    register_group.add_argument(
+        "--register",
+        dest="register",
+        action="store_true",
+        help="registrar el plugin en el agente (solo DSH; requiere el CLI dsh)",
+    )
+    register_group.add_argument(
+        "--no-register",
+        dest="register",
+        action="store_false",
+        help="no registrar el plugin (por defecto)",
+    )
+    plug_install.set_defaults(register=False)
+    plug_install.add_argument("--force", action="store_true", help="sobreescribir con backup .bak")
+    plug_install.add_argument("--dry-run", action="store_true", help="no escribir nada; solo mostrar destinos")
+    _add_sub(subparsers, "plug-list", parents)
+
     return parser
 
 
@@ -2323,6 +2562,16 @@ def _capabilities_payload() -> dict[str, Any]:
         }
         if name == "set":
             entry["subcommands"] = _describe_subcommands(["set token", "set api-base"])
+        elif name == "tunnel":
+            entry["subcommands"] = _describe_subcommands(
+                [
+                    "tunnel list",
+                    "tunnel status",
+                    "tunnel attach",
+                    "tunnel stop",
+                    "tunnel bridge",
+                ]
+            )
         if name == "probe":
             entry["subcommands"] = _describe_subcommands(["probe token", "probe session"])
         commands.append(entry)
@@ -3874,6 +4123,717 @@ def _cmd_probe_session(ctx: _Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# Comandos: tunel / watch y plugins (v1.3)
+# ---------------------------------------------------------------------------
+TUNNEL_SUBCOMMANDS: tuple[str, ...] = ("list", "status", "attach", "stop", "bridge")
+
+_PLUGIN_AGENT_ALIASES: dict[str, str] = {
+    "dsh": "tunnel-dsh",
+    "tunnel-dsh": "tunnel-dsh",
+    "opencode": "tunnel-opencode",
+    "tunnel-opencode": "tunnel-opencode",
+    "pi": "tunnel-pi",
+    "tunnel-pi": "tunnel-pi",
+}
+
+
+def _canonical_plugin_agent(value: Any) -> str | None:
+    return _PLUGIN_AGENT_ALIASES.get(str(value or "").strip().lower())
+
+
+def _tunnel_module() -> Any:
+    return _require_module("tunnel")
+
+
+def _call_module_fn(module: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+    fn = getattr(module, name, None)
+    if not callable(fn):
+        raise CliError(
+            "internal",
+            f"El modulo tunnel no implementa `{name}` (actualiza telegram-cli a v1.3).",
+            EXIT_ERROR,
+        )
+    params = _param_names(module, name)
+    if params is None:
+        return fn(*args, **kwargs)
+    accepted = {key: value for key, value in kwargs.items() if key in params}
+    return fn(*args, **accepted)
+
+
+def _tunnel_registry(ctx: _Ctx) -> Any:
+    module = _tunnel_module()
+    cls = getattr(module, "TunnelRegistry", None)
+    if cls is None:
+        raise CliError(
+            "internal",
+            "tunnel.TunnelRegistry no disponible (actualiza telegram-cli a v1.3).",
+            EXIT_ERROR,
+        )
+    try:
+        return cls(ctx.paths)
+    except TypeError:
+        return cls()
+
+
+def _tunnel_entries(ctx: _Ctx) -> list[dict[str, Any]]:
+    registry = _tunnel_registry(ctx)
+    fn = getattr(registry, "list", None)
+    if not callable(fn):
+        raise CliError("internal", "TunnelRegistry.list no disponible.", EXIT_ERROR)
+    try:
+        raw_items = fn() or []
+    except Exception as exc:
+        raise CliError(
+            "tunnel",
+            f"No se pudo leer el registro de túneles: {_redact(exc)}",
+            EXIT_ERROR,
+        ) from exc
+    items: list[dict[str, Any]] = []
+    for item in raw_items:
+        data = dict(item) if isinstance(item, Mapping) else _obj_dict(item)
+        if isinstance(data, Mapping) and data:
+            items.append(dict(data))
+    items.sort(key=lambda entry: float(entry.get("started_at") or 0), reverse=True)
+    return items
+
+
+def _tunnel_daemon_alive(ctx: _Ctx) -> bool:
+    transport = _optional_module("transport")
+    if transport is None:
+        return False
+    try:
+        return bool(transport.is_alive(ctx.paths))
+    except Exception:
+        return False
+
+
+def _tunnel_select(
+    ctx: _Ctx, target: Any = None, session: Any = None
+) -> dict[str, Any] | None:
+    items = _tunnel_entries(ctx)
+    text = str(target or "").strip()
+    session_text = str(session or "").strip()
+    if text:
+        for item in items:
+            if str(item.get("tunnel_id") or "") == text:
+                return item
+        for item in items:
+            if str(item.get("agent") or "") == text and (
+                not session_text or str(item.get("session") or "") == session_text
+            ):
+                return item
+        # Conveniencia: aceptar también el nombre de la sesión como target.
+        for item in items:
+            if str(item.get("session") or "") == text:
+                return item
+        return None
+    if session_text:
+        for item in items:
+            if str(item.get("session") or "") == session_text:
+                return item
+        return None
+    return items[0] if items else None
+
+
+def _tunnel_not_found(target: Any = None, session: Any = None) -> CliError:
+    if target or session:
+        wanted = str(target or session)
+        message = (
+            f"No hay ningún túnel abierto para {wanted!r}. "
+            "Ábrelo con `/tgc-tunnel` dentro del agente (instala el plugin con "
+            "`tgc plug-install tunnel-<agente>`) y consulta `tgc tunnel list`."
+        )
+    else:
+        message = (
+            "No hay ningún túnel abierto. Ábrelo con `/tgc-tunnel` dentro del agente "
+            "(instala el plugin con `tgc plug-install tunnel-<agente>`)."
+        )
+    return CliError("not_linked", message, EXIT_NOT_LINKED)
+
+
+def _tunnel_human_line(item: Mapping[str, Any]) -> str:
+    tunnel_id = item.get("tunnel_id") or "?"
+    agent = item.get("agent") or "?"
+    session = item.get("session") or "?"
+    title = item.get("title")
+    started = _format_ts(item.get("started_at"))
+    last = item.get("last_event_at")
+    events = item.get("events")
+    extra = ""
+    if title:
+        extra += f" · {title}"
+    if events is not None:
+        extra += f" · {events} eventos"
+    if last:
+        extra += f" · último evento {_format_ts(last)}"
+    return f"  · {tunnel_id} — {agent}/{session} (desde {started}){extra}"
+
+
+def _tunnel_list_payload(ctx: _Ctx) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    items = _tunnel_entries(ctx)
+    payload = {"ok": True, "items": items, "count": len(items)}
+    return payload, items
+
+
+def _cmd_tunnel(ctx: _Ctx, args: argparse.Namespace) -> int:
+    command = getattr(args, "tunnel_command", None)
+    if command in (None, "", "list"):
+        return _cmd_tunnel_list(ctx, args)
+    if command == "status":
+        return _cmd_tunnel_status(ctx, args)
+    if command == "attach":
+        return _cmd_tunnel_attach(ctx, args)
+    if command == "stop":
+        return _cmd_tunnel_stop(ctx, args)
+    if command == "bridge":
+        return _cmd_tunnel_bridge(ctx, args)
+    raise UsageError(
+        "`tgc tunnel` requiere un subcomando: list, status, attach, stop o bridge "
+        "(o `tgc tunnel AGENTE [SESION]` para adjuntar)."
+    )
+
+
+def _cmd_tunnel_list(ctx: _Ctx, args: argparse.Namespace) -> int:
+    payload, items = _tunnel_list_payload(ctx)
+
+    def human() -> None:
+        if not items:
+            _out_line("No hay túneles abiertos.")
+            _out_line(_paint(ctx, "  Abre uno con `/tgc-tunnel` dentro del agente.", "dim"))
+            return
+        _out_line(f"Túneles abiertos ({len(items)}):")
+        for item in items:
+            _out_line(_tunnel_human_line(item))
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_tunnel_status(ctx: _Ctx, args: argparse.Namespace) -> int:
+    if not _tunnel_daemon_alive(ctx):
+        raise CliError(
+            "daemon",
+            "El daemon no esta en ejecucion; los túneles necesitan el daemon. "
+            "Arrancalo con `tgc serve`.",
+            EXIT_DAEMON,
+        )
+    try:
+        data = _ipc_call(ctx, Op.TUNNEL_LIST, {}, timeout=10.0)
+    except Exception as exc:
+        raise CliError(
+            "daemon",
+            f"No se pudo consultar los túneles del daemon: {_redact(exc)}",
+            EXIT_DAEMON,
+        ) from exc
+    daemon_items = [
+        dict(item) for item in (data.get("items") or []) if isinstance(item, Mapping)
+    ]
+    target = getattr(args, "target", None)
+    local_items = _tunnel_entries(ctx)
+    tunnels = daemon_items or local_items
+    selected: dict[str, Any] | None = None
+    if target:
+        text = str(target).strip()
+        for item in tunnels:
+            if str(item.get("tunnel_id") or "") == text:
+                selected = item
+                break
+        if selected is None:
+            for item in tunnels:
+                if str(item.get("agent") or "") == text:
+                    selected = item
+                    break
+        if selected is None:
+            for item in tunnels:
+                if str(item.get("session") or "") == text:
+                    selected = item
+                    break
+        if selected is None:
+            raise _tunnel_not_found(target)
+    payload = {
+        "ok": True,
+        "daemon": {"running": True, "tunnels": len(tunnels)},
+        "tunnel": selected,
+        "tunnels": tunnels,
+        "count": len(tunnels),
+    }
+
+    def human() -> None:
+        _out_line(
+            f"{_paint(ctx, '●', 'green')} Daemon en ejecucion · "
+            f"{len(tunnels)} túnel(es) abierto(s)"
+        )
+        if selected is not None:
+            _out_line("Túnel pedido:")
+            _out_line(_tunnel_human_line(selected))
+            for key in ("cwd", "pid", "chat_id", "mirrored", "events"):
+                value = selected.get(key)
+                if value not in (None, ""):
+                    _out_line(f"    {key}: {value}")
+        elif tunnels:
+            for item in tunnels:
+                _out_line(_tunnel_human_line(item))
+        else:
+            _out_line("  No hay túneles abiertos.")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _print_tunnel_event(ctx: _Ctx, event: Mapping[str, Any]) -> None:
+    kind = str(event.get("type") or "event")
+    if kind == "prompt":
+        _out_line(f"🧑 {event.get('text') or ''}")
+    elif kind in ("assistant_start", "assistant_delta", "assistant_end"):
+        text = str(event.get("text") or "")
+        if text:
+            _out_line(f"🤖 {text}")
+    elif kind == "tool_start":
+        _out_line(f"🔧 {(event.get('name') or '?')} · {event.get('summary') or ''}".rstrip(" ·"))
+    elif kind == "tool_end":
+        icon = "✅" if event.get("ok", True) else "❌"
+        _out_line(f"{icon} {(event.get('name') or '?')} · {event.get('summary') or ''}".rstrip(" ·"))
+    elif kind == "status":
+        state = str(event.get("state") or "")
+        labels = {"busy": "⏳ Trabajando…", "idle": "💤 Esperando tu instrucción"}
+        if state in labels:
+            _out_line(labels[state])
+    elif kind in ("error", "note"):
+        _out_line(f"⚠️ {event.get('message') or event.get('text') or ''}")
+    elif kind in ("ready", "closed", "detach", "cancel"):
+        _out_line(f"· {kind} {event.get('reason') or ''}".rstrip(" ·"))
+    else:
+        _out_line(f"· {kind}")
+
+
+def _cmd_tunnel_attach(ctx: _Ctx, args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None)
+    session = getattr(args, "session", None)
+    entry = _tunnel_select(ctx, target, session)
+    if entry is None:
+        raise _tunnel_not_found(target, session)
+    if not _tunnel_daemon_alive(ctx):
+        raise CliError(
+            "daemon",
+            "El daemon no esta en ejecucion; no se puede adjuntar al túnel. "
+            "Arrancalo con `tgc serve`.",
+            EXIT_DAEMON,
+        )
+    tunnel_id = str(entry.get("tunnel_id") or "")
+    module = _tunnel_module()
+    open_attachment = getattr(module, "open_attachment", None)
+    if not callable(open_attachment):
+        raise CliError(
+            "internal",
+            "tunnel.open_attachment no disponible (actualiza telegram-cli a v1.3).",
+            EXIT_ERROR,
+        )
+    try:
+        attachment = _call_module_fn(
+            module,
+            "open_attachment",
+            tunnel_id,
+            paths=ctx.paths,
+            timeout=5.0,
+        )
+    except Exception as exc:
+        raise CliError(
+            "tunnel",
+            f"No se pudo adjuntar al túnel {tunnel_id}: {_redact(exc)}",
+            EXIT_DAEMON,
+        ) from exc
+
+    closed_reason: str | None = None
+    detached_by_eof = False
+
+    def handle_item(item: Mapping[str, Any]) -> bool:
+        """Procesa un item de Attachment.get; devuelve False si hay que salir."""
+        nonlocal closed_reason
+        kind = str(item.get("type") or "")
+        if kind == "event":
+            event = item.get("data")
+            event = dict(event) if isinstance(event, Mapping) else {"type": "event"}
+            if ctx.json_mode:
+                _write_json({"ok": True, "event": event})
+            else:
+                _print_tunnel_event(ctx, event)
+            return True
+        if kind in ("prompt", "cancel"):
+            if ctx.json_mode:
+                _write_json({"ok": True, "event": item})
+            else:
+                if kind == "prompt":
+                    _out_line(f"🧑 {item.get('text') or ''}")
+                else:
+                    _out_line("· cancelación recibida")
+            return True
+        if kind in ("closed", "detach"):
+            closed_reason = str(item.get("reason") or kind)
+            if ctx.json_mode:
+                _write_json({"ok": True, "event": item})
+            else:
+                _out_line(f"· {kind}: {closed_reason}")
+            return False
+        # "attached", "ping" u otros: solo ping se ignora.
+        return True
+
+    def stdin_loop() -> None:
+        nonlocal detached_by_eof
+        send = getattr(attachment, "send_prompt", None)
+        if not callable(send):
+            return
+        try:
+            for line in sys.stdin:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    send(text)
+                    if not ctx.json_mode:
+                        _out_line(_paint(ctx, f"  → enviado al agente: {text}", "dim"))
+                except Exception as exc:
+                    _err_line(f"Aviso: no se pudo enviar el prompt: {_redact(exc)}")
+        except (OSError, ValueError):
+            return
+        # EOF en una terminal interactiva: desadjuntar (no cerrar el túnel).
+        if _stdin_has_console():
+            detached_by_eof = True
+            detach = getattr(attachment, "detach", None)
+            if callable(detach):
+                try:
+                    detach()
+                except Exception:
+                    pass
+
+    if not ctx.json_mode:
+        _out_line(
+            f"{_paint(ctx, '✅', 'green')} Adjunto al túnel {tunnel_id} "
+            f"({entry.get('agent')}/{entry.get('session')})."
+        )
+        _out_line("  Escribe un mensaje y pulsa Enter para enviarlo al agente; Ctrl+C para salir.")
+    stdin_thread = None
+    if callable(getattr(attachment, "send_prompt", None)) and sys.stdin is not None:
+        stdin_thread = threading.Thread(target=stdin_loop, name="tgc-tunnel-stdin", daemon=True)
+        stdin_thread.start()
+
+    status = EXIT_OK
+    try:
+        while True:
+            item = attachment.get(timeout=0.2)
+            if item is None:
+                if getattr(attachment, "closed", False):
+                    break
+                if detached_by_eof:
+                    break
+                continue
+            if isinstance(item, Mapping) and not handle_item(item):
+                break
+    except KeyboardInterrupt:
+        status = EXIT_OK
+        closed_reason = "interrumpido"
+    finally:
+        detach = getattr(attachment, "detach", None)
+        if callable(detach) and closed_reason is None:
+            try:
+                detach("teclado")
+            except Exception:
+                pass
+        close = getattr(attachment, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    if ctx.json_mode:
+        _write_json(
+            {
+                "ok": True,
+                "closed": True,
+                "tunnel_id": tunnel_id,
+                "reason": closed_reason or "closed",
+            }
+        )
+    elif closed_reason:
+        _out_line(f"Sesión de túnel cerrada ({closed_reason}).")
+    return status
+
+
+def _tunnel_stop_via_module(ctx: _Ctx, tunnel_id: str, entry: Mapping[str, Any]) -> bool:
+    module = _optional_module("tunnel")
+    if module is not None:
+        for name in ("stop_tunnel", "detach_tunnel", "close_tunnel"):
+            fn = getattr(module, name, None)
+            if not callable(fn):
+                continue
+            params = _param_names(module, name)
+            kwargs: dict[str, Any] = {
+                "tunnel_id": tunnel_id,
+                "paths": ctx.paths,
+                "reason": "tgc tunnel stop",
+                "timeout": 5.0,
+            }
+            try:
+                if params is not None and "tunnel_id" in params:
+                    result = fn(tunnel_id, **{k: v for k, v in kwargs.items() if k in params})
+                else:
+                    result = fn(**{k: v for k, v in kwargs.items() if params is None or k in params})
+            except Exception:
+                continue
+            if isinstance(result, Mapping):
+                if bool(result.get("stopped", result.get("ok", False))):
+                    return True
+                continue
+            return bool(result) if result is not None else True
+    # Fallback: matar el proceso del bridge y borrar la entrada.
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    killed = False
+    if pid > 0:
+        try:
+            os.kill(pid, 15)
+            killed = True
+        except (OSError, ValueError):
+            killed = False
+    try:
+        registry = _tunnel_registry(ctx)
+        remove = getattr(registry, "remove", None)
+        if callable(remove):
+            remove(tunnel_id)
+    except Exception:
+        pass
+    return killed
+
+
+def _cmd_tunnel_stop(ctx: _Ctx, args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None)
+    entry = _tunnel_select(ctx, target)
+    if entry is None:
+        raise _tunnel_not_found(target)
+    tunnel_id = str(entry.get("tunnel_id") or "")
+    stopped = _tunnel_stop_via_module(ctx, tunnel_id, entry)
+    if not stopped and _tunnel_daemon_alive(ctx):
+        try:
+            data = _ipc_call(
+                ctx,
+                Op.TUNNEL_CLOSE,
+                {"tunnel_id": tunnel_id, "reason": "tgc tunnel stop"},
+                timeout=15.0,
+            )
+            stopped = bool(data.get("closed", True))
+        except Exception as exc:
+            ctx.progress(f"Aviso: el daemon no pudo cerrar el túnel ({_redact(exc)}).")
+    try:
+        registry = _tunnel_registry(ctx)
+        remove = getattr(registry, "remove", None)
+        if callable(remove):
+            remove(tunnel_id)
+    except Exception:
+        pass
+    payload = {
+        "ok": True,
+        "stopped": bool(stopped),
+        "tunnel_id": tunnel_id,
+        "tunnel": entry,
+    }
+
+    def human() -> None:
+        if stopped:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Túnel cerrado: {tunnel_id}")
+        else:
+            _out_line(f"Aviso: no se pudo confirmar el cierre del túnel {tunnel_id}.")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_tunnel_bridge(ctx: _Ctx, args: argparse.Namespace) -> int:
+    """Entrada stdio de los plugins: stdout SOLO protocolo NDJSON."""
+    module = _optional_module("tunnel")
+    if module is None:
+        _err_line("tgc tunnel bridge: modulo tunnel no disponible.")
+        return EXIT_ERROR
+    run_bridge = getattr(module, "run_bridge", None)
+    if not callable(run_bridge):
+        _err_line("tgc tunnel bridge: tunnel.run_bridge no disponible.")
+        return EXIT_ERROR
+    kwargs: dict[str, Any] = {
+        "agent": str(getattr(args, "agent", "") or ""),
+        "session": str(getattr(args, "session", "") or ""),
+        "title": getattr(args, "title", None),
+        "cwd": getattr(args, "cwd", None),
+    }
+    try:
+        params = _param_names(module, "run_bridge")
+        if params is not None and "paths" in params:
+            kwargs["paths"] = ctx.paths
+        result = _call_module_fn(module, "run_bridge", **kwargs)
+        try:
+            return int(result or 0)
+        except (TypeError, ValueError):
+            return EXIT_OK
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # nunca contaminar stdout: solo stderr
+        _err_line(f"tgc tunnel bridge: {_redact(exc)}")
+        return EXIT_ERROR
+
+
+def _plugin_error_to_cli(exc: BaseException, agent: str) -> CliError:
+    code = str(getattr(exc, "code", "") or "")
+    message = str(exc) or "error instalando el plugin"
+    instructions = list(getattr(exc, "instructions", None) or [])
+    if instructions:
+        message = message.rstrip() + "\n" + "\n".join(f"  - {item}" for item in instructions)
+    if code == "unknown_agent":
+        return UsageError(
+            f"Agente desconocido: {agent!r}. Usa tunnel-dsh, tunnel-opencode o tunnel-pi "
+            "(aliases: dsh, opencode, pi)."
+        )
+    if code == "register_failed":
+        return CliError("register_failed", message, EXIT_TELEGRAM)
+    if code in ("register_unsupported", "conflict", "unsupported_option"):
+        return UsageError(message)
+    if code in ("io", "source_missing", ""):
+        return CliError(code or "plugin", message, EXIT_ERROR)
+    return CliError(code, message, EXIT_ERROR)
+
+
+def _normalize_plugin_result(result: Any, agent: str) -> dict[str, Any]:
+    data = _obj_dict(result) if not isinstance(result, Mapping) else dict(result)
+    files = [str(item) for item in (data.get("files") or []) if item]
+    return {
+        "ok": bool(data.get("ok", True)),
+        "agent": str(data.get("agent") or agent),
+        "files": files,
+        "registered": bool(data.get("registered")),
+        "restart_required": bool(data.get("restart_required")),
+        "warnings": [str(item) for item in (data.get("warnings") or []) if item],
+        "instructions": [str(item) for item in (data.get("instructions") or []) if item],
+    }
+
+
+def _cmd_plug_install(ctx: _Ctx, args: argparse.Namespace) -> int:
+    raw_agent = str(getattr(args, "agent", "") or "").strip()
+    canonical = _canonical_plugin_agent(raw_agent)
+    if canonical is None:
+        raise UsageError(
+            f"Agente desconocido: {raw_agent!r}. Usa tunnel-dsh, tunnel-opencode o tunnel-pi "
+            "(aliases: dsh, opencode, pi)."
+        )
+    module = _require_module("plug_install")
+    dest = getattr(args, "dir", None) or None
+    project = getattr(args, "project", None) or None
+    if dest and project:
+        raise UsageError("--dir y --project no se pueden combinar.")
+    install = getattr(module, "install", None)
+    if not callable(install):
+        raise CliError(
+            "internal",
+            "plug_install.install no disponible (actualiza telegram-cli a v1.3).",
+            EXIT_ERROR,
+        )
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        result = _call_module_fn(
+            module,
+            "install",
+            canonical,
+            dest=dest,
+            project=project,
+            register=bool(getattr(args, "register", False)),
+            force=bool(getattr(args, "force", False)),
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        raise _plugin_error_to_cli(exc, canonical) from exc
+    payload = _normalize_plugin_result(result, canonical)
+    payload["dry_run"] = dry_run
+
+    def human() -> None:
+        prefix = "Se instalaría" if dry_run else "Instalado"
+        _out_line(
+            f"{_paint(ctx, '✅', 'green')} {prefix} plugin {payload['agent']} "
+            f"({len(payload['files'])} archivo(s)):"
+        )
+        for path in payload["files"]:
+            _out_line(f"  · {path}")
+        if dry_run:
+            _out_line("  (dry-run: no se escribió nada)")
+        if payload["registered"]:
+            _out_line("  Registrado en el agente.")
+        for warning in payload["warnings"]:
+            _out_line(f"  Aviso: {warning}")
+        if payload["instructions"]:
+            _out_line("  Siguientes pasos:")
+            for instruction in payload["instructions"]:
+                _out_line(f"    - {instruction}")
+        if payload["restart_required"]:
+            _out_line(
+                _paint(
+                    ctx,
+                    "  Reinicia/recarga el agente para que cargue el plugin.",
+                    "dim",
+                )
+            )
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_plug_list(ctx: _Ctx, args: argparse.Namespace) -> int:
+    module = _require_module("plug_install")
+    list_fn = getattr(module, "list_installed", None)
+    if not callable(list_fn):
+        raise CliError(
+            "internal",
+            "plug_install.list_installed no disponible (actualiza telegram-cli a v1.3).",
+            EXIT_ERROR,
+        )
+    try:
+        raw_items = list_fn() or []
+    except Exception as exc:
+        raise CliError("plugin", f"No se pudo listar los plugins: {_redact(exc)}", EXIT_ERROR) from exc
+    items: list[dict[str, Any]] = []
+    for item in raw_items:
+        data = dict(item) if isinstance(item, Mapping) else _obj_dict(item)
+        if not isinstance(data, Mapping):
+            continue
+        items.append(
+            {
+                "agent": str(data.get("agent") or "?"),
+                "path": str(data.get("path") or ""),
+                "files": [str(path) for path in (data.get("files") or []) if path],
+                "origin": str(data.get("origin") or ""),
+                "registered": bool(data.get("registered")),
+                "restart_required": bool(data.get("restart_required")),
+                "version": data.get("version"),
+            }
+        )
+    items.sort(key=lambda entry: (entry["agent"], entry["path"]))
+    payload = {"ok": True, "items": items, "count": len(items)}
+
+    def human() -> None:
+        if not items:
+            _out_line("No hay plugins tunnel instalados.")
+            _out_line(_paint(ctx, "  Instala uno con `tgc plug-install tunnel-dsh`.", "dim"))
+            return
+        _out_line(f"Plugins tunnel instalados ({len(items)}):")
+        for item in items:
+            flags = [f"origen {item['origin']}" if item["origin"] else ""]
+            if item["registered"]:
+                flags.append("registrado")
+            if item["version"]:
+                flags.append(f"v{item['version']}")
+            suffix = f" ({', '.join(flag for flag in flags if flag)})" if any(flags) else ""
+            _out_line(f"  · {item['agent']} — {item['path']}{suffix}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
 def _cmd_serve(ctx: _Ctx, args: argparse.Namespace) -> int:
     paths = ctx.paths
     daemon_module = _optional_module("daemon")
@@ -4023,6 +4983,55 @@ def _follow_logs(ctx: _Ctx, path: Path, initial: list[str]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Comandos: capturas y variables de archivos
+# ---------------------------------------------------------------------------
+def _resolve_user_path(ctx: _Ctx, raw: str) -> Path:
+    """Resuelve ``$captures/archivo`` (y demas variables) en una ruta real."""
+    config = _require_module("config")
+    errors_mod = _require_module("errors")
+    try:
+        return config.resolve_user_path(raw, ctx.paths)
+    except errors_mod.ConfigError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _cmd_screenshot(ctx: _Ctx, args: argparse.Namespace) -> int:
+    screenshot = _require_module("screenshot")
+    errors_mod = _require_module("errors")
+    offset_raw = getattr(args, "offset", None)
+    size_raw = getattr(args, "size", None)
+    offset = screenshot.parse_pair(offset_raw, "offset") if offset_raw else None
+    size = screenshot.parse_pair(size_raw, "size") if size_raw else None
+    try:
+        data = screenshot.capture(
+            ctx.paths,
+            display=getattr(args, "display", None),
+            offset=offset,
+            size=size,
+            output=getattr(args, "output", None),
+        )
+    except errors_mod.UsageError as exc:
+        raise UsageError(str(exc)) from exc
+    except errors_mod.TgcError as exc:
+        raise CliError("capture", exc.message, int(exc.exit_code)) from exc
+    payload = dict(data)
+    payload["ok"] = True
+
+    def human() -> None:
+        display = payload["display"]
+        _out_line(
+            f"{_paint(ctx, '✅', 'green')} Captura guardada: {payload['variable']} "
+            f"({payload['size']['width']}x{payload['size']['height']}, "
+            f"{payload['format']}, {_human_bytes(payload['bytes'])})"
+        )
+        _out_line(f"  Monitor: {display.get('name') or '?'} (index {display.get('index')})")
+        _out_line(f"  Enviar con: tgc send --file '{payload['variable']}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Comandos: envios
 # ---------------------------------------------------------------------------
 def _build_files(ctx: _Ctx, args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -4034,7 +5043,7 @@ def _build_files(ctx: _Ctx, args: argparse.Namespace) -> list[dict[str, Any]]:
         for raw in getattr(args, attr, []) or []:
             specs.append((str(raw), kind))
     for raw, kind in specs:
-        candidate = Path(raw).expanduser()
+        candidate = _resolve_user_path(ctx, raw)
         if not candidate.is_file():
             raise UsageError(f"Archivo no encontrado: {raw}")
         entry: dict[str, Any] = {"path": str(candidate.resolve())}
@@ -4251,7 +5260,7 @@ def _load_spec(args: argparse.Namespace) -> Any:
     if bool(file_arg) == bool(inline_arg):
         raise UsageError("Usa exactamente uno de --file SPEC o --inline JSON.")
     if file_arg:
-        path = Path(str(file_arg)).expanduser()
+        path = _resolve_user_path(ctx, str(file_arg))
         if not path.is_file():
             raise UsageError(f"No existe el archivo de spec: {file_arg}")
         try:
@@ -4381,7 +5390,7 @@ def _cmd_notify(ctx: _Ctx, args: argparse.Namespace) -> int:
     attach: Path | None = None
     file_arg = getattr(args, "file", None)
     if file_arg:
-        attach = Path(str(file_arg)).expanduser()
+        attach = _resolve_user_path(ctx, str(file_arg))
         if not attach.is_file():
             raise UsageError(f"Archivo adjunto no encontrado: {file_arg}")
     _require_linked(ctx)
@@ -4753,6 +5762,7 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "stop": _cmd_stop,
     "logs": _cmd_logs,
     "send": _cmd_send,
+    "screenshot": _cmd_screenshot,
     "ask": _cmd_ask,
     "wait": _cmd_wait,
     "cancel": _cmd_cancel,
@@ -4767,6 +5777,9 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "capabilities": _cmd_capabilities,
     "skill": _cmd_skill,
     "version": _cmd_version,
+    "tunnel": _cmd_tunnel,
+    "plug-install": _cmd_plug_install,
+    "plug-list": _cmd_plug_list,
 }
 
 
@@ -4820,6 +5833,46 @@ def _scan_argv(raw: Sequence[str]) -> dict[str, Any]:
     return found
 
 
+def _preprocess_tunnel_argv(raw: Sequence[str]) -> list[str]:
+    """Convierte ``tgc tunnel AGENTE [SESION]`` en ``tunnel attach AGENTE [SESION]``.
+
+    El contrato exige la forma posicional, pero ``tunnel`` tiene subcomandos;
+    insertamos ``attach`` cuando el primer token posicional no es un subcomando.
+    Solo actúa si ``tunnel`` es el comando (no un texto de otro comando).
+    """
+    tokens = [str(item) for item in raw]
+    value_flags = {"--home", "--locale"}
+    command_index = 0
+    while command_index < len(tokens):
+        token = tokens[command_index]
+        if token.startswith("-"):
+            name = token.split("=", 1)[0]
+            if name in value_flags and "=" not in token:
+                command_index += 2
+                continue
+            command_index += 1
+            continue
+        break
+    if command_index >= len(tokens) or tokens[command_index] != "tunnel":
+        return tokens
+    position = command_index + 1
+    while position < len(tokens):
+        token = tokens[position]
+        if token.startswith("-"):
+            # --home/--locale llevan un valor que no debe confundirse con AGENTE.
+            name = token.split("=", 1)[0]
+            if name in value_flags and "=" not in token and position + 1 < len(tokens):
+                position += 2
+                continue
+            position += 1
+            continue
+        if token.lower() in TUNNEL_SUBCOMMANDS:
+            return tokens
+        tokens.insert(position, "attach")
+        return tokens
+    return tokens
+
+
 def _error_ctx(raw: Sequence[str]) -> _Ctx:
     scanned = _scan_argv(raw)
     json_mode = bool(scanned["json"]) or _env_truthy(ENV_JSON)
@@ -4836,6 +5889,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Punto de entrada ``tgc`` / ``python -m telegram_cli``."""
     _reconfigure_stdio()
     raw = [str(item) for item in (list(argv) if argv is not None else sys.argv[1:])]
+    raw = _preprocess_tunnel_argv(raw)
     try:
         parser = build_parser()
         args = parser.parse_args(raw)

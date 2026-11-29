@@ -71,8 +71,12 @@ telegram_cli/lanpair.py      descubrimiento UDP + canal X25519/AES-GCM
 telegram_cli/menus.py        menús encadenados y formularios
 telegram_cli/formats.py      markdown/HTML, plantillas, split
 telegram_cli/cli.py          superficie `tgc`
+telegram_cli/tunnel.py       túnel/watch: bridge NDJSON, registro, render del espejo, attach
+telegram_cli/plug_install.py instala plugins tunnel-* en DSH/opencode/pi
+telegram_cli/plugins/        fuentes de los plugins empaquetados (tunnel-dsh/opencode/pi)
+telegram_cli/screenshot.py   capturas de pantalla a $captures (GDI/PNG sin deps)
 telegram_cli/skill/SKILL.md  skill para agentes
-tests/, scripts/, docs/
+tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel)
 ```
 
 ## Verificación antes de dar algo por terminado
@@ -83,6 +87,8 @@ python -m pytest -q
 python -m telegram_cli capabilities --json | ConvertFrom-Json | Out-Null
 python -m telegram_cli set token --no-verify --json   # escribe key.token
 python -m telegram_cli status --json
+python scripts/tunnel_demo.py                          # demo del modo túnel (sin red)
+python -m telegram_cli plug-install tunnel-dsh --dry-run --json
 ```
 
 Un cambio no está terminado si la suite E2E contra la Bot API falsa no está en

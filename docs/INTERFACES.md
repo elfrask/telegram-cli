@@ -46,11 +46,14 @@ class Paths:
     # atributos (Path): root, token_file (key.token), secrets_file (secrets.json),
     # settings_file, state_file, key_file (clave AES), history_file, inbox_dir,
     # logs_dir, runtime_dir, pairing_dir, lock_file, daemon_info_file, log_file,
-    # legacy_link_file (root/link.json), backups_dir (root/backups)
+    # legacy_link_file (root/link.json), backups_dir (root/backups),
+    # captures_dir (root/captures)
     def ensure(self) -> None: ...              # crea dirs (0700 POSIX) idempotente
     def resolve(self, *parts: str) -> Path: ...
 
 def resolve_home(home=None) -> Path            # --home > TGC_HOME > ~/.tgc
+def expand_variables(value, paths) -> str      # $captures/$inbox/$home/$logs/...; $$ -> $
+def resolve_user_path(value, paths) -> Path    # expand_variables + ~ (relativo al cwd)
 def load_link(paths: Paths) -> LinkInfo        # migra legacy; compone token + sesión
 def save_link(paths: Paths, link: LinkInfo) -> None   # escribe key.token + secrets.json
 def load_token(paths: Paths) -> str | None     # token en claro (descifra si hace falta)
@@ -108,6 +111,7 @@ Resto del estado bajo `Paths.root`:
 | `runtime/daemon.json` | `{pid, host, port, secret, started_at, version}` |
 | `inbox/<YYYYMMDD>/` | archivos recibidos del usuario |
 | `pairing/` | QR PNG efímeros |
+| `captures/<archivo>` | capturas de `tgc screenshot` (png/bmp/jpg) |
 | `logs/daemon.log` | log rotativo del daemon |
 | `backups/<ts>/` | `key.token`+`secrets.json` copiados por `--force`/`logout` |
 | `link.json` | **legacy**: se migra y se renombra `link.json.migrated` |
@@ -303,6 +307,135 @@ Reglas del daemon:
 - SIGINT/SIGTERM → cancelar asks, cerrar socket, borrar `runtime/daemon.json`.
 - Exit codes de `run_daemon`: 0 limpio, `EXIT_NOT_LINKED` si no hay link,
   `EXIT_DAEMON` si ya hay otro daemon/409.
+
+## 6b. Modo túnel / watch (v1.3) — `tgc tunnel`
+
+**Concepto**: un *túnel* es un espejo bidireccional en vivo entre una sesión de
+agente de código (DeepSeek Harness, opencode, pi) y el chat de Telegram del
+owner. Se abre invocando `/tgc-tunnel` **dentro del agente** (plugin instalado
+con `tgc plug-install tunnel-<agente>`): el plugin lanza
+`tgc tunnel bridge --agent <a> --session <s>` y habla con él por **NDJSON sobre
+stdin/stdout**. El bridge habla con el daemon (`tunnel_open` / `tunnel_event` /
+`tunnel_input` / `tunnel_close`), que es quien posee el bot. Así el owner ve lo
+que hace el agente en su móvil y puede **escribirle instrucciones** desde
+Telegram, que llegan al agente como mensajes de usuario normales.
+
+Módulos nuevos (v1.3):
+
+| archivo | owner | responsabilidad |
+|---|---|---|
+| `telegram_cli/tunnel.py` | core | bridge stdio, protocolo NDJSON, registro local `~/.tgc/tunnels/`, servidor de control loopback para `tgc tunnel attach`, cliente `Client` para el daemon |
+| `telegram_cli/daemon.py` (ampliación) | core | ops `tunnel_*`, render del espejo en Telegram, ruteo de mensajes/slashes del owner, límites y cierre |
+| `telegram_cli/plug_install.py` | plugins | instalación de los plugins en DSH/opencode/pi, plantillas con `__TGC_BIN__`, backups, `--dry-run` |
+| `telegram_cli/plugins/tunnel-dsh/` | plugins | plugin Cordis (DSH): comando `/tgc-tunnel`, eventos de sesión y `agent.followup` |
+| `telegram_cli/plugins/tunnel-opencode/tgc-tunnel.ts` | plugins | plugin opencode: `command.transform`, `event.subscribe`, `session.prompt` |
+| `telegram_cli/plugins/tunnel-pi/tgc-tunnel.ts` | plugins | extensión pi: `registerCommand`, eventos `message_*`/`tool_execution_*`, `sendUserMessage` |
+| `docs/TUNNEL.md` | plugins | guía de uso, instalación por agente, protocolo y troubleshooting |
+
+### Ops IPC nuevas (daemon)
+
+| op | params | resultado |
+|---|---|---|
+| `tunnel_open` | `{agent, session, title?, cwd?, meta?}` | `{tunnel_id, chat_id, notice_message_id, limits}` — envía el aviso "🛰️ Túnel abierto…" al owner. Rechaza si ya hay `TUNNEL_MAX_OPEN` o no hay sesión (exit 4) |
+| `tunnel_event` | `{tunnel_id, event: {type, ...}}` | `{ok, mirrored?: int, dropped?: int, error?}` — renderiza el evento (ver abajo). Nunca lanza por un evento inválido: devuelve `error` |
+| `tunnel_input` | `{tunnel_id, timeout?}` | `{items: [{text, ts, from_username?}], closed?: bool}` — long-poll de hasta `TUNNEL_INPUT_TIMEOUT` con los mensajes del owner para esa sesión |
+| `tunnel_close` | `{tunnel_id, reason?}` | `{ok, closed: bool, mirrored: int}` — edita/envía "🔌 Túnel cerrado" |
+| `tunnel_list` | — | `{items: [{tunnel_id, agent, session, title, cwd, started_at, last_event_at, events, mirrored, chat_id}]}` |
+
+Todos los ops solo aceptan llamadas del daemon local (IPC autenticado) y el
+`tunnel_id` es un id corto generado por el daemon. El enrutado de mensajes del
+owner mientras hay túnel abierto:
+
+- Texto normal del owner (sin `/`, sin ser reply a un `ask`/menú) → se encola
+  como input del **túnel más reciente abierto** en ese chat y **no** se espeja
+  desde el daemon (el agente lo emitirá como `user_message`; así se evita el
+  duplicado). Si no hay túnel abierto, sigue el flujo normal del daemon.
+- Slashes reconocidos mientras hay túnel: `/tgc-detach` (cierra el túnel más
+  reciente), `/tgc-status` (responde estado), `/tgc-cancel` (envía `cancel` al
+  agente), `/tgc-help`. El resto de slashes van a los comandos normales.
+- Adjuntos/fotos del owner: se rechazan con texto claro (v1.3 solo texto).
+
+### Protocolo bridge ↔ plugin (NDJSON, UTF-8, una línea = un mensaje)
+
+Plugin → `tgc tunnel bridge` (stdin):
+
+```
+{"type":"hello","agent":"dsh|opencode|pi","session":"<id>","title":"...","cwd":"...","capabilities":{"input":true,"cancel":true}}
+{"type":"user_message","text":"..."}                    # prompt escrito por el humano en el agente
+{"type":"assistant_start","id":"a1"}
+{"type":"assistant_delta","id":"a1","text":"..."}       # append incremental
+{"type":"assistant_end","id":"a1","text":"..."}         # texto final (reconcilia)
+{"type":"tool_start","id":"t1","name":"bash","summary":"npm test"}
+{"type":"tool_end","id":"t1","ok":true,"summary":"exit 0"}
+{"type":"status","state":"busy|idle|error"}
+{"type":"error","message":"..."}
+{"type":"note","text":"..."}
+{"type":"bye","reason":"..."}
+```
+
+Bridge → plugin (stdout):
+
+```
+{"type":"ready","tunnel_id":"ab12cd34","chat_id":42,"agent":"dsh","session":"..."}
+{"type":"prompt","id":"p1","text":"..."}    # mensaje del owner en Telegram
+{"type":"cancel","id":"c1"}                  # /tgc-cancel
+{"type":"detach"}                            # /tgc-detach, `tgc tunnel stop` o cierre del daemon
+{"type":"closed","reason":"..."}             # el bridge termina
+```
+
+El bridge escribe también logs a `~/.tgc/logs/tunnel-<agente>-<session>.log`.
+Al cerrar stdin (agente sale) o al recibir `detach`, cierra el túnel y sale 0.
+El registro local (`~/.tgc/tunnels/<tunnel_id>.json`, 0600) contiene
+`{tunnel_id, agent, session, pid, control_port, control_secret, started_at}` y
+permite a `tgc tunnel` listar/adjuntar sin pasar por Telegram.
+
+### Render del espejo en Telegram (daemon)
+
+- Aviso de apertura: `🛰️ Túnel abierto · <agente> · sesión <id>` + hint
+  "escribe aquí para hablar con el agente; `/tgc-detach` para cerrar".
+- `user_message` → `🧑 **Tú (en el agente):** <texto>` (markdown→HTML).
+- `assistant_start/delta/end` → un mensaje por `id`, **editado** mientras llega
+  el stream (máx. 1 edición cada `TUNNEL_EDIT_INTERVAL`), prefijo `🤖`, texto
+  convertido a HTML, truncado a `TUNNEL_MAX_MIRROR_CHARS`, split si hace falta.
+- `tool_start` → línea `🔧 <nombre> · <summary>`; `tool_end` edita la misma
+  línea a `✅/❌ <nombre> · <summary>` (sin summary = solo el nombre).
+- `status` → mensaje de estado reutilizado por túnel: `⏳ Trabajando…` /
+  `💤 Esperando tu instrucción` (solo en transiciones).
+- `error` → `⚠️ <mensaje>`; `note` → texto tal cual (HTML escapado).
+- Límites: `TUNNEL_MAX_OPEN` túneles, `TUNNEL_EVENT_RATE_PER_MIN` eventos por
+  minuto (el resto se descarta devolviendo `dropped`), `TUNNEL_IDLE_CLOSE` de
+  inactividad, y cierre de todos los túneles al parar el daemon.
+
+### Contrato de los plugins (por agente)
+
+Los tres plugins son envoltorios finos sobre el bridge y comparten forma:
+
+1. Registran un comando/​extensión **`/tgc-tunnel`** que arranca el bridge en
+   segundo plano con `agent` y `session` actuales, y responde al usuario.
+2. Reenvían los eventos de la sesión (mensajes del usuario, streaming del
+   asistente, herramientas, estado, errores) al stdin del bridge.
+3. Leen las líneas del stdout del bridge y las aplican al agente: `prompt` →
+   mensaje de usuario; `cancel` → cancelar el trabajo; `detach` → parar.
+4. Resolución del ejecutable `tgc`: la instalación sustituye el placeholder
+   `__TGC_BIN__` por un array JSON con el binario + args (p. ej.
+   `["C:\\...\\python.exe","-m","telegram_cli"]`), de modo que el plugin no
+   depende del PATH.
+5. Si el bridge muere, el comando lo reporta y el agente sigue normal; nunca
+   bloquean el trabajo del agente. Todo va a `~/.tgc/logs/tunnel-<agente>.log`.
+
+APIs reales usadas (verificadas contra su documentación oficial):
+
+- **DSH** (Cordis): `export const inject=[...]`, `export function apply(ctx)`;
+  `ctx.commands.register({name:'tgc-tunnel', description, handler:({agent, rawInput})=>...})`;
+  eventos `session/event` y `agent/assistant-stream` vía `ctx.on(...)`/`agent.ctx.on(...)`;
+  input con `agent.followup({content:[{type:'text',text}], source:{kind:'user'}})` y
+  `agent.steer(...)`; cancelar con `agent.cancel(cause)`.
+- **opencode** (plugin v2): `Plugin.define({id, setup(ctx)})`;
+  `ctx.command.transform(e=>e.add({name,description,execute:async({sessionID})=>...}))`;
+  `ctx.event.subscribe({types:[...]})`; `ctx.session.prompt({sessionID, text, delivery})`.
+- **pi** (extensión TS): `export default function(pi: ExtensionAPI)`;
+  `pi.registerCommand('tgc-tunnel',{description,handler})`; `pi.on('message_start'|'message_update'|'message_end'|'tool_execution_start'|'tool_execution_end',...)`;
+  `pi.sendUserMessage(text, options?)`; `pi.exec(...)` si hiciera falta.
 
 ## 7. `telegram_cli/formats.py` (owner: interact)
 
@@ -562,6 +695,8 @@ tgc serve [--foreground]     tgc stop [--json]     tgc logs [--follow] [--lines 
 tgc send TEXT [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
              [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]
              [--json]
+tgc screenshot [--display primary|all|N] [--offset x,y] [--size x,y]
+              [--output nombre.png|bmp|jpg] [--json]
 tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
         [--next TEXTO [--option ...] [--options ...] [--free-text|--no-free-text]
          [--multi] [--timeout S] [--header T]]...
@@ -577,7 +712,42 @@ tgc inbox list [--limit N] [--json]    tgc inbox get ID [--json]
 tgc history [--limit N] [--json]       tgc config show|get KEY|set KEY VALUE [--json]
 tgc commands [--json]  # setMyCommands
 tgc capabilities [--json]   tgc skill [--print|--install DIR]   tgc version [--json]
+
+# --- v1.3: túnel / watch ---
+tgc tunnel [AGENTE] [SESION] [--json]      # sin args: lista; con agente+sesión: adjunta
+tgc tunnel list [--json]                   # túneles abiertos (registro local)
+tgc tunnel status [ID|AGENTE] [--json]
+tgc tunnel attach [ID] [--json]            # terminal: espeja eventos y permite escribir prompts
+tgc tunnel stop [ID] [--json]              # cierra túnel (y avisa al agente)
+tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR] [--json]   # lo usan los plugins
+tgc plug-install tunnel-dsh|tunnel-opencode|tunnel-pi [--dir DEST] [--project DIR]
+                [--register|--no-register] [--force] [--dry-run] [--json]
+tgc plug-list [--json]
 ```
+
+Semántica v1.3 (`tunnel` / `plug-install`):
+- `tgc tunnel` sin argumentos = `tunnel list`; con `AGENTE [SESION]` = adjunta al
+  túnel abierto para esa sesión (buscando en el registro local); `attach` es
+  explícito y además permite teclear prompts (stdin → `prompt` del bridge).
+- `tgc tunnel stop [ID]` cierra el túnel elegido (o el más reciente) y avisa al
+  agente por el bridge (`detach`).
+- `tgc tunnel bridge` es la entrada que usan los plugins: habla NDJSON por
+  stdin/stdout, registra el túnel en `~/.tgc/tunnels/` y atiende el control
+  local. Es invisible para el usuario salvo por los logs.
+- `tgc plug-install tunnel-<agente>` copia el plugin empaquetado a
+  `~/.tgc/plugins/` y lo instala en el agente: DSH vía `dsh plugin --profile
+  <DSH_PROFILE|desktop> add <dir>` (solo con `--register`; sin él imprime el
+  comando exacto), opencode en `~/.config/opencode/plugins/` (o
+  `<proyecto>/.opencode/plugins/` con `--project`), pi en
+  `~/.pi/agent/extensions/tgc-tunnel/index.ts` (o `<proyecto>/.pi/extensions/`).
+  Sustituye `__TGC_BIN__` por el binario real, hace backup `.bak` si pisa algo y
+  con `--dry-run` solo muestra los destinos. `tgc plug-list` lista lo instalado.
+- Los plugins requieren recargar el agente (DSH: reiniciar/reload; opencode:
+  recarga automática o `opencode service restart`; pi: `/reload`).
+- Exit codes: `tunnel` sin túneles → 0 con lista vacía; adjuntar sesión sin
+  túnel → 4; daemon caído → 5; `plug-install` con agente desconocido → 2;
+  `--register` que falle (dsh no disponible) → 7 con instrucciones manuales.
+
 
 Semántica v1.2 (`ask` encadenado):
 - **Cadena en un solo comando**: cada `--next TEXTO` añade otra pregunta; las
@@ -630,6 +800,15 @@ Semántica v1.1 (`set`/`login`/`logout`):
   owner (omitido con `--no-send`): 0 si funciona, 4 si falta token/sesión,
   7 si la Bot API falla y 1 si token y sesión no coinciden. Ninguno arranca el
   daemon ni imprime el token (solo el fingerprint).
+- Los argumentos de archivo (`--file`, `--photo`, `--video`, `--audio`,
+  `--document`, `--file` de `notify` y specs de menú/form) aceptan variables:
+  `$captures`, `$inbox`, `$home`, `$logs`, `$runtime`, `$backups` y `$pairing`
+  (también `${nombre}`; `$$` produce un `$` literal). Una variable desconocida
+  es exit 2 con error `usage`, nunca una ruta vacía. En la shell hay que citar
+  el valor: `--file '$captures/panel.png'`. `tgc screenshot` guarda siempre
+  dentro de `$captures` y devuelve `variable` para reutilizarla; requiere
+  Windows/GDI o Pillow opcional en otros SO (PNG/BMP sin dependencias, JPEG
+  con Pillow).
 - Ningún comando imprime el token; `set token` solo muestra el fingerprint.
 
 `tgc link --method code` = `token` + mostrar solo el código (sin QR), útil en
@@ -663,10 +842,11 @@ entrada** (`getpass`).
 | owner | archivos |
 |---|---|
 | Lead | `protocol.py`, `__init__.py`, `pyproject.toml`, `.gitignore`, `AGENTS.md`, `PLAN.md`, `docs/ARCHITECTURE.md`, `README.md` |
-| core | `errors.py`, `config.py`, `crypto.py`, `api.py`, `history.py`, `transport.py`, `daemon.py` |
+| core | `errors.py`, `config.py`, `crypto.py`, `api.py`, `history.py`, `transport.py`, `daemon.py`, **`tunnel.py`** |
 | link | `qr.py`, `linker.py`, `lanpair.py`, `docs/LINKING.md` |
 | interact | `formats.py`, `menus.py`, `docs/INTERACTION.md` |
 | cli | `cli.py`, `__main__.py`, `telegram_cli/skill/SKILL.md`, `docs/USAGE.md` |
+| plugins | `plug_install.py`, `telegram_cli/plugins/**`, `docs/TUNNEL.md` |
 | tests | `tests/**`, `scripts/**`, `docs/TEST_REPORT.md` |
 
 Nadie escribe fuera de su lista. `README.md` lo escribe el Lead al final.

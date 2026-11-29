@@ -14,6 +14,10 @@ hablar contigo desde Telegram:
 - 📋 **Formularios** de varias preguntas con opciones, validación y resumen
   (`tgc form --file briefing.yaml`).
 - 📥 **Recibir tus archivos** en un inbox local (`tgc inbox`).
+- 🛰️ **Modo túnel / remoto**: espeja en Telegram una sesión de **DeepSeek Harness,
+  opencode o pi** y háblale desde el móvil (`tgc tunnel`, `/tgc-tunnel`).
+- 📸 **Capturas de pantalla**: `tgc screenshot` guarda en `$captures` y se adjunta
+  con `tgc send --file '$captures/panel.png'` (GDI en Windows, sin dependencias).
 - 🔐 **Autenticación en dos pasos** de un solo uso: `tgc set token` guarda el bot
   en `~/.tgc/key.token` y `tgc login` fija **la cuenta a la que llegarán los
   mensajes** en `~/.tgc/secrets.json` (por token, QR, LAN/p2p en WiFi o código).
@@ -136,10 +140,11 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc logout [--all]` | Borra la sesión (conservando el token salvo `--all`) |
 | `tgc link` | Atajo: set token + login en un paso |
 | `tgc status`, `tgc doctor` | Estado y diagnóstico (sesión, archivos, permisos) |
+| `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` |
 | `tgc probe token`, `tgc probe session` | Comprueba de verdad que token/sesión funcionan contra la Bot API |
 | `tgc probe token` / `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
 | `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |
-| `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos |
+| `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos (rutas con variables: `--file '$captures/x.png'`) |
 | `tgc ask TEXTO [--option …] [--next …]` | Preguntas y **espera** tus respuestas (varias en un comando; botones, texto libre o cancelar) |
 | `tgc wait RID` / `tgc cancel RID` / `tgc pending` | Recuperar/cancelar preguntas |
 | `tgc menu --file panel.yaml` | Menú encadenado con botones |
@@ -149,6 +154,67 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc history`, `tgc config`, `tgc commands` | Historial, ajustes, comandos del bot |
 | `tgc capabilities --json` | Catálogo de comandos para agentes |
 | `tgc skill --install DIR` | Instala el skill para tu agente |
+| `tgc plug-install tunnel-dsh\|tunnel-opencode\|tunnel-pi` | Instala el plugin de túnel en tu agente de código |
+| `tgc tunnel [AGENTE] [SESIÓN]` | Adjunta al túnel abierto; `list/status/stop` para gestionarlos |
+| `tgc plug-list` | Lista los plugins de túnel instalados |
+| `tgc screenshot [--display ...]` | Captura de pantalla en `$captures` (para adjuntar con `send`) |
+
+---
+
+## Modo túnel / remoto (watch)
+
+Convierte tu agente de código en algo que puedes **seguir y pilotar desde el móvil**:
+el agente expone la sesión en curso y tú lees lo que hace (streaming del asistente,
+herramientas, estado) y le escribes instrucciones normales desde Telegram.
+
+### 1. Instala el plugin de tu agente (una vez)
+
+```bash
+tgc plug-install tunnel-dsh        # DeepSeek Harness
+tgc plug-install tunnel-opencode   # opencode
+tgc plug-install tunnel-pi         # pi coding agent
+```
+
+`tgc plug-install` copia el plugin a `~/.tgc/plugins/` y lo instala en el agente
+(destinos exactos en [docs/TUNNEL.md](docs/TUNNEL.md)); con `--dry-run` solo
+muestra qué haría, con `--project .` lo instala en el proyecto y con `--register`
+registra el paquete en el perfil de DSH automáticamente. Después recarga el
+agente (DSH: reiniciar; opencode: recarga automática; pi: `/reload`).
+
+### 2. Abre el túnel desde el agente
+
+Dentro de la sesión del agente escribe:
+
+```
+/tgc-tunnel
+```
+
+El plugin arranca el puente, y en tu Telegram aparece:
+
+```
+🛰️ Túnel abierto · dsh · sesión 4ad477bc
+Escribe aquí para hablar con el agente; /tgc-detach para cerrar.
+```
+
+A partir de ahí cada respuesta del agente se espeja (editándose en vivo), cada
+herramienta se resume en una línea (`🔧 bash · npm test` → `✅ bash`), y lo que
+tú escribas en Telegram llega al agente como un mensaje de usuario más.
+
+### 3. Desde la terminal
+
+```bash
+tgc tunnel                     # lista los túneles abiertos
+tgc tunnel dsh 4ad477bc        # adjunta: espeja eventos y te deja escribir prompts
+tgc tunnel status              # estado y contadores
+tgc tunnel stop                # cierra el túnel más reciente (el agente recibe detach)
+```
+
+Desde Telegram: `/tgc-status`, `/tgc-cancel` (aborta el trabajo en curso),
+`/tgc-detach` (cierra el túnel), `/tgc-help`. Solo el owner puede ver/controlar
+la sesión; el puente es efímero y local (stdio + sockets loopback). En v1.3 solo
+se reenvían **texto** desde Telegram (adjuntos no).
+
+---
 
 ### Preguntar y esperar (lo importante)
 

@@ -87,7 +87,7 @@ __all__ = [
     "now",
 ]
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Configuracion por entorno
@@ -113,6 +113,15 @@ DEFAULT_FORM_TIMEOUT = 1800.0
 DEFAULT_LINK_TIMEOUT = 600.0
 IPC_MAX_LINE = 1 << 20  # 1 MiB por linea JSON de IPC
 QUEUE_MAX = 64
+
+# Túnel / watch (v1.3)
+TUNNEL_MAX_OPEN = 3            # túneles abiertos a la vez (por daemon)
+TUNNEL_INPUT_TIMEOUT = 25.0    # long-poll máximo de `tunnel_input`
+TUNNEL_EVENT_RATE_PER_MIN = 180  # eventos aceptados por minuto y túnel
+TUNNEL_MAX_MIRROR_CHARS = 12000  # texto máximo espejado por mensaje/turno
+TUNNEL_EDIT_INTERVAL = 1.2     # segundos mínimos entre ediciones de un mensaje
+TUNNEL_IDLE_CLOSE = 4 * 3600.0  # cierre automático por inactividad (4 h)
+TUNNEL_SLASH_PREFIX = "/tgc-"  # comandos del owner dentro de un túnel
 
 # Codigos de salida documentados (estables, el skill los usa)
 EXIT_OK = 0
@@ -159,6 +168,12 @@ class Op:
     HISTORY = "history"
     SET_COMMANDS = "set_commands"
     SHUTDOWN = "shutdown"
+    # v1.3: modo túnel / watch (mirror de una sesión de agente en Telegram)
+    TUNNEL_OPEN = "tunnel_open"
+    TUNNEL_EVENT = "tunnel_event"
+    TUNNEL_CLOSE = "tunnel_close"
+    TUNNEL_LIST = "tunnel_list"
+    TUNNEL_INPUT = "tunnel_input"
 
 
 # Nombres de eventos dentro de un stream IPC

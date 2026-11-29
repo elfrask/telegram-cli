@@ -22,11 +22,12 @@ producen.
 5. [Comandos, uno a uno](#5-comandos-uno-a-uno)
 6. [Recetas por caso de uso](#6-recetas-por-caso-de-uso)
 7. [Menús encadenados y formularios](#7-menús-encadenados-y-formularios)
-8. [Configuración](#8-configuración)
-9. [Diagnóstico y problemas frecuentes](#9-diagnóstico-y-problemas-frecuentes)
-10. [Seguridad y privacidad](#10-seguridad-y-privacidad)
-11. [Integración con agentes de IA](#11-integración-con-agentes-de-ia)
-12. [Referencia rápida](#12-referencia-rápida)
+8. [Túnel / watch (v1.3)](#8-túnel--watch-v13)
+9. [Configuración](#9-configuración)
+10. [Diagnóstico y problemas frecuentes](#10-diagnóstico-y-problemas-frecuentes)
+11. [Seguridad y privacidad](#11-seguridad-y-privacidad)
+12. [Integración con agentes de IA](#12-integración-con-agentes-de-ia)
+13. [Referencia rápida](#13-referencia-rápida)
 
 ---
 
@@ -48,7 +49,7 @@ tgc version
 ```
 
 ```text
-tgc 1.1.0
+tgc 1.3.0
 Python 3.13.9 (win32)
 Home: C:\Users\tu_usuario\.tgc
 ```
@@ -142,6 +143,9 @@ Directorio de datos. Precedencia: `--home DIR` › `TGC_HOME` › `~/.tgc`
 | `pairing/` | QR PNG efímeros | linker |
 | `runtime/daemon.json` | pid/puerto/secreto del daemon | daemon |
 | `logs/daemon.log` | log del daemon | daemon |
+| `tunnels/<id>.json` | registro local de túneles abiertos (efímero, 0600) | bridge |
+| `logs/tunnel-<agente>-<sesión>.log` | log del bridge por túnel | bridge |
+| `plugins/` | plugins tunnel-* empaquetados/copiados + registro de instalaciones | plug-install |
 | `backups/<UTC>/` | copias de `key.token` + `secrets.json` (login --force / logout) | linker/config |
 | `link.json` | **layout v1.0 legacy**: se migra solo y se renombra `link.json.migrated` | — |
 
@@ -511,7 +515,7 @@ tgc stop             # lo para
 
 ```json
 {"ok": true, "started": true, "already_running": false,
- "pid": 32140, "port": 55123, "version": "1.1.0", "home": "..."}
+ "pid": 32140, "port": 55123, "version": "1.3.0", "home": "..."}
 ```
 
 `stop`: `{"ok": true, "stopped": true}` (`false` si no había ninguno).
@@ -554,6 +558,11 @@ tgc send --video demo.mp4 --silent
 
 El texto largo se parte solo en trozos de 4096 caracteres; los captions
 demasiado largos se truncan.
+
+Las rutas de archivo admiten variables: `$captures`, `$inbox`, `$home`,
+`$logs`, `$runtime`, `$backups` y `$pairing` (o `${captures}`). Cita el valor
+para que tu shell no lo expanda antes: `tgc send --file '$captures/panel.png'`.
+`$$` deja un `$` literal; una variable desconocida da exit 2. Ver [§5.28](#528-tgc-screenshot).
 
 ### 5.13 `tgc ask`
 
@@ -805,7 +814,7 @@ tgc capabilities --json
 ```
 
 ```json
-{"ok": true, "name": "tgc", "version": "1.1.0", "count": 28,
+{"ok": true, "name": "tgc", "version": "1.3.0", "count": 33,
  "command_names": ["set", "login", "logout", "link", "unlink", "status", "..."],
  "commands": [{"name": "tgc set", "command": "set",
                "summary": "Autenticacion (paso 1)...",
@@ -841,8 +850,89 @@ tgc version --json
 ```
 
 ```json
-{"ok": true, "version": "1.1.0", "python": "3.13.9", "platform": "win32", "home": "..."}
+{"ok": true, "version": "1.3.0", "python": "3.13.9", "platform": "win32", "home": "..."}
 ```
+
+### 5.25 `tgc tunnel` (modo túnel/watch)
+
+Espeja una sesión de agente en Telegram y permite escribirle desde el móvil.
+Capítulo completo: [§8](#8-túnel--watch-v13).
+
+```bash
+tgc tunnel                          # lista (sin args)
+tgc tunnel list [--json]
+tgc tunnel status [ID|AGENTE] [--json]
+tgc tunnel dsh [SESION]             # = attach
+tgc tunnel attach [ID] [--json]     # NDJSON con --json
+tgc tunnel stop [ID] [--json]
+tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR]   # plugins
+```
+
+Exit: 0 lista/estado/attach normal, 4 túnel no encontrado, 5 daemon caído.
+
+### 5.26 `tgc plug-install`
+
+Instala el plugin tunnel-* en DSH/opencode/pi:
+
+```bash
+tgc plug-install tunnel-dsh --register --json
+tgc plug-install tunnel-opencode --project . --json
+tgc plug-install tunnel-pi --dry-run --json
+```
+
+```json
+{"ok": true, "agent": "tunnel-dsh", "files": ["...index.js", "...cordis.patch.yml"],
+ "registered": true, "restart_required": true, "warnings": [], "instructions": ["Reinicia DSH..."]}
+```
+
+Aliases: `dsh`, `opencode`, `pi`. Agente desconocido → exit 2; fallo de registro
+DSH → exit 7 con instrucciones manuales.
+
+### 5.27 `tgc plug-list`
+
+```bash
+tgc plug-list --json
+```
+
+```json
+{"ok": true, "items": [{"agent": "tunnel-opencode", "path": "C:\\...\\tgc-tunnel.js",
+ "files": ["..."], "origin": "global", "registered": false,
+ "restart_required": false, "version": "1.3.0"}], "count": 1}
+```
+
+### 5.28 `tgc screenshot`
+
+Captura un monitor (o una región) y la guarda en `<home>/captures`. Sin
+dependencias obligatorias: GDI en Windows; PNG y BMP con `zlib`/`struct`;
+JPEG solo si Pillow está instalado (opcional). En otros SO se usa
+`Pillow.ImageGrab`.
+
+```bash
+tgc screenshot --json                         # monitor primary, archivo con timestamp
+tgc screenshot --display 1 --offset 100,200 --size 800,600 --output panel.png --json
+tgc screenshot --display all --output escritorio.jpg --json
+tgc send --file '$captures/panel.png' "Estado del panel"
+```
+
+| Flag | Efecto |
+|---|---|
+| `--display MONITOR` | `primary` (defecto), `all` (escritorio virtual), índice `0`/`1`... o nombre `\\.\DISPLAY1` |
+| `--offset x,y` | origen en píxeles relativo al monitor elegido |
+| `--size x,y` | ancho,alto; por defecto hasta la esquina inferior derecha |
+| `--output ARCHIVO` | nombre bajo `$captures` (o `$captures/nombre`); extensiones `.png` (defecto), `.bmp`, `.jpg`/`.jpeg` |
+
+```json
+{"ok": true, "file": "captures/panel.png", "variable": "$captures/panel.png",
+ "path": "C:\\...\\.tgc\\captures\\panel.png",
+ "display": {"index": 0, "name": "\\\\.\\DISPLAY1", "left": 0, "top": 0,
+             "width": 1920, "height": 1080, "primary": true},
+ "offset": {"x": 100, "y": 200}, "size": {"width": 800, "height": 600},
+ "format": "png", "bytes": 123456}
+```
+
+Exit 0 si guarda; 2 si `--offset`/`--size`/`--display`/`--output` son inválidos;
+1 si el sistema no puede capturar o codificar. `--output` nunca puede salir de
+`$captures` (ni con `..` ni con una ruta absoluta).
 
 ---
 
@@ -1119,7 +1209,135 @@ editable; al confirmar, `FormResult.responses` trae las respuestas por `id`.
 
 ---
 
-## 8. Configuración
+## 8. Túnel / watch (v1.3)
+
+Un **túnel** es un espejo **bidireccional en vivo** entre una sesión de agente de
+código (DeepSeek Harness/DSH, opencode o pi) y tu chat de Telegram: ves en el
+móvil lo que hace el agente (streaming del asistente, herramientas, estado) y le
+**escribes instrucciones** que llegan al agente como mensajes de usuario. Es el
+modo «watch/remoto» para tareas largas; para avisos puntuales sigue siendo mejor
+`tgc notify`/`tgc send` y para decisiones `tgc ask`.
+
+Requisitos: bot vinculado y daemon funcionando (`tgc status --json`), y el
+**plugin del agente** instalado. El túnel se abre **desde dentro del agente**
+con `/tgc-tunnel`; el plugin lanza `tgc tunnel bridge` y habla con el daemon.
+
+### 8.1 Instalar el plugin (una vez por agente)
+
+```bash
+tgc plug-install tunnel-dsh --register --json      # DSH (registra en el perfil)
+tgc plug-install tunnel-opencode --json            # opencode global
+tgc plug-install tunnel-opencode --project . --json  # solo este proyecto
+tgc plug-install tunnel-pi --json                  # pi global
+tgc plug-install tunnel-pi --project . --json        # solo este proyecto
+tgc plug-list --json                                # comprobar instalaciones
+```
+
+| Agente | Destino por defecto | Registro | Recarga |
+|---|---|---|---|
+| DSH | `~/.tgc/plugins/tunnel-dsh` + `dsh plugin add` | solo con `--register` (si falla el CLI `dsh`: exit 7 e instrucciones) | reiniciar/recargar DSH |
+| opencode | `~/.config/opencode/plugins/tgc-tunnel.js` (o `<proyecto>/.opencode/plugins/`) | automático | recarga automática |
+| pi | `~/.pi/agent/extensions/tgc-tunnel/index.ts` (o `<proyecto>/.pi/extensions/…`) | automático | `/reload` |
+
+Opciones: `--dir DEST` fuerza un destino exacto (útil para probar sin tocar las
+rutas reales), `--dry-run` muestra lo que haría sin escribir, `--force`
+sobreescribe con backup `.bak`, `--register`/`--no-register` (solo DSH).
+Aliases: `dsh`, `opencode`, `pi`.
+
+```json
+{"ok": true, "agent": "tunnel-dsh", "files": ["C:\\Users\\tu\\.tgc\\plugins\\tunnel-dsh\\index.js", "..."],
+ "registered": true, "restart_required": true,
+ "warnings": [], "instructions": ["Reinicia DSH para que cargue el plugin."]}
+```
+
+`tgc plug-list --json` → `{"ok":true,"items":[{"agent","path","files","origin","registered","restart_required","version"}],"count":1}`.
+
+### 8.2 Abrir y seguir el túnel
+
+Dentro del agente:
+
+```text
+/tgc-tunnel
+```
+
+A partir de ahí, todo lo que haga el agente se espeja en Telegram y lo que
+escribas en el chat le llega como prompt. Desde la terminal puedes ver/gestionar
+los túneles sin pasar por el móvil:
+
+```bash
+tgc tunnel                      # lista túneles abiertos (registro local)
+tgc tunnel list --json          # {"ok":true,"items":[...],"count":N}
+tgc tunnel status [ID|AGENTE]   # + estado del daemon; sin ID: todos
+tgc tunnel status dsh --json
+tgc tunnel dsh [SESION]         # adjunta al túnel de ese agente/sesión
+tgc tunnel attach [ID]          # adjunto explícito; escribe líneas → prompts
+tgc tunnel stop [ID]            # cierra el túnel (o el más reciente)
+```
+
+`tgc tunnel AGENTE [SESION]` es un atajo de `tgc tunnel attach AGENTE [SESION]`.
+Sin túneles abiertos, `tgc tunnel`/`tunnel list` salen **0** con lista vacía.
+
+`tgc tunnel attach` muestra los eventos por stdout y permite **escribir prompts**
+por stdin (cada línea, Enter). Con `--json` emite **NDJSON**, una línea por
+evento, y al final cierra:
+
+```json
+{"ok": true, "event": {"type": "assistant_delta", "id": "a1", "text": "Ejecutando tests…"}}
+{"ok": true, "event": {"type": "tool_start", "id": "t1", "name": "bash", "summary": "npm test"}}
+{"ok": true, "closed": true, "tunnel_id": "ab12cd34", "reason": "closed"}
+```
+
+`tgc tunnel stop --json` → `{"ok":true,"stopped":true,"tunnel_id":"ab12cd34","tunnel":{...}}`.
+
+### 8.3 Qué puede hacer el humano desde Telegram
+
+Mientras hay un túnel abierto, los mensajes del owner se enrutan al túnel más
+reciente de ese chat:
+
+- **Texto normal** → se convierte en prompt del agente (no se duplica como
+  mensaje del bot).
+- **`/tgc-status`** → estado del túnel; **`/tgc-cancel`** → cancela el trabajo
+  actual del agente; **`/tgc-detach`** → cierra el túnel; **`/tgc-help`**.
+- **Solo texto**: fotos/adjuntos se rechazan con un mensaje claro (v1.3).
+- El resto de comandos (`/start`, `/status`, `/cancel`, `/help`) siguen su curso
+  normal cuando no hay túnel.
+
+### 8.4 Flujo completo por agente
+
+1. `tgc plug-install tunnel-<agente>` (ver [§8.1](#81-instalar-el-plugin-una-vez-por-agente)).
+2. Recarga/reinicia el agente.
+3. `tgc serve` (si el daemon no está corriendo) y comprueba `tgc status --json`.
+4. Dentro del agente: `/tgc-tunnel`.
+5. En el móvil: lee el espejo y escribe instrucciones.
+6. Al terminar: `/tgc-detach` en Telegram, o `tgc tunnel stop` en la terminal.
+
+### 8.5 Troubleshooting
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `/tgc-tunnel` «no existe» | plugin no instalado o agente sin recargar | `tgc plug-install tunnel-<agente>` y reinicia/recarga |
+| `tgc tunnel` vacío tras abrir | bridge cerró (daemon/link) o sesión distinta | `tgc status --json`; revisa `~/.tgc/logs/tunnel-<agente>-<sesión>.log` |
+| exit 5 en `tunnel status/attach` | daemon caído | `tgc serve` |
+| exit 4 al adjuntar | no hay túnel para ese agente/sesión | `/tgc-tunnel` dentro del agente; `tgc tunnel list` |
+| `plug-install` exit 7 | `--register` DSH falló (CLI `dsh` no disponible) | los archivos están copiados; ejecuta el comando de `instructions` a mano y reinicia DSH |
+| `plug-install` exit 2 | agente desconocido o `--dir`+`--project` juntos | usa `tunnel-dsh|tunnel-opencode|tunnel-pi` y una sola opción de destino |
+| Mensajes del móvil no llegan al agente | túnel cerrado/otra sesión, o adjunto rechazado | `/tgc-status`; envía solo texto |
+| El agente no ve el prompt | plugin antiguo o bridge caído | reinstala con `--force`, recarga el agente y revisa el log |
+
+### 8.6 Seguridad y límites
+
+- Solo el **owner** puede usar el túnel; los mensajes se enrutan al túnel de su
+  chat. El daemon mantiene el bot; el bridge habla por **loopback** con secreto
+  efímero (el control no sale de la máquina).
+- El registro `~/.tgc/tunnels/<id>.json` es local (0600) y **efímero**: se poda
+  al cerrar o si el proceso muere.
+- Límites v1.3: solo texto desde Telegram, un túnel por sesión de agente,
+  `TUNNEL_MAX_OPEN` túneles simultáneos, rate limit de eventos, cierre por
+  inactividad y al parar el daemon. El espejo **no** sustituye a `send`/`ask`.
+
+---
+
+## 9. Configuración
 
 `settings.json` se gestiona con `tgc config`; los cambios se aplican en el
 siguiente comando (el daemon los recarga al arrancar/operar).
@@ -1173,7 +1391,7 @@ Variables de entorno (no sustituyen a la config, la complementan):
 
 ---
 
-## 9. Diagnóstico y problemas frecuentes
+## 10. Diagnóstico y problemas frecuentes
 
 Empieza siempre por:
 
@@ -1207,7 +1425,7 @@ prueba al owner salvo que se use `--no-send`.
 
 ---
 
-## 10. Seguridad y privacidad
+## 11. Seguridad y privacidad
 
 - **Dos archivos, dos propósitos**:
   - `key.token` (0600): solo el token del bot. Texto plano por diseño (como
@@ -1238,7 +1456,7 @@ prueba al owner salvo que se use `--no-send`.
 
 ---
 
-## 11. Integración con agentes de IA
+## 12. Integración con agentes de IA
 
 1. Instala la skill en el directorio que use tu agente:
 
@@ -1280,7 +1498,7 @@ tgc_json notify done "Tarea terminada" --details id=42 >/dev/null
 
 ---
 
-## 12. Referencia rápida
+## 13. Referencia rápida
 
 ```text
 # autenticación en dos pasos
@@ -1316,6 +1534,14 @@ tgc commands
 tgc capabilities [--json]
 tgc skill [--print|--install DIR]
 tgc version
+
+# túnel / watch (v1.3)
+tgc tunnel [AGENTE] [SESION] | tgc tunnel list | tgc tunnel status [ID|AGENTE]
+tgc tunnel attach [ID] | tgc tunnel stop [ID]
+tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR]
+tgc plug-install tunnel-dsh|tunnel-opencode|tunnel-pi [--dir DEST] [--project DIR]
+                [--register|--no-register] [--force] [--dry-run]
+tgc plug-list
 ```
 
 Opciones globales (en cualquier posición): `--json`, `--home DIR`,
@@ -1329,10 +1555,10 @@ Exit codes:
 | 1 | error | error genérico |
 | 2 | usage | argumentos inválidos |
 | 3 | timeout | sin respuesta o cancelado por el usuario |
-| 4 | not_linked | sin token / sin sesión (falta `set token` o `login`) |
+| 4 | not_linked | sin token / sin sesión (falta `set token` o `login`) o túnel no encontrado |
 | 5 | daemon | daemon no disponible / error IPC |
 | 6 | denied | denegado por seguridad |
-| 7 | telegram | error de la Bot API / token inválido |
+| 7 | telegram | error de la Bot API / token inválido / fallo de registro del plugin |
 | 8 | qr | QR no representable |
 | 9 | conflict | conflicto (ya logueado, etc.) |
 | 130 | interrupted | Ctrl+C |

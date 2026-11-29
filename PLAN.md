@@ -1,4 +1,4 @@
-# Plan de desarrollo — `telegram-cli` (v1.2)
+# Plan de desarrollo — `telegram-cli` (v1.3)
 
 > **Qué es**: un CLI en Python (`tgc`) que convierte a un agente de IA en un bot de
 > Telegram capaz de hablar contigo de forma **segura, rápida y privada**: enviar
@@ -296,10 +296,30 @@ poder **encadenar varias en un solo comando**, cada una con sus opciones, y
   con la primera; `cancelled_at` y respuestas parciales si se cancela.
 - Exit codes: 0 todas respondidas; 3 cancelada/timeout; 1 error; 4 sin sesión.
 
-- **v1.3**: Bot API local (2 GB), `progress` editable con barra en el mismo
+### v1.3 — Túnel / watch (implementada en esta entrega)
+
+Petición explícita del usuario: poder **conectarse de forma remota desde Telegram
+a una sesión de agente de código**, espejándola y permitiendo intervenir.
+
+- `tgc tunnel [agente] [session]`: adjunta/lista/gestiona túneles; `list`,
+  `status`, `attach` (terminal) y `stop`.
+- El túnel se abre invocando **`/tgc-tunnel` dentro del agente**, con un plugin
+  instalado mediante `tgc plug-install tunnel-dsh | tunnel-opencode | tunnel-pi`.
+- Cada plugin es un envoltorio fino sobre `tgc tunnel bridge` (NDJSON por
+  stdio): traduce eventos de sesión (streaming del asistente, herramientas,
+  estado, errores) a Telegram, e inyecta los mensajes del owner como prompts del
+  agente (`followup` en DSH, `session.prompt` en opencode, `sendUserMessage` en
+  pi).
+- El daemon renderiza el espejo editando mensajes (no spam), resume herramientas
+  en una línea y enruta `/tgc-status`, `/tgc-cancel`, `/tgc-detach`, `/tgc-help`.
+- Límites: 3 túneles abiertos, rate-limit de eventos, cierre por inactividad y
+  al parar el daemon; solo owner; solo texto desde Telegram (v1.3).
+- `docs/TUNNEL.md` con instalación por agente y troubleshooting.
+
+- **v1.4**: Bot API local (2 GB), `progress` editable con barra en el mismo
   mensaje, `tgc notify --progress-id`, plantillas personalizables por proyecto,
   `--quiet-hours`, comandos propios declarados por el agente (`tgc commands`).
-- **v1.4**: múltiples sesiones/owners autorizados, grupos con menciones, reenvío
+- **v1.5**: múltiples sesiones/owners autorizados, grupos con menciones, reenvío
   de archivos grandes por trozos, cifrado E2E opcional de adjuntos.
 - **v2.0**: modo webhook (servidor público TLS), transporte multiplataforma P2P
   (sin depender de LAN), panel TUI, integración como *tool* MCP/nativa para
@@ -312,28 +332,33 @@ poder **encadenar varias en un solo comando**, cada una con sus opciones, y
 _(Cerrado por el Lead con datos reales; evidencia completa en
 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).)_
 
-**Estado: v1.2 entregada y verificada en este entorno (Windows, Python 3.13).**
+**Estado: v1.3 entregada y verificada en este entorno (Windows, Python 3.13).**
 
 | Comprobación | Resultado |
 |---|---|
-| Suite completa (unitaria + E2E con Bot API falsa) | **399 passed, 3 skipped (POSIX), 0 fallos**, exit 0 (402 recolectados; 4 corridas completas seguidas verdes) |
+| Suite completa (unitaria + E2E con Bot API falsa) | **428 passed, 4 skipped (POSIX), 0 fallos**, exit 0 (432 recolectados; corridas completas verdes) |
 | Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7**: autenticación en dos pasos → notify → **ask encadenado** → menú → formulario → archivo → inbox |
-| `tgc ask` encadenado (v1.2) | PASS: 3 preguntas botón/texto/botón con `responses[]`, cancelar por botón y por texto conservando respuestas, "✍️ Otra respuesta", `--no-free-text`, multi, timeout por pregunta/`--total-timeout`, `--no-wait`+`wait` |
+| Demo del túnel (`python scripts/tunnel_demo.py`) | **PASS**: bridge NDJSON real, stream del asistente editado, tools, status, nota, texto del owner → prompt del agente (sin duplicado), `/tgc-status`, `/tgc-detach`, registro limpio |
+| `tgc ask` encadenado (v1.2) | PASS: 3 preguntas botón/texto/botón con `responses[]`, cancelar por botón y por texto conservando respuestas, "Otra respuesta", `--no-free-text`, multi, timeout por pregunta/`--total-timeout`, `--no-wait`+`wait` |
+| Túnel / watch (v1.3) | PASS: `/tgc-tunnel` vía plugins DSH/opencode/pi (sintaxis + harness con ctx mockeado), bridge real, espejo, `/tgc-*`, `tunnel list/status/attach/stop`, límites y rate limit |
+| Plugins (`tgc plug-install`) | PASS: instalación en `--dir`/`--project` temp, `__TGC_BIN__` sustituido, `--dry-run`, `.bak`, `plug-list`, agente inválido → 2, `--register` sin dsh → 7 con instrucciones; configs reales intactas |
 | Autenticación en dos pasos (`set token` + `login`) | PASS: `key.token` 0600 (plano o `--encrypt` AES-GCM), `secrets.json` con owner/bot **sin token**, `--force` con backup, `logout`/`logout --all`, `login` ya logueado → exit 9, sin token → exit 4, token inválido → exit 7 |
 | Migración v1.0 → v1.1 | PASS: `link.json` → `key.token`+`secrets.json` + `link.json.migrated`, idempotente, cifrado preservado |
 | Vinculación por código/QR/LAN (ahora login) | PASS: código one-time, QR del deep link, LAN p2p serve/join loopback (X25519+AES-GCM) |
 | QR propio vs decodificador independiente + 73 referencias externas | 1788 comprobaciones, 0 fallos |
-| `--json` + exit codes + `capabilities` (29 comandos) + `skill` | PASS (`version` 1.2.0) |
+| `--json` + exit codes + `capabilities` (33 comandos) + `skill` | PASS (`version` 1.3.0) |
+| Capturas (`tgc screenshot`) | PASS: GDI/PNG sin dependencias, variables `$captures` en `--file`, E2E con Bot API falsa |
 | Consola Windows cp1252 sin `PYTHONIOENCODING`; stdin DEVNULL sin TTY | Sin crashes; `set token` sin token → exit 2 en <1 s (bug de `getpass` corregido) |
 | Token en claro en los archivos del home | **No** con `--encrypt` (test explícito); por defecto plano 0600 y `doctor` avisa |
 | Prueba real contra `api.telegram.org` | Opcional (`scripts/e2e_live.py`); no ejecutada aquí por no haber token, sin red externa en la suite |
 
-Módulos: `protocol` (764), `config` (1069), `crypto` (278), `api` (688),
-`history` (137), `transport` (1345), `daemon` (3230), `qr` (728),
-`lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (4897),
-`errors` (143): **≈ 18 200 líneas de producto** + **402 tests** (≈ 9 500 líneas de
-suite y scripts) + **≈ 4 400 líneas de documentación**. Sin dependencias
-obligatorias fuera de stdlib.
+Módulos: `protocol` (806), `config` (1121), `crypto` (278), `api` (688),
+`history` (137), `transport` (1340), `daemon` (3791), `qr` (728),
+`lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (5951),
+`errors` (143), `tunnel` (1549), `plug_install` (635), `screenshot` (460):
+**≈ 22 500 líneas de producto** + **432 tests** (≈ 10 700 líneas de suite y
+scripts) + **≈ 5 100 líneas de documentación**. Sin dependencias obligatorias
+fuera de stdlib.
 
 Riesgos residuales conocidos: token en claro por defecto (recomendado `--encrypt`;
 un backup de `key.token` copia el token tal cual), página LAN del método QR en
@@ -341,9 +366,11 @@ HTTP (mitigada y documentada), descubrimiento LAN dependiente de UDP broadcast
 (fallback `--peer`), inbox síncrono en el hilo de polling, un único poller por bot
 (409), sin prueba real de Telegram en este entorno (hay script para hacerla con
 token propio). Bugs abiertos de baja severidad: carrera `denied`/`protocol` en
-lanpair y `menus` con spec de tipo inválido (documentados en el informe de
-pruebas). `ask` encadenado: máximo 25 preguntas y 12 opciones por pregunta;
-`--no-cancel` solo oculta el botón (texto `cancelar`/`/cancel` siguen
-cancelando); sin `--total-timeout` una cadena puede durar N×`--timeout`; si el
-CLI se desconecta se cancela la cadena (las de `--no-wait` siguen para
-`tgc wait`).
+lanpair, `menus` con spec de tipo inválido, y el bridge del túnel devuelve exit 5
+(no 4) cuando no hay sesión (rechazo seguro; test acepta ambos). `ask` encadenado:
+máximo 25 preguntas y 12 opciones por pregunta; `--no-cancel` solo oculta el botón
+(texto `cancelar`/`/cancel` siguen cancelando); sin `--total-timeout` una cadena
+puede durar N×`--timeout`; si el CLI se desconecta se cancela la cadena (las de
+`--no-wait` siguen para `tgc wait`). Túnel: estado solo en memoria (si cae el
+daemon se cierran), `attach` interactivo, solo texto desde Telegram, y los
+plugins requieren recarga del agente (DSH: reinicio).

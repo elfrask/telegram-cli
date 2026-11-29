@@ -33,6 +33,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -60,6 +61,9 @@ __all__ = [
     "LEGACY_HOME_DIRNAME",
     "ENV_LEGACY_HOME",
     "resolve_home",
+    # v1.4 variables de archivos y capturas
+    "expand_variables",
+    "resolve_user_path",
     # v1.1 credenciales separadas
     "load_token",
     "save_token",
@@ -144,6 +148,7 @@ class Paths:
         self.key_file: Path = self.root / "key"
         self.history_file: Path = self.root / "history.jsonl"
         self.inbox_dir: Path = self.root / "inbox"
+        self.captures_dir: Path = self.root / "captures"
         self.logs_dir: Path = self.root / "logs"
         self.runtime_dir: Path = self.root / "runtime"
         self.pairing_dir: Path = self.root / "pairing"
@@ -163,6 +168,7 @@ class Paths:
         dirs = (
             self.root,
             self.inbox_dir,
+            self.captures_dir,
             self.logs_dir,
             self.runtime_dir,
             self.pairing_dir,
@@ -180,6 +186,52 @@ class Paths:
         if joined.is_absolute():
             return joined
         return self.root / joined
+
+
+# -- variables de archivos ($captures, $inbox, ...) -------------------------
+# Solo se expandsen variables conocidas: un $ desconocido es un error claro,
+# nunca un reemplazo silencioso por cadena vacia (evita enviar el archivo
+# equivocado). $$ produce un $ literal.
+_VARIABLE_TARGETS: dict[str, str] = {
+    "captures": "captures_dir",
+    "inbox": "inbox_dir",
+    "home": "root",
+    "logs": "logs_dir",
+    "runtime": "runtime_dir",
+    "backups": "backups_dir",
+    "pairing": "pairing_dir",
+}
+_VAR_PATTERN = re.compile(
+    r"\$\$|\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def expand_variables(value: str | os.PathLike[str], paths: Paths) -> str:
+    """Sustituye variables ``$nombre``/``${nombre}`` por rutas de ``paths``.
+
+    Variables disponibles: ``$captures``, ``$inbox``, ``$home``, ``$logs``,
+    ``$runtime``, ``$backups`` y ``$pairing``. ``$$`` deja un ``$`` literal.
+    Una variable desconocida levanta :class:`ConfigError` con la lista de
+    variables validas.
+    """
+    text = os.fspath(value)
+
+    def replace(match: re.Match[str]) -> str:
+        if match.group(0) == "$$":
+            return "$"
+        name = (match.group("braced") or match.group("bare") or "").lower()
+        attribute = _VARIABLE_TARGETS.get(name)
+        if attribute is None:
+            known = ", ".join("$" + key for key in _VARIABLE_TARGETS)
+            raise ConfigError(f"Variable desconocida ${name}. Variables: {known}.")
+        return str(getattr(paths, attribute))
+
+    return _VAR_PATTERN.sub(replace, text)
+
+
+def resolve_user_path(value: str | os.PathLike[str], paths: Paths) -> Path:
+    """Resuelve una ruta de usuario: ``$vars``, ``~`` y relativa al cwd."""
+    return Path(os.path.expanduser(expand_variables(value, paths)))
 
 
 def mkdir_private(path: Path, *, mode: int = 0o700) -> Path:

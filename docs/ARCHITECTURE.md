@@ -114,7 +114,6 @@ scripts de una sola pregunta.
 
 
 ## 4. Protocolo IPC
-
 - NDJSON UTF-8, una línea = un mensaje, máximo 1 MiB.
 - Primera línea del cliente: `{"auth":"<secreto>"}`. 3 fallos → cierre.
 - Petición: `{"id":"<rid>","op":"<Op>","params":{...}}`.
@@ -168,11 +167,13 @@ pasos (compatibilidad).
 | Archivos | límite de subida (`max_upload_mb`, 50 MB API pública) y descarga (`max_download_mb`), nombres saneados |
 | URI de QR (método `qr`) | secreto de 256 bits en la URL, single-use, TTL, sólo LAN |
 | Backups | `backups/<ts>/{key.token,secrets.json}` con 0600 en `--force`/`logout` |
+| Túnel | solo owner; bridge stdio efímero + socket de control loopback con secreto 0600; registro en `tunnels/` 0600; logs redactados |
 
-Lo que **no** cubre la v1.1: malware con tu sesión de usuario (podría leer
+Lo que **no** cubre la v1.3: malware con tu sesión de usuario (podría leer
 `key.token` si no está cifrado), teléfono comprometido, servidores de Telegram, y
 LAN hostil (el método `qr` usa HTTP en LAN: úsalo sólo en redes de confianza;
-`lan` sí va cifrado).
+`lan` sí va cifrado). Los plugins de agente se ejecutan con tus permisos: instala
+solo los que vengan de fuentes de confianza.
 
 ## 7. Fallos y recuperación
 
@@ -190,8 +191,40 @@ LAN hostil (el método `qr` usa HTTP en LAN: úsalo sólo en redes de confianza;
 | Foto/vídeo con formato raro | `api.send_media` degrada a `document` |
 | `ask` sin respuesta | Timeout → `AskResult(status="timeout")`, exit 3 |
 | Reinicio con asks abiertos | Se restauran desde `state.json`; si expiraron se cancelan |
+| Túnel: bridge/agente muere | El bridge cierra el túnel (aviso en Telegram) y termina; el agente sigue normal |
+| Túnel: daemon se reinicia | Los túneles se cierran con aviso; el plugin puede reabrir con `/tgc-tunnel` |
+| Túnel: plugin no instalado | `/tgc-tunnel` no existe en el agente; se resuelve con `tgc plug-install tunnel-<agente>` y recarga |
+| Túnel: evento inválido/rate | `tunnel_event` responde `error`/`dropped` sin romper el espejo |
 | Consola cp1252 | Escritura tolerante + QR ASCII; nunca `UnicodeEncodeError` |
 | Sin Pillow/PyYAML/cryptography | Degradación avisada, funcionalidad principal intacta |
+
+## 7b. Túnel / watch (v1.3)
+
+```
+agente (DSH | opencode | pi)
+  /tgc-tunnel
+      │  (plugin instalado con `tgc plug-install tunnel-<agente>`)
+      ▼
+  tgc tunnel bridge --agent A --session S      ← stdio NDJSON (eventos ↕ prompts)
+      │   ├── socket de control loopback  → `tgc tunnel attach` (terminal)
+      │   └── IPC → daemon → Bot API → tu Telegram
+      ▼
+  ~/.tgc/tunnels/<id>.json   (pid, control_port, secret; 0600)
+  ~/.tgc/logs/tunnel-<agente>-<session>.log
+```
+
+El plugin vive dentro del agente y traduce su API nativa (eventos de sesión,
+streaming del asistente, herramientas) al protocolo NDJSON del bridge; a la
+inversa, los mensajes que escribes en Telegram llegan al bridge (`prompt`) y el
+plugin los inyecta como mensaje de usuario (`followup`/`session.prompt`/
+`sendUserMessage`). El daemon centraliza el render en Telegram y el ruteo de
+respuestas, así que el plugin no necesita token ni hablar con la Bot API.
+
+Reglas de diseño: el bridge es efímero (nace y muere con la sesión), el plugin
+nunca bloquea al agente (todo en segundo plano y a prueba de fallos), el espejo
+se edita en lugar de spamear mensajes nuevos, y el único chat que ve/controla la
+sesión es el del owner.
+
 
 ## 8. Puntos de extensión
 
