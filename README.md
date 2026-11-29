@@ -78,6 +78,12 @@ con el móvil, pegas el token en la página (se transfiere a tu máquina), y lue
 escaneas el deep link para confirmar el owner. Solo LAN, solo una vez, caduca en
 10 minutos.
 
+![QR de ejemplo generado por el encoder propio](docs/qr-demo.png)
+
+> El QR lo genera `telegram_cli/qr.py` en Python puro (sin dependencias): se puede
+> validar con cualquier móvil. La imagen de ejemplo es
+> `https://t.me/tu_bot?start=DEMO2345`.
+
 ### 3) LAN / p2p en WiFi (ya tienes el bot vinculado en otra máquina)
 
 ```bash

@@ -290,8 +290,8 @@ _(Cerrado por el Lead con datos reales; evidencia completa en
 Módulos: `protocol` (615), `config` (383), `crypto` (236), `api` (630),
 `history` (119), `transport` (1210), `daemon` (2212), `qr` (624),
 `lanpair` (646), `linker` (1474), `formats` (872), `menus` (1100), `cli` (3085):
-≈ 13 000 líneas de producto + 330 tests + ~110 KB de documentación. Sin
-dependencias obligatorias fuera de stdlib.
+**≈ 13 300 líneas de producto** + 330 tests + **≈ 168 KB de documentación**.
+Sin dependencias obligatorias fuera de stdlib.
 
 Riesgos residuales conocidos: página QR en HTTP de LAN (mitigada y documentada),
 descubrimiento LAN dependiente de UDP broadcast (fallback `--peer`), inbox
