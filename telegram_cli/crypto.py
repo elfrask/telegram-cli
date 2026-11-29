@@ -178,9 +178,10 @@ def decrypt_secret(paths: config.Paths, blob: Mapping[str, Any] | None) -> str:
             ) from exc
         return plaintext.decode("utf-8")
     if algorithm == ALG_PLAIN_B64 or (not algorithm and "nonce" not in blob):
-        log.warning(
-            "el token guardado no está cifrado (fallback plain-b64); "
-            "instalá el extra `crypto` para cifrarlo en reposo"
+        # v1.1: el token en claro en key.token es un modo SOPORTADO (0600), no un
+        # fallback de error; solo se informa a nivel debug (doctor avisa en su UI).
+        log.debug(
+            "token sin cifrar (key.token en claro); `tgc set token --encrypt` lo cifra"
         )
         try:
             return b64d(data).decode("utf-8")

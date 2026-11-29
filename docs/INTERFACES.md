@@ -23,49 +23,94 @@
   codifica con `errors="replace"` y nunca lanza `UnicodeEncodeError`. Para QR,
   `qr.pick_charset()` decide `unicode` vs `ascii`.
 - Nada de red en tests: la Bot API se sustituye por `tests/fake_bot_api.py` vía
-  `TGC_API_BASE`. Los tests NO deben tocar `~/.telegram-cli` real: `TGC_HOME`
-  apunta a un tmp.
+  `TGC_API_BASE`. Los tests NO deben tocar el `~/.tgc` ni el `~/.telegram-cli`
+  reales: `TGC_HOME` apunta a un tmp.
 - Todo módulo importable sin efectos colaterales (sin sockets/archivos al importar).
 
 ## 1. `telegram_cli/config.py` (owner: core)
 
+**Almacenamiento v1.1 (petición del usuario):** el home por defecto pasa a
+`~/.tgc` y las credenciales se separan en dos archivos:
+
+* `~/.tgc/key.token` → **token del bot** (lo escribe `tgc set token`).
+* `~/.tgc/secrets.json` → **sesión/cuenta de destino** (la escribe `tgc login`;
+  es la cuenta a la que llegarán los mensajes). **Nunca** contiene el token.
+
 ```python
 class ConfigError(Exception): ...
 
+ENV_LEGACY_HOME = "TGC_LEGACY_HOME"  # origen de migración; default ~/.telegram-cli
+
 class Paths:
     def __init__(self, home: str | os.PathLike[str] | None = None): ...
-    # atributos (Path): root, link_file, settings_file, state_file, key_file,
-    # history_file, inbox_dir, logs_dir, runtime_dir, pairing_dir, lock_file,
-    # daemon_info_file, log_file, link_backup_file
+    # atributos (Path): root, token_file (key.token), secrets_file (secrets.json),
+    # settings_file, state_file, key_file (clave AES), history_file, inbox_dir,
+    # logs_dir, runtime_dir, pairing_dir, lock_file, daemon_info_file, log_file,
+    # legacy_link_file (root/link.json), backups_dir (root/backups)
     def ensure(self) -> None: ...              # crea dirs (0700 POSIX) idempotente
     def resolve(self, *parts: str) -> Path: ...
 
-def resolve_home(home=None) -> Path           # TGC_HOME > ~/.telegram-cli
-def load_link(paths: Paths) -> LinkInfo       # tolerante: corrupto -> LinkInfo()
-def save_link(paths: Paths, link: LinkInfo) -> None   # atómico, chmod 600
-def load_settings(paths: Paths) -> Settings
-def save_settings(paths: Paths, settings: Settings) -> None
-def load_state(paths: Paths) -> dict          # {"update_offset", "msg_map", "asks", "inbox", "last_update_at"}
-def save_state(paths: Paths, state: dict) -> None
-def atomic_write_json(path: Path, data: object, *, mode: int = 0o600) -> None
-def read_json(path: Path, default=None) -> object
-def file_lock(paths: Paths) -> ContextManager  # lock exclusivo (link/serve); msventa/fcntl
-def pid_alive(pid: int) -> bool
+def resolve_home(home=None) -> Path            # --home > TGC_HOME > ~/.tgc
+def load_link(paths: Paths) -> LinkInfo        # migra legacy; compone token + sesión
+def save_link(paths: Paths, link: LinkInfo) -> None   # escribe key.token + secrets.json
+def load_token(paths: Paths) -> str | None     # token en claro (descifra si hace falta)
+def save_token(paths: Paths, token: str, *, encrypt: bool | None = None,
+               api_base: str | None = None) -> dict
+        # {"path", "encrypted", "fingerprint", "bytes"} — NO valida en red
+def delete_token(paths: Paths) -> bool
+def token_fingerprint(token: str) -> str       # "sha256:" + hex[:16]
+def load_secrets(paths: Paths) -> dict         # tolerante: corrupto -> {}
+def save_secrets(paths: Paths, data: Mapping[str, Any]) -> None
+def session_summary(paths: Paths) -> dict
+        # {logged_in, bot{...}, owner{...}, method, logged_in_at, api_base,
+        #  token_present, token_encrypted, token_file, secrets_file, home}
+def migrate_legacy(paths: Paths) -> bool       # idempotente; deja link.json.migrated
+def backup_credentials(paths: Paths) -> Path   # backups/<UTC ts>/{key.token,secrets.json}
 ```
 
-Estado en disco (todo bajo `Paths.root`):
+Formato y reglas:
+
+* `key.token`: **texto plano con permisos 0600** por defecto (mismo modelo que
+  `~/.ssh` o `~/.aws/credentials`); si el contenido empieza por `{` se interpreta
+  como blob cifrado `{"v":1,"alg":"aes-256-gcm","nonce":...,"data":...}` generado
+  por `crypto.encrypt_secret`. `save_token(encrypt=None)` conserva el modo actual,
+  `True/False` lo fuerza. `tgc doctor` avisa si está en claro (sugiere `--encrypt`).
+* `secrets.json` (0600): sesión + pairing en curso, **sin token**:
+```json
+{"version": 1, "api_base": "https://api.telegram.org",
+ "session": {"created_at": 1764, "logged_in_at": 1764,
+             "method": "token|code|qr|lan",
+             "bot": {"id": 123, "username": "bot", "name": "Bot"},
+             "owner": {"user_id": 42, "chat_id": 42, "username": "yo", "first_name": "Yo"},
+             "token_fingerprint": "sha256:0123456789ab", "token_encrypted": false},
+ "pairing": {"method": "code", "code_hash": "...", "created_at": 0, "expires_at": 0,
+             "attempts": 0, "consumed": false}}
+```
+  `session`/`pairing` son `null` si no existen. `session.owner` es la cuenta que
+  recibe los mensajes; `session.bot` describe el bot que los envía.
+* `load_link` compone un `LinkInfo` (vista interna compatible: `token_enc` +
+  `owner` + `pairing`) a partir de ambos archivos; si faltan y existe el layout
+  viejo (`link.json` en el root o en `~/.telegram-cli`/`TGC_LEGACY_HOME`), migra
+  automáticamente y renombra el original a `link.json.migrated`.
+* Import de `crypto` **perezoso dentro de las funciones** (config ↔ crypto tiene
+  ciclo si se hace a nivel de módulo).
+
+Resto del estado bajo `Paths.root`:
 
 | archivo | contenido |
 |---|---|
-| `link.json` | `LinkInfo` (token cifrado en `token_enc`) |
+| `key.token` | token del bot (texto plano 0600 o blob cifrado) |
+| `secrets.json` | sesión (owner+bot), pairing en curso y `api_base`; nunca el token |
 | `settings.json` | `Settings` |
 | `state.json` | offset de `getUpdates`, mapa `mensaje->rid`, cola de respuestas pendientes, índice de inbox |
-| `key` | clave local 32 B, 0600 (creada al primer uso) |
+| `key` | clave local 32 B, 0600 (solo si algún secreto va cifrado) |
 | `history.jsonl` | `HistoryRecord` por línea (rotación por tamaño) |
 | `runtime/daemon.json` | `{pid, host, port, secret, started_at, version}` |
 | `inbox/<YYYYMMDD>/` | archivos recibidos del usuario |
 | `pairing/` | QR PNG efímeros |
 | `logs/daemon.log` | log rotativo del daemon |
+| `backups/<ts>/` | `key.token`+`secrets.json` copiados por `--force`/`logout` |
+| `link.json` | **legacy**: se migra y se renombra `link.json.migrated` |
 
 ## 2. `telegram_cli/crypto.py` (owner: core)
 
@@ -322,6 +367,11 @@ class LinkResult:
     url: str | None = None          # página LAN one-time (método qr)
     message: str = ""
     warnings: list[str] = field(default_factory=list)
+    # v1.1 (almacenamiento separado token/sesión)
+    logged_in: bool = False
+    token_file: str | None = None
+    secrets_file: str | None = None
+    session: dict[str, Any] | None = None
 
 class Linker:
     def __init__(self, paths: Paths, *, settings: Settings | None = None,
@@ -330,6 +380,29 @@ class Linker:
     def link_with_token(self, token: str, *, api_base=None, method="token",
                         force=False, pair_timeout=None, render_qr=True,
                         on_pairing: Callable[[LinkResult], None] | None = None) -> LinkResult
+    # -- v1.1: autenticación en dos pasos ---------------------------------
+    def set_token(self, token: str, *, encrypt: bool | None = None, api_base: str | None = None,
+                  verify: bool = True) -> dict
+        # valida getMe (salvo verify=False), escribe ~/.tgc/key.token (0600) y
+        # api_base; devuelve {token_file, encrypted, fingerprint, bot{id,username,name},
+        # warnings[]}. No crea sesión: eso es login().
+        # Si había sesión de otro bot: se conserva pero se avisa (warning).
+    def login(self, *, token: str | None = None, method: str = "code", force: bool = False,
+              timeout: float | None = None, render_qr: bool = True,
+              on_pairing: Callable[[LinkResult], None] | None = None) -> LinkResult
+        # Requiere token (arg o key.token; si no hay -> LinkError("not_linked")).
+        # Valida getMe y guarda bot info. Si ya hay session.owner y no force ->
+        # LinkError("already_linked"). Pairing (código 8 chars, TTL, intentos) +
+        # on_pairing(provisional) + wait_for_owner + escribe secrets.json[sesión].
+        # method="lan" delega en link_lan (transferencia completa desde otro equipo).
+        # Nunca reescribe key.token salvo que se pase token explícito distinto.
+    def logout(self, *, delete_token: bool = False) -> dict
+        # para el daemon, borra session (owner+bot/api_base se conservan? no:
+        # session=null) y con delete_token=True también key.token; backup previo en
+        # backups/<ts>/. devuelve {logged_out, token_removed, backup}.
+    def current_session(self) -> dict
+        # = config.session_summary(paths) + {"linked": bool}
+    # -- vías de vinculación existentes (compat) --------------------------
     def begin_pairing(self, link: LinkInfo, *, method: str, ttl: float | None = None) -> PairingState
     def pairing_deep_link(self, link: LinkInfo, code: str) -> str
     def render_pairing(self, result: LinkResult, *, charset: str = "auto") -> LinkResult  # añade qr_ascii/png
@@ -364,8 +437,8 @@ Comportamiento:
 - `link_lan`: `serve` publica el link actual por `lanpair` (requiere aprobación
   explícita en el host y código de un solo uso) y `join` descubre el peer,
   recibe `{token, api_base, owner, bot_username}` cifrado X25519+AES-GCM y escribe
-  su `link.json`. Tras transferir, el host queda "transferido" (no debe correr
-  su daemon: 409).
+  `key.token` + `secrets.json`. Tras transferir, el host queda "transferido" (no
+  debe correr su daemon: 409).
 - `unlink`: borra owner+token (o solo owner con `keep_token`) y para el daemon.
 - `rotate_token`: valida y reemplaza solo el token, conserva owner.
 
@@ -462,10 +535,20 @@ Superficie `tgc` (argparse). Reglas:
 Comandos (nombres y flags congelados):
 
 ```
+# --- autenticación en dos pasos (v1.1) ---
+tgc set token [TOKEN] [--encrypt|--no-encrypt] [--api-base URL] [--no-verify] [--json]
+tgc set api-base URL [--json]
+tgc login [--method code|qr|lan] [--force] [--timeout S] [--no-qr]
+         [--token T] [--api-base URL] [--json]
+tgc login lan --serve [--yes] [--code X] | tgc login lan --join [--code X] [--peer IP:PORT]
+tgc logout [--all] [--yes] [--json]     # --all borra también key.token
+
+# --- compatibilidad con v1.0 (atajo: set token + login en un paso) ---
 tgc link [--method token|qr|lan|code] [--token T] [--api-base URL] [--force]
          [--no-qr] [--timeout S] [--json]
 tgc link lan --serve [--yes] [--code X]   |   tgc link lan --join [--code X] [--peer IP:PORT]
-tgc unlink [--keep-token] [--yes] [--json]
+tgc unlink [--keep-token] [--yes] [--json]   # = logout --all / logout
+
 tgc status [--json]          tgc doctor [--json]
 tgc serve [--foreground]     tgc stop [--json]     tgc logs [--follow] [--lines N]
 tgc send TEXT [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
@@ -484,6 +567,29 @@ tgc history [--limit N] [--json]       tgc config show|get KEY|set KEY VALUE [--
 tgc commands [--json]  # setMyCommands
 tgc capabilities [--json]   tgc skill [--print|--install DIR]   tgc version [--json]
 ```
+
+Semántica v1.1 (`set`/`login`/`logout`):
+- `tgc set token` escribe **solo** el token en `~/.tgc/key.token` (0600) y, si se
+  indica, `api_base` en `secrets.json`. Sin argumento: `TGC_BOT_TOKEN` o prompt
+  oculto (`getpass`). Valida con `getMe` salvo `--no-verify`; token rechazado →
+  exit 7. Modo de cifrado: conserva el actual; `--encrypt` guarda blob
+  AES-256-GCM y `--no-encrypt` texto plano.
+- `tgc login` exige token (`key.token` o `--token`): sin token → exit 4 con la
+  pista `tgc set token`. Ya logueado sin `--force` → exit 9; con `--force` hace
+  backup en `backups/<ts>/` y re-loguea. `--method code` (default) muestra
+  deep link + código + QR ASCII; `--method qr` solo URL/QR del deep link;
+  `--method lan` transfiere la sesión desde otro equipo. Guarda en
+  `secrets.json → session` el owner (cuenta destino) y el bot; **nunca el token**.
+- `tgc logout` para el daemon y borra la sesión conservando `key.token`;
+  `--all` borra también el token. `tgc unlink` = `logout --all`;
+  `tgc unlink --keep-token` = `logout`.
+- `tgc link` queda como atajo compat: `set token` (si se pasa `--token`) +
+  `login`; sin `--token` usa `key.token` ya guardado.
+- `status --json` añade `logged_in` y `session` (resumen de `secrets.json`) y
+  `paths` (`home`, `token_file`, `secrets_file`). `doctor` comprueba `key.token`
+  (existe, permisos, cifrado) y `secrets.json` (sesión válida).
+- Ningún comando imprime el token; `set token` solo muestra el fingerprint.
+
 `tgc link --method code` = `token` + mostrar solo el código (sin QR), útil en
 terminales sin UTF-8. Default `--method token`; si hay `TGC_BOT_TOKEN` en el
 entorno se usa sin preguntar. El prompt interactivo del token **oculta la

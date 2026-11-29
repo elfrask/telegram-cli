@@ -6,13 +6,16 @@ y simula a la persona dueña del bot desde el "móvil": pulsa botones inline,
 escribe texto y envía archivos. La salida es una transcripción legible de lo que
 vería el usuario en Telegram y de lo que recibe el agente en ``stdout`` (JSON).
 
+Recorre la autenticación en dos pasos (``tgc set token`` + ``tgc login``) y luego
+notify, ask, menú encadenado, formulario, envío de archivo e inbox.
+
 Uso (desde la raíz del repo):
 
     python scripts/demo_offline.py            # demo completa
     python scripts/demo_offline.py --fast     # sin pausas
     python scripts/demo_offline.py --keep     # conserva el TGC_HOME temporal
 
-No usa red externa, no toca ``~/.telegram-cli`` y no necesita token de @BotFather.
+No usa red externa, no toca ``~/.tgc`` y no necesita token de @BotFather.
 """
 
 from __future__ import annotations
@@ -193,29 +196,46 @@ class Demo:
         self.fake.send_document(data, name)
 
     # -- flujos -------------------------------------------------------------
-    def flow_link(self) -> bool:
-        _banner("1/7 - Vinculacion de una sola vez (token + /start)")
-        _step("El agente ejecuta: tgc link --method code --token <token del bot>")
-        proc = self.start_cli("--json", "link", "--method", "code", "--token", self.fake.token,
-                              "--api-base", self.fake.base_url, "--timeout", "60")
+    def flow_auth(self) -> bool:
+        _banner("1/7 - Autenticacion en dos pasos (set token + login)")
+        _step("Paso 1: el agente ejecuta `tgc set token` (bot -> ~/.tgc/key.token)")
+        code, info = self.cli_json(
+            "set", "token", self.fake.token, "--api-base", self.fake.base_url,
+        )
+        token_file = os.path.join(self.home, "key.token")
+        stored = ""
+        if os.path.exists(token_file):
+            stored = open(token_file, encoding="utf-8").read().strip()
+        token_ok = stored == self.fake.token
+        print(f"    key.token existe: {os.path.exists(token_file)}")
+        print(f"    contiene el token del bot: {token_ok}")
+        _agent("tgc set token --json", json.dumps(
+            {"ok": info.get("ok"), "bot": info.get("bot"),
+             "token_file": info.get("token_file"), "encrypted": info.get("encrypted")},
+            ensure_ascii=False)[:240])
+        if code != 0 or not info.get("ok") or not token_ok:
+            return False
+
+        _step("Paso 2: el agente ejecuta `tgc login` (cuenta destino -> secrets.json)")
+        proc = self.start_cli("--json", "login", "--method", "code", "--timeout", "60")
         lines: list[str] = []
         self.pump(proc.stderr, lines)
-        code = self.wait_for(
+        pairing_code = self.wait_for(
             lambda: next(
                 (m.group(1) for line in list(lines) for m in [CODE_RE.search(line)] if m),
                 None,
             ),
             timeout=30,
         )
-        if not code:
+        if not pairing_code:
             print("  ! no aparecio el codigo de vinculacion")
             proc.kill()
             return False
         _step("El CLI imprime a stderr el deep link, el codigo y el QR ASCII:")
         for line in list(lines)[:16]:
             print(f"    {line}")
-        _step(f"El usuario abre t.me y pulsa Start (envia /start {code})")
-        self.phone_type(f"/start {code}")
+        _step(f"El usuario abre t.me y pulsa Start (envia /start {pairing_code})")
+        self.phone_type(f"/start {pairing_code}")
         out, _ = proc.communicate(timeout=60)
         try:
             data = json.loads(out)
@@ -224,13 +244,18 @@ class Demo:
         ok = proc.returncode == 0 and bool(data.get("ok"))
         if ok:
             owner = data.get("owner") or {}
-            _agent("tgc link --json", json.dumps(
-                {"ok": True, "bot_username": data.get("bot_username"),
+            _agent("tgc login --json", json.dumps(
+                {"ok": True, "logged_in": data.get("logged_in"),
+                 "bot_username": data.get("bot_username"),
                  "owner": owner.get("username") or owner.get("user_id")},
                 ensure_ascii=False))
-            _step("Verificacion: el token queda cifrado en link.json (nunca en claro)")
-            raw = open(os.path.join(self.home, "link.json"), encoding="utf-8").read()
-            print(f"    token en claro en link.json: {self.fake.token in raw}  (esperado: False)")
+            _step("Verificacion: key.token guarda el bot y secrets.json la sesion (sin token)")
+            secrets_raw = open(os.path.join(self.home, "secrets.json"), encoding="utf-8").read()
+            secrets = json.loads(secrets_raw)
+            session = secrets.get("session") or {}
+            print(f"    owner en secrets.json: {(session.get('owner') or {}).get('user_id')}")
+            print(f"    token en claro dentro de secrets.json: {self.fake.token in secrets_raw}"
+                  "  (esperado: False)")
         return ok
 
     def flow_notify(self) -> bool:
@@ -412,7 +437,7 @@ class Demo:
         print(f"  TGC_HOME      : {self.home}")
         print("  Nada de red externa ni telefono: el 'usuario' se simula aqui.")
         flows = [
-            ("vinculacion", self.flow_link),
+            ("autenticacion", self.flow_auth),
             ("notify", self.flow_notify),
             ("ask", self.flow_ask),
             ("menu", self.flow_menu),

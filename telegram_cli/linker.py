@@ -1,31 +1,40 @@
-"""Vinculacion del bot con el CLI: token, QR en LAN, LAN P2P y codigo manual.
+"""Vinculacion/autenticacion del bot con el CLI (v1.1, dos pasos).
 
-Cuatro vias, todas de **un solo uso**:
+Almacenamiento (bajo ``~/.tgc``, override ``TGC_HOME``):
 
-1. ``token``: el usuario pega el token de @BotFather; se valida con ``getMe`` y se
-   cifra con :mod:`telegram_cli.crypto` antes de guardarlo.
-2. ``code``: igual que token pero sin mostrar QR (terminales sin UTF-8).
-3. ``qr``: el CLI sirve una pagina HTTP efimera en la LAN (secreto de 256 bits en
-   la URL, un unico POST, TTL 600 s) donde el usuario pega el token desde el
-   movil; luego se muestra el deep link + QR para confirmar el owner.
-4. ``lan``: transferencia P2P por la LAN (``serve``/``join``) usando
-   :mod:`telegram_cli.lanpair` (X25519 + HKDF + AES-GCM); requiere aprobacion
-   explicita en el host.
+* ``key.token``: token del bot en **texto plano 0600** por defecto o blob
+  AES-256-GCM (``{"v":1,"alg":"aes-256-gcm",...}``) si se usa ``--encrypt``.
+  Lo escribe ``set_token`` (``tgc set token``).
+* ``secrets.json``: sesion (``owner`` = cuenta destino + ``bot`` + ``api_base`` +
+  pairing en curso); **nunca** contiene el token. Lo escribe ``login`` (``tgc
+  login``) y ``logout`` lo borra.
 
-En todas, tras validar el token se genera un codigo de 8 caracteres del que solo
-se persiste el ``sha256`` (nunca el codigo en claro) con TTL
-``settings.security.pairing_ttl`` y maximo ``pairing_max_attempts`` intentos.
-El owner se detecta con un ``getUpdates`` propio (el daemon debe estar parado):
+Flujo de dos pasos: ``tgc set token`` → ``tgc login``. ``tgc link`` es el atajo
+compat v1.0 (valida + guarda token + login en una sola llamada).
+
+Vias de login, todas de un solo uso:
+
+1. ``token``/``code``: codigo de 8 caracteres y deep link por Telegram.
+2. ``qr``: pagina HTTP efimera en la LAN (secreto de 256 bits en la URL, un
+   unico POST, TTL 600 s) para pegar el token desde el movil; luego deep link+QR.
+3. ``lan``: transferencia P2P ``serve``/``join`` con :mod:`telegram_cli.lanpair`
+   (X25519 + HKDF + AES-GCM, aprobacion explicita en el host).
+
+En todas, el codigo de pairing es de 8 caracteres generados con ``secrets``; solo
+se persiste su ``sha256`` (nunca el codigo en claro) con TTL
+``settings.security.pairing_ttl`` y maximo ``pairing_max_attempts`` intentos. El
+owner se detecta con un ``getUpdates`` propio (el daemon debe estar parado):
 se acepta ``/start CODE``, ``/link CODE`` o cualquier mensaje que contenga el
 codigo, **solo en chat privado**.
 
 Notas de seguridad:
 
 * El token no aparece nunca en logs, mensajes ni excepciones (``crypto.redact``).
+* ``secrets.json`` se escribe sin el token (solo ``token_fingerprint``).
 * El codigo en claro existe solo en memoria; se entrega a ``on_pairing`` para que
   el CLI lo muestre mientras espera.
 * ``on_pairing(provisional)`` se invoca ANTES de bloquear en ``wait_for_owner``;
-  si lanza, se convierte en warning y el flujo continua (extension de contrato).
+  si lanza, se convierte en warning y el flujo continua.
 """
 
 from __future__ import annotations
@@ -149,7 +158,7 @@ class LinkError(TgcError):
 
 @dataclass
 class LinkResult:
-    """Resultado (parcial o final) de una vinculacion."""
+    """Resultado (parcial o final) de una vinculacion o login."""
 
     ok: bool
     link: LinkInfo
@@ -162,7 +171,29 @@ class LinkResult:
     url: str | None = None  # pagina LAN one-time (metodo qr)
     message: str = ""
     warnings: list[str] = field(default_factory=list)
+    # v1.1: almacenamiento separado token (key.token) / sesion (secrets.json)
+    logged_in: bool = False
+    token_file: str | None = None
+    secrets_file: str | None = None
+    session: dict[str, Any] | None = None
 
+
+def _owner_session_dict(owner: Owner) -> dict[str, Any]:
+    """Subconjunto de ``Owner`` persistido en ``secrets.json.session.owner``."""
+    return {
+        "user_id": int(owner.user_id),
+        "chat_id": int(owner.chat_id),
+        "username": owner.username,
+        "first_name": owner.first_name,
+    }
+
+
+def _bot_id_from_token(token: str) -> int | None:
+    """El id del bot esta en el prefijo del token (``123456:ABC...``)."""
+    head, separator, _rest = (token or "").partition(":")
+    if separator and head.isdigit():
+        return int(head)
+    return None
 
 def _write_stderr(text: str) -> None:
     """Escribe en stderr sin lanzar UnicodeEncodeError (consola cp1252)."""
@@ -233,10 +264,21 @@ def _code_candidates(text: str | None) -> list[str]:
 def _looks_like_code(text: str | None) -> bool:
     """Heuristica para contar intentos fallidos (no cualquier mensaje)."""
     return any(len(candidate) == 8 for candidate in _code_candidates(text))
-
-
 class Linker:
-    """Orquesta token/QR/LAN/codigo y la espera del owner (un solo uso)."""
+    """Autenticacion en dos pasos + vinculacion (v1.1).
+
+    * ``set_token(token)``: escribe SOLO ``~/.tgc/key.token`` (plano 0600 o blob
+      AES-GCM) y ``api_base`` en ``secrets.json``. No crea sesion.
+    * ``login(...)``: valida el token, pide confirmacion al owner por Telegram
+      (codigo de un solo uso) y escribe la sesion (owner=cuenta destino + bot) en
+      ``secrets.json``. Nunca guarda el token alli.
+    * ``logout(delete_token=False)``: para el daemon, hace backup en
+      ``backups/<ts>/`` y borra la sesion (y opcionalmente el token).
+
+    Las vias clasicas (token/QR/LAN) siguen disponibles: ``link_with_token`` es
+    un atajo ``set_token + login``; ``link_qr`` captura el token desde el movil;
+    ``link_lan serve|join`` transfiere token+sesion por la LAN.
+    """
 
     def __init__(
         self,
@@ -275,22 +317,40 @@ class Linker:
             value = DEFAULT_LINK_TIMEOUT
         return value if value > 0 else DEFAULT_LINK_TIMEOUT
 
-    def _resolve_api_base(self, api_base: str | None, fallback: str | None = None) -> str:
+    def _effective_api_base(self, api_base: str | None = None) -> str:
+        """explicito > TGC_API_BASE > secrets.json.api_base > default."""
         explicit = (api_base or "").strip()
         if explicit:
             return explicit.rstrip("/")
         from_env = (os.environ.get(ENV_API_BASE) or "").strip()
         if from_env:
             return from_env.rstrip("/")
-        if fallback:
-            return str(fallback).strip().rstrip("/")
+        stored = ""
+        try:
+            secrets = self._secrets()
+            stored = str(secrets.get("api_base") or "").strip()
+        except Exception:  # pragma: no cover - defensivo
+            stored = ""
+        if stored:
+            return stored.rstrip("/")
         return API_BASE_DEFAULT
+
+    def _resolve_api_base(self, api_base: str | None, fallback: str | None = None) -> str:
+        """Compat: api_base explicito > fallback > resolucion v1.1."""
+        explicit = (api_base or "").strip()
+        if explicit:
+            return explicit.rstrip("/")
+        if fallback:
+            stored_fallback = str(fallback).strip()
+            if stored_fallback:
+                return stored_fallback.rstrip("/")
+        return self._effective_api_base()
 
     def _new_api(self, token: str, api_base: str | None = None) -> TelegramAPI:
         try:
             if self.api_factory is not None:
                 return self.api_factory(token)
-            return TelegramAPI(token, base_url=self._resolve_api_base(api_base))
+            return TelegramAPI(token, base_url=self._effective_api_base(api_base))
         except LinkError:
             raise
         except Exception as exc:
@@ -298,19 +358,6 @@ class Linker:
                 "bad_token",
                 f"no se pudo preparar el cliente de Telegram: {_safe_message(exc)}",
             ) from exc
-
-    def _token_from_link(self, link: LinkInfo) -> str:
-        try:
-            token = crypto.decrypt_secret(self.paths, link.token_enc)
-        except Exception as exc:
-            raise LinkError(
-                "not_linked",
-                "el token guardado no se puede descifrar en este equipo",
-                hint="volve a vincular con `tgc link` (la clave local cambio o falta `cryptography`)",
-            ) from exc
-        if not (token or "").strip():
-            raise LinkError("not_linked", "el token guardado esta vacio")
-        return token.strip()
 
     @staticmethod
     def _bot_username(me: Mapping[str, Any]) -> str | None:
@@ -325,51 +372,200 @@ class Linker:
         return f"https://t.me/{username}?start={code}"
 
     # ------------------------------------------------------------------
-    # Persistencia
+    # Almacenamiento v1.1: key.token + secrets.json
     # ------------------------------------------------------------------
-    def _save_link(self, link: LinkInfo) -> None:
+    def _migrate(self) -> None:
         try:
-            config.save_link(self.paths, link)
-        except config.ConfigError:
-            raise
-        except Exception as exc:  # pragma: no cover - defensivo
-            raise LinkError(
-                "not_linked", f"no se pudo guardar la vinculacion: {_safe_message(exc)}"
-            ) from exc
+            config.migrate_legacy(self.paths)
+        except Exception as exc:  # pragma: no cover - migracion best-effort
+            log.debug("migracion legacy no aplicable: %s", _safe_message(exc))
 
-    def _backup_link(self, link: LinkInfo) -> Path:
-        """Guarda ``link.bak`` antes de un relink con ``--force``."""
+    def _secrets(self) -> dict[str, Any]:
         try:
-            config.atomic_write_json(
-                self.paths.link_backup_file, link.to_dict(), mode=0o600
+            data = config.load_secrets(self.paths)
+        except Exception:
+            data = {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    def _session(self) -> dict[str, Any] | None:
+        session = self._secrets().get("session")
+        return dict(session) if isinstance(session, Mapping) else None
+
+    def _stored_token(self) -> str | None:
+        try:
+            token = config.load_token(self.paths)
+        except Exception:
+            return None
+        token = (token or "").strip()
+        return token or None
+
+    def _token_summary(self) -> dict[str, Any]:
+        try:
+            summary = config.session_summary(self.paths)
+        except Exception:
+            summary = {}
+        return dict(summary) if isinstance(summary, Mapping) else {}
+
+    def _fingerprint(self, token: str | None) -> str:
+        if not token:
+            return ""
+        try:
+            return str(config.token_fingerprint(token))
+        except Exception:  # pragma: no cover - config antiguo
+            import hashlib
+
+            return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+    def _update_secrets(self, **updates: Any) -> dict[str, Any]:
+        secrets = self._secrets()
+        secrets.setdefault("version", 1)
+        for key, value in updates.items():
+            secrets[key] = value
+        try:
+            config.save_secrets(self.paths, secrets)
+        except Exception as exc:
+            raise LinkError(
+                "conflict", f"no se pudo guardar secrets.json: {_safe_message(exc)}"
+            ) from exc
+        return secrets
+
+    def _save_pairing(self, link: LinkInfo, pairing: PairingState) -> None:
+        updates: dict[str, Any] = {"pairing": _to_dict(pairing)}
+        if link.api_base:
+            updates["api_base"] = link.api_base
+        self._update_secrets(**updates)
+        link.pairing = pairing
+
+    def _clear_pairing(self, link: LinkInfo | None = None) -> None:
+        try:
+            self._update_secrets(pairing=None)
+        except LinkError as exc:  # pragma: no cover - mejor esfuerzo
+            log.debug("no se pudo limpiar el pairing: %s", _safe_message(exc))
+        if link is not None:
+            link.pairing = None
+
+    def _persist_token(
+        self,
+        token: str,
+        *,
+        api_base: str | None = None,
+        encrypt: bool | None = None,
+        warn_plain: bool = False,
+    ) -> tuple[dict[str, Any], list[str]]:
+        warnings: list[str] = []
+        if encrypt is True and not crypto.has_crypto_backend():
+            warnings.append(
+                "cryptography no esta instalado: el token se guarda en texto plano 0600"
+            )
+        try:
+            saved = config.save_token(
+                self.paths, token, encrypt=encrypt, api_base=api_base
             )
         except Exception as exc:
             raise LinkError(
-                "conflict",
-                f"no se pudo guardar el backup de la vinculacion anterior: {_safe_message(exc)}",
+                "bad_token", f"no se pudo guardar el token: {_safe_message(exc)}"
             ) from exc
-        return self.paths.link_backup_file
+        if not isinstance(saved, Mapping):
+            saved = {}
+        result = dict(saved)
+        result.setdefault("path", str(self.paths.token_file))
+        result.setdefault("encrypted", False)
+        result.setdefault("fingerprint", self._fingerprint(token))
+        if warn_plain and not result.get("encrypted"):
+            warnings.append(
+                "el token se guarda en TEXTO PLANO (0600); usa `tgc set token --encrypt` "
+                "para cifrarlo con AES-256-GCM"
+            )
+        return result, warnings
 
-    def _drop_pairing(self, link: LinkInfo) -> None:
+    def _backup_credentials(self) -> str | None:
+        try:
+            backup = config.backup_credentials(self.paths)
+        except Exception as exc:
+            raise LinkError(
+                "conflict",
+                f"no se pudo guardar el backup de credenciales: {_safe_message(exc)}",
+            ) from exc
+        return str(backup) if backup else None
+
+    def _refresh_link(self) -> LinkInfo:
+        try:
+            return config.load_link(self.paths)
+        except LinkError:
+            raise
+        except Exception as exc:
+            raise LinkError(
+                "conflict", f"no se pudo leer la configuracion: {_safe_message(exc)}"
+            ) from exc
+
+    def _working_link(self, me: Mapping[str, Any], *, method: str, api_base: str) -> LinkInfo:
+        """Vista LinkInfo en memoria para el pairing (sin owner todavia)."""
+        try:
+            link = config.load_link(self.paths)
+        except Exception:
+            link = LinkInfo()
+        if not isinstance(link, LinkInfo):
+            link = LinkInfo()
+        link.version = 1
+        link.bot_id = int(me.get("id") or 0) or None
+        link.bot_username = self._bot_username(me)
+        link.bot_name = str(me.get("first_name") or me.get("name") or "") or None
+        link.api_base = self._effective_api_base(api_base)
+        link.linked_at = None
+        link.link_method = str(method or "token")
+        link.owner = None
         link.pairing = None
-        try:
-            config.save_link(self.paths, link)
-        except Exception:  # pragma: no cover - mejor esfuerzo
-            pass
+        return link
 
-    def _store_offset(self, offset: int | None) -> None:
-        """Avanza el offset persistido para que el daemon no repita el /start."""
-        if offset is None:
-            return
-        try:
-            state = config.load_state(self.paths)
-            state["update_offset"] = int(offset)
-            config.save_state(self.paths, state)
-        except Exception:  # pragma: no cover - mejor esfuerzo
-            pass
+    def _write_session(self, link: LinkInfo, method: str, owner: Owner) -> dict[str, Any]:
+        """Escribe la sesion en secrets.json (sin token) y refresca ``link``."""
+        token = self._stored_token()
+        summary = self._token_summary()
+        encrypted = bool(summary.get("token_encrypted"))
+        previous = self._session()
+        created = 0.0
+        if previous:
+            try:
+                created = float(previous.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created = 0.0
+        if created <= 0:
+            created = now()
+        session = {
+            "created_at": created,
+            "logged_in_at": now(),
+            "method": str(method or link.link_method or "token"),
+            "bot": {
+                "id": link.bot_id,
+                "username": link.bot_username,
+                "name": link.bot_name,
+            },
+            "owner": _owner_session_dict(owner),
+            "token_fingerprint": self._fingerprint(token),
+            "token_encrypted": encrypted,
+        }
+        updates: dict[str, Any] = {"session": session, "pairing": None}
+        if link.api_base:
+            updates["api_base"] = link.api_base
+        self._update_secrets(**updates)
+        link.owner = owner
+        link.pairing = None
+        link.linked_at = session["logged_in_at"]
+        link.link_method = session["method"]
+        return session
+
+    def _token_from_link(self, link: LinkInfo) -> str:
+        token = self._stored_token()
+        if not token:
+            raise LinkError(
+                "not_linked",
+                "no hay token guardado; ejecuta `tgc set token` primero",
+                hint="tgc set token TOKEN",
+            )
+        return token
 
     # ------------------------------------------------------------------
-    # Token
+    # Validacion de token (getMe)
     # ------------------------------------------------------------------
     def validate_token(self, token: str, *, api_base: str | None = None) -> dict:
         """Valida un token con ``getMe`` y devuelve el usuario bot."""
@@ -413,10 +609,213 @@ class Linker:
         return dict(me)
 
     # ------------------------------------------------------------------
+    # API v1.1: set_token / login / logout / current_session
+    # ------------------------------------------------------------------
+    def set_token(
+        self,
+        token: str,
+        *,
+        encrypt: bool | None = None,
+        api_base: str | None = None,
+        verify: bool = True,
+    ) -> dict:
+        """Guarda SOLO el token del bot en ``key.token`` (no crea sesion)."""
+        clean = (token or "").strip()
+        if not clean:
+            raise LinkError("bad_token", "falta el token del bot", hint="pega el token de @BotFather")
+        if "\n" in clean or "\r" in clean or len(clean) > 256:
+            raise LinkError("bad_token", "el token tiene un formato invalido")
+        self._migrate()
+        warnings: list[str] = []
+        previous_session = self._session()
+        base = self._effective_api_base(api_base)
+        if verify:
+            me = self.validate_token(clean, api_base=base)
+        else:
+            me = {
+                "id": _bot_id_from_token(clean),
+                "username": None,
+                "first_name": None,
+            }
+            warnings.append(
+                "token guardado sin verificar (--no-verify): no se pudo confirmar con Telegram"
+            )
+        saved, token_warnings = self._persist_token(
+            clean, api_base=base, encrypt=encrypt, warn_plain=True
+        )
+        warnings.extend(token_warnings)
+        bot = {
+            "id": me.get("id"),
+            "username": me.get("username") or None,
+            "name": me.get("first_name") or me.get("name") or None,
+        }
+        previous_bot = (
+            previous_session.get("bot")
+            if previous_session and isinstance(previous_session.get("bot"), Mapping)
+            else None
+        )
+        previous_id = previous_bot.get("id") if previous_bot else None
+        new_id = bot.get("id")
+        if previous_id and new_id and int(previous_id) != int(new_id):
+            previous_user = previous_bot.get("username") if previous_bot else None
+            warnings.append(
+                "habia una sesion de otro bot"
+                + (f" (@{previous_user})" if previous_user else f" (id {previous_id})")
+                + "; se conserva hasta `tgc logout` o `tgc login --force`"
+            )
+        return {
+            "ok": True,
+            "token_file": str(saved.get("path") or self.paths.token_file),
+            "encrypted": bool(saved.get("encrypted")),
+            "fingerprint": str(saved.get("fingerprint") or self._fingerprint(clean)),
+            "bot": bot,
+            "warnings": warnings,
+        }
+
+    def login(
+        self,
+        *,
+        token: str | None = None,
+        method: str = "code",
+        force: bool = False,
+        timeout: float | None = None,
+        render_qr: bool = True,
+        on_pairing: Callable[[LinkResult], None] | None = None,
+        api_base: str | None = None,
+    ) -> LinkResult:
+        """Inicia sesion (pide confirmacion al owner) usando el token guardado."""
+        self._migrate()
+        method_value = str(method or "code").strip().lower()
+        if method_value == "lan":
+            return self._login_lan(timeout=timeout)
+        clean_arg = (token or "").strip()
+        stored = self._stored_token()
+        explicit = bool(clean_arg) and not (stored and clean_arg == stored)
+        token_clean = clean_arg or stored or ""
+        if not token_clean:
+            raise LinkError(
+                "not_linked",
+                "no hay token guardado; ejecuta `tgc set token` primero",
+                hint="tgc set token TOKEN",
+            )
+        base = self._effective_api_base(api_base)
+        me = self.validate_token(token_clean, api_base=base)
+        warnings: list[str] = []
+        session = self._session()
+        already = bool(session and session.get("owner"))
+        if already and not force:
+            bot_info = session.get("bot") if isinstance(session.get("bot"), Mapping) else {}
+            username = bot_info.get("username")
+            raise LinkError(
+                "already_linked",
+                "ya hay una sesion iniciada"
+                + (f" (@{username})" if username else "")
+                + "; usa --force para volver a loguear.",
+                hint="o `tgc logout` primero",
+            )
+        if already and force:
+            backup = self._backup_credentials()
+            if backup:
+                warnings.append(f"credenciales anteriores guardadas en {backup}")
+            self._update_secrets(session=None, pairing=None)
+        if explicit or not stored:
+            _, token_warnings = self._persist_token(
+                token_clean, api_base=base, encrypt=None, warn_plain=False
+            )
+            warnings.extend(token_warnings)
+        elif api_base is not None:
+            self._update_secrets(api_base=base)
+        link = self._working_link(me, method=method_value, api_base=base)
+        return self._login_core(
+            token_clean,
+            me,
+            link,
+            method=method_value,
+            timeout=timeout,
+            render_qr=render_qr,
+            on_pairing=on_pairing,
+            url=None,
+            warnings=warnings,
+        )
+
+    def _login_lan(self, *, timeout: float | None = None) -> LinkResult:
+        """login(method="lan") por compat: serve si ya hay sesion, si no join.
+
+        Para el flujo interactivo el CLI debe usar ``link_lan`` directamente
+        (lleva rol/codigo/peer). Este atajo lee ``TGC_LAN_CODE``/``TGC_LAN_PEER``
+        y ``TGC_LAN_AUTO_APPROVE=1`` del entorno para automatizacion.
+        """
+        session = self._session()
+        role = "serve" if (session and session.get("owner")) else "join"
+        lan_code = os.environ.get("TGC_LAN_CODE") or None
+        lan_peer = os.environ.get("TGC_LAN_PEER") or None
+        auto = os.environ.get("TGC_LAN_AUTO_APPROVE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "s",
+            "si",
+        }
+        return self.link_lan(
+            role=role,
+            code=lan_code,
+            peer=lan_peer,
+            timeout=timeout,
+            auto_approve=auto,
+        )
+
+    def logout(self, *, delete_token: bool = False) -> dict:
+        """Para el daemon, hace backup y borra la sesion (y opcionalmente el token)."""
+        self._migrate()
+        self.stop_daemon_if_running()
+        session = self._session()
+        stored = self._stored_token()
+        backup_path: str | None = None
+        if session is not None or (delete_token and stored is not None):
+            try:
+                backup = config.backup_credentials(self.paths)
+                backup_path = str(backup) if backup else None
+            except Exception as exc:  # no abortar: logout debe funcionar
+                log.warning("no se pudo guardar backup antes de logout: %s", _safe_message(exc))
+        logged_out = False
+        if session is not None:
+            self._update_secrets(session=None, pairing=None)
+            logged_out = True
+        token_removed = False
+        if delete_token:
+            try:
+                token_removed = bool(config.delete_token(self.paths))
+            except Exception as exc:
+                raise LinkError(
+                    "conflict", f"no se pudo borrar el token: {_safe_message(exc)}"
+                ) from exc
+        return {
+            "logged_out": logged_out,
+            "token_removed": token_removed,
+            "backup": backup_path,
+        }
+
+    def current_session(self) -> dict:
+        """Resumen de la sesion actual (``session_summary`` + ``linked``)."""
+        self._migrate()
+        summary = self._token_summary()
+        owner = summary.get("owner")
+        token_present = bool(summary.get("token_present"))
+        logged_in = summary.get("logged_in")
+        if logged_in is None:
+            logged_in = bool(owner)
+        summary["linked"] = bool(logged_in and token_present and owner)
+        return summary
+
+    # ------------------------------------------------------------------
     # Pairing: codigo / deep link / render
     # ------------------------------------------------------------------
     def _make_pairing(
-        self, link: LinkInfo, *, method: str, ttl: float | None = None,
+        self,
+        link: LinkInfo,
+        *,
+        method: str,
+        ttl: float | None = None,
         code: str | None = None,
     ) -> PairingState:
         ttl_value = float(ttl) if ttl is not None else self._pairing_ttl()
@@ -432,8 +831,7 @@ class Linker:
             attempts=0,
             consumed=False,
         )
-        link.pairing = pairing
-        self._save_link(link)
+        self._save_pairing(link, pairing)
         return pairing
 
     def begin_pairing(
@@ -512,6 +910,10 @@ class Linker:
             url=url,
             message=message or self._pairing_message(method, url, timeout),
             warnings=warnings,
+            logged_in=False,
+            token_file=str(self.paths.token_file),
+            secrets_file=str(self.paths.secrets_file),
+            session=None,
         )
 
     @staticmethod
@@ -567,8 +969,8 @@ class Linker:
         if not isinstance(pairing, PairingState) or not pairing.code_hash:
             raise LinkError("not_linked", "no hay un codigo de vinculacion activo")
         if pairing.is_expired():
-            self._drop_pairing(link)
-            raise LinkError("timeout", "el codigo de vinculacion caduco; volve a ejecutar `tgc link`")
+            self._clear_pairing(link)
+            raise LinkError("timeout", "el codigo de vinculacion caduco; volve a ejecutar `tgc login`")
         try:
             total = float(timeout)
         except (TypeError, ValueError):
@@ -605,7 +1007,8 @@ class Linker:
                     continue
                 description = crypto.redact(exc.description) or "error de Telegram"
                 raise LinkError(
-                    "timeout", f"no se pudo consultar Telegram mientras se esperaba el owner: {description}"
+                    "timeout",
+                    f"no se pudo consultar Telegram mientras se esperaba el owner: {description}",
                 ) from exc
             except Exception as exc:
                 raise LinkError(
@@ -638,26 +1041,22 @@ class Linker:
                         break
                 if matched:
                     owner = self._owner_from_message(message, pairing.method)
-                    self._persist_owner(link, pairing, owner)
+                    self._write_session(link, pairing.method, owner)
                     self._store_offset(offset)
                     self._send_welcome(api, owner)
                     return owner
                 if _looks_like_code(text if isinstance(text, str) else None):
                     attempts += 1
                     pairing.attempts = attempts
-                    link.pairing = pairing
                     if attempts >= max_attempts:
-                        self._drop_pairing(link)
+                        self._clear_pairing(link)
                         raise LinkError(
                             "denied",
                             f"demasiados intentos fallidos ({attempts}/{max_attempts}): "
                             "el codigo quedo anulado por seguridad.",
                         )
-                    try:
-                        self._save_link(link)
-                    except Exception:  # pragma: no cover - mejor esfuerzo
-                        pass
-        self._drop_pairing(link)
+                    self._save_pairing(link, pairing)
+        self._clear_pairing(link)
         raise LinkError("timeout", "nadie completo la vinculacion a tiempo; el codigo caduco")
 
     @staticmethod
@@ -685,18 +1084,10 @@ class Linker:
             link_method=str(method or "token"),
         )
 
-    def _persist_owner(self, link: LinkInfo, pairing: PairingState, owner: Owner) -> None:
-        pairing.consumed = True
-        link.owner = owner
-        link.pairing = None  # un solo uso: el codigo queda consumido
-        link.linked_at = now()
-        link.link_method = pairing.method or link.link_method
-        self._save_link(link)
-
     def _send_welcome(self, api: TelegramAPI, owner: Owner) -> None:
         """Mensaje de bienvenida (mejor esfuerzo; nunca rompe la vinculacion)."""
         text = (
-            "✅ Vinculacion completada.\n"
+            "✅ Sesion iniciada.\n"
             "Ya podes hablarle al bot; envia /help para ver los comandos disponibles."
         )
         try:
@@ -704,8 +1095,92 @@ class Linker:
         except Exception as exc:  # pragma: no cover - red/telegram
             log.debug("no se pudo enviar la bienvenida de vinculacion: %s", _safe_message(exc))
 
+    def _store_offset(self, offset: int | None) -> None:
+        """Avanza el offset persistido para que el daemon no repita el /start."""
+        if offset is None:
+            return
+        try:
+            state = config.load_state(self.paths)
+            state["update_offset"] = int(offset)
+            config.save_state(self.paths, state)
+        except Exception:  # pragma: no cover - mejor esfuerzo
+            pass
+
     # ------------------------------------------------------------------
-    # Vinculacion por token / codigo
+    # Login core (pairing + espera + sesion)
+    # ------------------------------------------------------------------
+    def _login_core(
+        self,
+        token: str,
+        me: Mapping[str, Any],
+        link: LinkInfo,
+        *,
+        method: str,
+        timeout: float | None,
+        render_qr: bool,
+        on_pairing: Callable[[LinkResult], None] | None,
+        url: str | None,
+        warnings: list[str],
+        charset: str = "auto",
+        code: str | None = None,
+    ) -> LinkResult:
+        timeout_value = float(timeout) if timeout is not None else self._default_timeout()
+        if timeout_value <= 0:
+            raise LinkError("timeout", "el tiempo de espera de vinculacion debe ser mayor que 0")
+        api = self._new_api(token, link.api_base)
+        if code:
+            pairing = self._make_pairing(link, method=method, code=code)
+        else:
+            pairing = self.begin_pairing(link, method=method)
+        pairing_code = self.last_pairing_code or code or ""
+        deep_link = self._deep_link(link.bot_username, pairing_code)
+        if deep_link is None:
+            warnings.append("el bot no tiene username; comparti solo el codigo /start CODE")
+        provisional = self._provisional(
+            link,
+            method=method,
+            pairing_code=pairing_code,
+            deep_link=deep_link,
+            url=url,
+            timeout=timeout_value,
+            warnings=warnings,
+        )
+        if render_qr and deep_link:
+            self.render_pairing(provisional, charset=charset)
+        # El CLI muestra codigo/QR/URL mientras esperamos al owner.
+        self._notify_on_pairing(on_pairing, provisional, warnings)
+        owner = self.wait_for_owner(api, link, pairing, timeout=timeout_value)
+        refreshed = self._refresh_link()
+        if refreshed.owner is None:
+            refreshed.owner = owner
+        session = self._session()
+        result = LinkResult(
+            ok=True,
+            link=refreshed,
+            method=method,
+            bot_username=link.bot_username,
+            deep_link=deep_link,
+            qr_ascii=provisional.qr_ascii,
+            qr_png=provisional.qr_png,
+            pairing_code=None,  # consumido: no se devuelve el codigo en claro
+            url=url,
+            message=f"Sesion iniciada con @{link.bot_username or 'bot'}",
+            warnings=warnings,
+            logged_in=True,
+            token_file=str(self.paths.token_file),
+            secrets_file=str(self.paths.secrets_file),
+            session=session,
+        )
+        log.info(
+            "sesion iniciada method=%s bot=%s owner=%s",
+            method,
+            link.bot_username,
+            owner.user_id,
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Compat v1.0: link_with_token / link_qr
     # ------------------------------------------------------------------
     def link_with_token(
         self,
@@ -718,126 +1193,48 @@ class Linker:
         render_qr: bool = True,
         on_pairing: Callable[[LinkResult], None] | None = None,
     ) -> LinkResult:
-        """Valida el token, lo cifra, genera el pairing y espera al owner."""
+        """Atajo v1.0: valida el token, lo guarda y hace login en un paso."""
         clean = (token or "").strip()
         if not clean:
             raise LinkError("bad_token", "falta el token del bot", hint="pega el token de @BotFather")
+        self._migrate()
         warnings: list[str] = []
-        existing = config.load_link(self.paths)
-        already = bool(existing.owner is not None and existing.has_token)
+        session = self._session()
+        already = bool(session and session.get("owner"))
         if already and not force:
+            bot_info = session.get("bot") if isinstance(session.get("bot"), Mapping) else {}
+            username = bot_info.get("username")
             raise LinkError(
                 "already_linked",
-                "este equipo ya tiene un bot vinculado"
-                + (f" (@{existing.bot_username})" if existing.bot_username else "")
-                + "; usa --force para reemplazarlo.",
+                "ya hay una sesion iniciada"
+                + (f" (@{username})" if username else "")
+                + "; usa --force para reemplazarla.",
+                hint="o `tgc logout` primero",
             )
-        if force and already:
-            backup = self._backup_link(existing)
-            warnings.append(f"link anterior guardado en {backup}")
-        elif existing.has_token and not force:
-            warnings.append(
-                "se reemplaza un token guardado sin owner (vinculacion incompleta anterior)"
-            )
-        resolved_base = self._resolve_api_base(api_base, fallback=existing.api_base if existing.bot_id else None)
-        me = self.validate_token(clean, api_base=resolved_base)
-        link = LinkInfo(
-            version=1,
-            bot_id=int(me.get("id") or 0) or None,
-            bot_username=self._bot_username(me),
-            bot_name=str(me.get("first_name") or me.get("name") or "") or None,
-            linked_at=None,
-            link_method=str(method or "token"),
-            api_base=resolved_base,
-            owner=None,
-            pairing=None,
-            token_enc=crypto.encrypt_secret(self.paths, clean),
+        if already and force:
+            backup = self._backup_credentials()
+            if backup:
+                warnings.append(f"credenciales anteriores guardadas en {backup}")
+            self._update_secrets(session=None, pairing=None)
+        base = self._effective_api_base(api_base)
+        me = self.validate_token(clean, api_base=base)
+        _, token_warnings = self._persist_token(
+            clean, api_base=base, encrypt=None, warn_plain=False
         )
-        if not crypto.has_crypto_backend():
-            warnings.append(
-                "cryptography no esta instalado: el token se guarda en base64 con permisos 0600; "
-                "instala el extra `crypto` para cifrarlo de verdad"
-            )
-        self._save_link(link)
-        return self._complete_pairing(
+        warnings.extend(token_warnings)
+        link = self._working_link(me, method=str(method or "token"), api_base=base)
+        return self._login_core(
             clean,
             me,
             link,
             method=str(method or "token"),
-            pair_timeout=pair_timeout,
+            timeout=pair_timeout,
             render_qr=render_qr,
             on_pairing=on_pairing,
             url=None,
             warnings=warnings,
         )
 
-    def _complete_pairing(
-        self,
-        token: str,
-        me: Mapping[str, Any],
-        link: LinkInfo,
-        *,
-        method: str,
-        pair_timeout: float | None,
-        render_qr: bool,
-        on_pairing: Callable[[LinkResult], None] | None,
-        url: str | None,
-        warnings: list[str],
-        charset: str = "auto",
-        code: str | None = None,
-    ) -> LinkResult:
-        """Genera codigo, avisa al CLI y espera al owner (nucleo comun)."""
-        timeout = float(pair_timeout) if pair_timeout is not None else self._default_timeout()
-        if timeout <= 0:
-            raise LinkError("timeout", "el tiempo de espera de vinculacion debe ser mayor que 0")
-        api = self._new_api(token, link.api_base)
-        if code:
-            pairing = self._make_pairing(link, method=method, code=code)
-        else:
-            pairing = self.begin_pairing(link, method=method)
-        code = self.last_pairing_code or code or ""
-        deep_link = self._deep_link(link.bot_username, code)
-        if deep_link is None:
-            warnings.append("el bot no tiene username; comparti solo el codigo /start CODE")
-        provisional = self._provisional(
-            link,
-            method=method,
-            pairing_code=code,
-            deep_link=deep_link,
-            url=url,
-            timeout=timeout,
-            warnings=warnings,
-        )
-        if render_qr and deep_link:
-            self.render_pairing(provisional, charset=charset)
-        # El CLI muestra codigo/QR/URL mientras esperamos al owner.
-        self._notify_on_pairing(on_pairing, provisional, warnings)
-        owner = self.wait_for_owner(api, link, pairing, timeout=timeout)
-        message = f"Vinculacion completada con @{link.bot_username or 'bot'}"
-        result = LinkResult(
-            ok=True,
-            link=link,
-            method=method,
-            bot_username=link.bot_username,
-            deep_link=deep_link,
-            qr_ascii=provisional.qr_ascii,
-            qr_png=provisional.qr_png,
-            pairing_code=None,  # consumido: no se devuelve el codigo en claro
-            url=url,
-            message=message,
-            warnings=warnings,
-        )
-        log.info(
-            "vinculacion completada method=%s bot=%s owner=%s",
-            method,
-            link.bot_username,
-            owner.user_id,
-        )
-        return result
-
-    # ------------------------------------------------------------------
-    # Vinculacion por QR + pagina LAN
-    # ------------------------------------------------------------------
     def link_qr(
         self,
         *,
@@ -847,10 +1244,11 @@ class Linker:
         timeout: float | None = None,
         on_pairing: Callable[[LinkResult], None] | None = None,
     ) -> LinkResult:
-        """Vincula mostrando el QR: pagina LAN one-time + deep link + codigo."""
+        """Vincula con QR/pagina LAN: captura el token desde el movil y hace login."""
         wait_timeout = float(timeout) if timeout is not None else self._default_timeout()
         if wait_timeout <= 0:
             raise LinkError("timeout", "el tiempo de espera de vinculacion debe ser mayor que 0")
+        self._migrate()
         clean = (token or os.environ.get(ENV_BOT_TOKEN) or "").strip()
         if clean:
             # Si el token ya se conoce no hace falta la pagina LAN.
@@ -864,36 +1262,37 @@ class Linker:
                 on_pairing=on_pairing,
             )
         warnings: list[str] = []
-        existing = config.load_link(self.paths)
-        already = bool(existing.owner is not None and existing.has_token)
+        session = self._session()
+        already = bool(session and session.get("owner"))
         if already and not force:
+            bot_info = session.get("bot") if isinstance(session.get("bot"), Mapping) else {}
+            username = bot_info.get("username")
             raise LinkError(
                 "already_linked",
-                "este equipo ya tiene un bot vinculado"
-                + (f" (@{existing.bot_username})" if existing.bot_username else "")
-                + "; usa --force para reemplazarlo.",
+                "ya hay una sesion iniciada"
+                + (f" (@{username})" if username else "")
+                + "; usa --force para reemplazarla.",
+                hint="o `tgc logout` primero",
             )
-        if force and already:
-            backup = self._backup_link(existing)
-            warnings.append(f"link anterior guardado en {backup}")
-        resolved_base = self._resolve_api_base(api_base, fallback=existing.api_base if existing.bot_id else None)
+        if already and force:
+            backup = self._backup_credentials()
+            if backup:
+                warnings.append(f"credenciales anteriores guardadas en {backup}")
+            self._update_secrets(session=None, pairing=None)
+        base = self._effective_api_base(api_base)
         # Codigo pre-generado: se muestra junto a la URL, antes de tener el token.
         code = crypto.random_code(8)
         self.last_pairing_code = code
 
         def accept(candidate: str) -> dict:
-            return self.validate_token(candidate, api_base=resolved_base)
+            return self.validate_token(candidate, api_base=base)
 
-        page = _LanTokenPage(
-            on_token=accept,
-            code=code,
-            ttl=PAGE_TTL,
-        )
+        page = _LanTokenPage(on_token=accept, code=code, ttl=PAGE_TTL)
         try:
             url = page.start()
         except LanPairError as exc:
             raise LinkError("lan", exc.message) from exc
-        placeholder = LinkInfo(version=1, api_base=resolved_base, link_method="qr")
+        placeholder = LinkInfo(version=1, api_base=base, link_method="qr")
         provisional = self._provisional(
             placeholder,
             method="qr",
@@ -919,29 +1318,17 @@ class Linker:
                 if outcome is not None:
                     accepted = outcome
             token_clean, me = accepted
-            link = LinkInfo(
-                version=1,
-                bot_id=int(me.get("id") or 0) or None,
-                bot_username=self._bot_username(me),
-                bot_name=str(me.get("first_name") or me.get("name") or "") or None,
-                linked_at=None,
-                link_method="qr",
-                api_base=resolved_base,
-                owner=None,
-                pairing=None,
-                token_enc=crypto.encrypt_secret(self.paths, token_clean),
+            _, token_warnings = self._persist_token(
+                token_clean, api_base=base, encrypt=None, warn_plain=False
             )
-            if not crypto.has_crypto_backend():
-                warnings.append(
-                    "cryptography no esta instalado: el token se guarda en base64 con permisos 0600"
-                )
-            self._save_link(link)
-            return self._complete_pairing(
+            warnings.extend(token_warnings)
+            link = self._working_link(me, method="qr", api_base=base)
+            return self._login_core(
                 token_clean,
                 me,
                 link,
                 method="qr",
-                pair_timeout=wait_timeout,
+                timeout=wait_timeout,
                 render_qr=True,
                 on_pairing=on_pairing,
                 url=url,
@@ -952,7 +1339,7 @@ class Linker:
             page.stop()
 
     # ------------------------------------------------------------------
-    # Vinculacion P2P por LAN
+    # Vinculacion / sesion P2P por LAN
     # ------------------------------------------------------------------
     def link_lan(
         self,
@@ -963,7 +1350,7 @@ class Linker:
         timeout: float | None = None,
         auto_approve: bool = False,
     ) -> LinkResult:
-        """Publica (``serve``) o recibe (``join``) el link actual por la LAN."""
+        """Publica (``serve``) o recibe (``join``) token+sesion por la LAN."""
         if role not in ("serve", "join"):
             raise LinkError("lan", f"rol LAN invalido: {role!r} (usa serve o join)")
         wait_timeout = float(timeout) if timeout is not None else self._default_timeout()
@@ -996,7 +1383,7 @@ class Linker:
             raise LinkError("lan", exc.message) from exc
         try:
             _write_stderr(f"Código de vinculación: {host.code}")
-            _write_stderr(f"  En el otro equipo: tgc link lan --join --code {host.code}")
+            _write_stderr(f"  En el otro equipo: tgc login lan --join --code {host.code}")
             if not auto_approve:
                 _write_stderr("  Aprueba la conexion cuando el otro equipo se conecte.")
             received = host.wait_payload(timeout)
@@ -1006,11 +1393,11 @@ class Linker:
             raise LinkError(
                 "timeout",
                 f"nadie recibio el link por LAN en {int(timeout)} s; "
-                "el codigo quedo anulado (vuelve a ejecutar `tgc link lan --serve`)",
+                "el codigo quedo anulado (vuelve a ejecutar `tgc login lan --serve`)",
             )
         stopped = self.stop_daemon_if_running()
         warnings.append(
-            "El link se transfirio: este equipo NO debe correr el daemon del mismo bot "
+            "La sesion se transfirio: este equipo NO debe correr el daemon del mismo bot "
             "(Telegram devolveria 409 si hay dos instancias)."
         )
         if stopped:
@@ -1022,22 +1409,27 @@ class Linker:
             bot_username=link.bot_username,
             pairing_code=host.code,
             url=None,
-            message="Link publicado y transferido por LAN.",
+            message="Sesion publicada y transferida por LAN.",
             warnings=warnings,
+            logged_in=True,
+            token_file=str(self.paths.token_file),
+            secrets_file=str(self.paths.secrets_file),
+            session=self._session(),
         )
 
     def _lan_join(self, *, code: str | None, peer: Any, timeout: float) -> LinkResult:
+        self._migrate()
         clean_code = (code or "").strip().upper()
         if not clean_code:
             raise LinkError(
                 "lan",
                 "falta el codigo de vinculacion (--code); el equipo de origen lo muestra al publicar",
             )
-        existing = config.load_link(self.paths)
-        if existing.owner is not None and existing.has_token:
+        session = self._session()
+        if session is not None and session.get("owner"):
             raise LinkError(
                 "already_linked",
-                "este equipo ya tiene un bot vinculado; usa `tgc unlink` antes de recibir otro por LAN",
+                "este equipo ya tiene una sesion iniciada; usa `tgc logout` antes de recibir otra por LAN",
             )
         peers: list[Peer] = []
         try:
@@ -1058,7 +1450,8 @@ class Linker:
             payload = client.fetch()
         except LanPairError as exc:
             raise self._map_lan_error(exc) from exc
-        me = self.validate_token(payload.token, api_base=payload.api_base)
+        resolved_base = self._effective_api_base(payload.api_base)
+        me = self.validate_token(payload.token, api_base=resolved_base)
         warnings: list[str] = []
         if payload.bot_id and int(me.get("id") or 0) != int(payload.bot_id):
             warnings.append(
@@ -1069,41 +1462,35 @@ class Linker:
         if owner is None:
             raise LinkError(
                 "lan",
-                "el link recibido no incluye owner; el equipo de origen debe estar vinculado",
-            )
-        if not crypto.has_crypto_backend():
-            warnings.append(
-                "cryptography no esta instalado: el token se guarda en base64 con permisos 0600"
+                "la sesion recibida no incluye owner; el equipo de origen debe estar logueado",
             )
         self.stop_daemon_if_running()
+        self._persist_token(payload.token, api_base=resolved_base, encrypt=None, warn_plain=False)
         owner.link_method = "lan"
-        link = LinkInfo(
-            version=1,
-            bot_id=int(me.get("id") or 0) or None,
-            bot_username=self._bot_username(me) or payload.bot_username,
-            bot_name=str(me.get("first_name") or me.get("name") or "") or None,
-            linked_at=now(),
-            link_method="lan",
-            api_base=self._resolve_api_base(payload.api_base),
-            owner=owner,
-            pairing=None,
-            token_enc=crypto.encrypt_secret(self.paths, payload.token),
-        )
-        self._save_link(link)
+        link = self._working_link(me, method="lan", api_base=resolved_base)
+        link.owner = owner
+        written = self._write_session(link, "lan", owner)
+        refreshed = self._refresh_link()
+        if refreshed.owner is None:
+            refreshed.owner = owner
         warnings.append(
             "El equipo de origen ya no debe correr el daemon del mismo bot: Telegram "
             "permite un solo poller (409 si hay dos instancias)."
         )
         return LinkResult(
             ok=True,
-            link=link,
+            link=refreshed,
             method="lan",
             bot_username=link.bot_username,
             deep_link=None,
             pairing_code=None,
             url=None,
-            message="Link recibido por LAN y guardado en este equipo.",
+            message="Sesion recibida por LAN y guardada en este equipo.",
             warnings=warnings,
+            logged_in=True,
+            token_file=str(self.paths.token_file),
+            secrets_file=str(self.paths.secrets_file),
+            session=written,
         )
 
     def _map_lan_error(self, exc: LanPairError) -> LinkError:
@@ -1170,71 +1557,60 @@ class Linker:
         return peers[index - 1]
 
     # ------------------------------------------------------------------
-    # Desvinculacion / rotacion / estado
+    # Compat v1.0: unlink / rotate_token / require_linked
     # ------------------------------------------------------------------
     def unlink(self, *, keep_token: bool = False) -> None:
-        """Borra owner+token (o solo owner con ``keep_token``) y para el daemon."""
-        link = config.load_link(self.paths)
-        if link.owner is None and not link.has_token:
+        """Compat ``tgc unlink``: logout total o solo sesion (``keep_token``)."""
+        self._migrate()
+        session = self._session()
+        stored = self._stored_token()
+        if session is None and (keep_token or stored is None):
             raise LinkError("not_linked", "no hay ninguna vinculacion que eliminar")
-        self.stop_daemon_if_running()
-        if keep_token:
-            link.owner = None
-            link.pairing = None
-            link.linked_at = None
-            link.link_method = None
-            self._save_link(link)
-            return
-        # Borrar el archivo es lo mas limpio; si falla, se guarda uno vacio.
-        try:
-            Path(self.paths.link_file).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            self._save_link(LinkInfo())
-        try:
-            for entry in Path(self.paths.pairing_dir).glob("tgc-qr-*.png"):
-                try:
-                    entry.unlink()
-                except OSError:
-                    continue
-        except OSError:  # pragma: no cover - FS raro
-            pass
+        self.logout(delete_token=not keep_token)
 
     def rotate_token(self, new_token: str) -> None:
         """Valida un token nuevo y reemplaza solo el token (conserva el owner)."""
         clean = (new_token or "").strip()
         if not clean:
             raise LinkError("bad_token", "falta el token nuevo", hint="pega el token de @BotFather")
+        self._migrate()
         link = self.require_linked()
         me = self.validate_token(clean, api_base=link.api_base)
         if link.bot_id is not None and int(me.get("id") or 0) != int(link.bot_id):
             raise LinkError(
                 "bad_token",
                 "el token nuevo pertenece a OTRO bot; para cambiar de bot usa "
-                "`tgc unlink` y luego `tgc link --force`",
+                "`tgc logout --all` y luego `tgc set token` + `tgc login --force`",
             )
         self.stop_daemon_if_running()
-        link.token_enc = crypto.encrypt_secret(self.paths, clean)
-        link.bot_username = self._bot_username(me) or link.bot_username
-        link.bot_name = str(me.get("first_name") or me.get("name") or "") or link.bot_name
-        self._save_link(link)
+        saved, _ = self._persist_token(
+            clean, api_base=link.api_base, encrypt=None, warn_plain=False
+        )
+        session = self._session()
+        if session is not None:
+            session["bot"] = {
+                "id": int(me.get("id") or 0) or None,
+                "username": self._bot_username(me),
+                "name": str(me.get("first_name") or me.get("name") or "") or None,
+            }
+            session["token_fingerprint"] = str(
+                saved.get("fingerprint") or self._fingerprint(clean)
+            )
+            session["token_encrypted"] = bool(saved.get("encrypted"))
+            self._update_secrets(session=session)
 
     def require_linked(self) -> LinkInfo:
-        """Devuelve el ``LinkInfo`` vinculado o ``LinkError("not_linked")``."""
-        link = config.load_link(self.paths)
+        """Devuelve el ``LinkInfo`` con sesion+token o ``LinkError("not_linked")``."""
+        self._migrate()
+        link = self._refresh_link()
         if link.owner is None or not link.has_token:
-            raise LinkError("not_linked", "no hay ningun bot vinculado todavia")
-        try:
-            token = crypto.decrypt_secret(self.paths, link.token_enc)
-        except Exception as exc:
+            raise LinkError("not_linked", "no hay ninguna sesion iniciada todavia")
+        if self._stored_token() is None:
             raise LinkError(
                 "not_linked",
-                "el token guardado no se puede descifrar en este equipo",
-                hint="volve a vincular con `tgc link` (falta la clave local o `cryptography`)",
-            ) from exc
-        if not (token or "").strip():
-            raise LinkError("not_linked", "el token guardado esta vacio")
+                "no hay token guardado (o no se puede descifrar en este equipo)",
+                hint="ejecuta `tgc set token` y despues `tgc login`",
+            )
         return link
 
     def stop_daemon_if_running(self) -> bool:
@@ -1248,16 +1624,13 @@ class Linker:
                 return False
             stopped = bool(transport.stop_daemon(self.paths))
             if stopped:
-                log.info("daemon detenido para poder vincular (getUpdates propio)")
+                log.info("daemon detenido para poder autenticar (getUpdates propio)")
             return stopped
         except Exception as exc:  # pragma: no cover - mejor esfuerzo
             log.warning("no se pudo detener el daemon: %s", _safe_message(exc))
             return False
 
 
-# ---------------------------------------------------------------------------
-# Pagina HTML efimera para pegar el token desde el movil (metodo qr)
-# ---------------------------------------------------------------------------
 class _LanTokenPage:
     """Servidor HTTP one-time en la LAN para recibir el token del movil.
 

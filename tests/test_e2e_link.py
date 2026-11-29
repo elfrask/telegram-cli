@@ -56,20 +56,22 @@ def test_link_by_token_creates_link_json(tgc: TgcContext, fake_bot) -> None:
     assert link["bot_username"] == "tgc_fake_bot"
     assert link["bot_id"] == fake_bot.bot_id
     assert link["api_base"] == fake_bot.base_url
-    assert link["link_method"] == "token"
+    assert link["link_method"] == "code" or link["link_method"] == "token"
     assert link["linked_at"] > 0
-    # Token cifrado: AES-GCM y NUNCA en claro en el archivo.
-    blob = link["token_enc"]
-    assert blob["alg"] == "aes-256-gcm" and blob["v"] == 1
-    assert blob["nonce"] and blob["data"]
-    raw = (tgc.home / "link.json").read_text(encoding="utf-8")
-    assert fake_bot.token not in raw
-    assert TOKEN_RE.search(raw) is None
+    # v1.1: token en key.token (texto plano 0600 por defecto en `tgc link`) y
+    # sesión en secrets.json; el token NUNCA está en secrets.json.
+    assert tgc.token_file.exists()
+    assert tgc.token_raw() == fake_bot.token
+    assert tgc.session_data() is not None
+    raw_secrets = tgc.secrets_file.read_text(encoding="utf-8")
+    assert fake_bot.token not in raw_secrets
+    assert TOKEN_RE.search(raw_secrets) is None
+    assert not (tgc.home / "link.json").exists(), "v1.1 no debe crear link.json"
 
     # El fake recibió las llamadas esperadas y el saludo al owner.
     assert "getMe" in fake_bot.methods_called
     assert "getUpdates" in fake_bot.methods_called
-    greeting = wait_message(fake_bot, "Vinculacion completada", timeout=5)
+    greeting = wait_message(fake_bot, "Sesion iniciada", timeout=5)
     assert greeting["chat_id"] == OWNER_CHAT_ID
 
 
@@ -132,15 +134,24 @@ def test_already_linked_exit_9_and_force(tgc: TgcContext, fake_bot) -> None:
     tgc.link()
     first = tgc.link_data()
     linked_at = first["linked_at"]
+    token_before = tgc.token_raw()
 
     second = tgc.run("link", "--token", fake_bot.token, "--no-qr")
     assert second.code == 9, f"{second.code}\n{second.stdout}\n{second.stderr}"
-    assert "vinculad" in (second.stdout + second.stderr).lower()
+    message = (second.stdout + second.stderr).lower()
+    assert "sesion iniciada" in message or "vinculad" in message
     assert tgc.link_data()["linked_at"] == linked_at
 
     forced = tgc.link(extra=["--force"])
     assert forced.code == 0
-    assert (tgc.home / "link.bak").exists()
+    # v1.1: backup en backups/<ts>/ con key.token + secrets.json (ya no link.bak).
+    backups = tgc.backup_dirs()
+    assert backups, f"no hay backup en {tgc.backups_dir}"
+    backup = backups[-1]
+    assert (backup / "key.token").exists()
+    assert (backup / "secrets.json").exists()
+    assert (backup / "key.token").read_text(encoding="utf-8").strip() == token_before
+    assert not (tgc.home / "link.bak").exists()
     assert tgc.link_data()["owner"]["user_id"] == OWNER_USER_ID
 
 

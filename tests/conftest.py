@@ -454,8 +454,10 @@ class TgcContext:
         *args: str,
         timeout: float = CMD_TIMEOUT,
         input_text: str | None = None,
+        devnull_stdin: bool = False,
     ) -> CliResult:
         cmd = [sys.executable, "-m", "telegram_cli", *args]
+        stdin = subprocess.DEVNULL if devnull_stdin else None
         completed = subprocess.run(
             cmd,
             cwd=str(REPO_ROOT),
@@ -466,6 +468,7 @@ class TgcContext:
             errors="replace",
             timeout=timeout,
             input=input_text,
+            stdin=stdin,
         )
         return CliResult(args, completed)
 
@@ -521,11 +524,178 @@ class TgcContext:
                 )
             time.sleep(0.02)
 
+    # -- autenticación en dos pasos (v1.1) ----------------------------------
+    def set_token(
+        self,
+        token: str | None = None,
+        *,
+        extra: Iterable[str] = (),
+        timeout: float = CMD_TIMEOUT,
+    ) -> CliResult:
+        """Ejecuta ``tgc set token`` con ``--json`` (no valida nada aquí)."""
+        args = ["set", "token"]
+        if token is not None:
+            args.append(token)
+        args.extend(str(item) for item in extra)
+        args.append("--json")
+        return self.run(*args, timeout=timeout)
+
+    def login(
+        self,
+        *,
+        token: str | None = None,
+        method: str = "code",
+        extra: Iterable[str] = (),
+        timeout: float = LINK_TIMEOUT,
+        expect_code: int = 0,
+        wait_code: bool = True,
+    ) -> CliResult:
+        """Ejecuta ``tgc login``, coge el código del stderr y simula ``/start``."""
+        args = ["login", "--method", method]
+        if token is not None:
+            args.append("--token")
+            args.append(token)
+        args.extend(str(item) for item in extra)
+        process = self.start(*args)
+        try:
+            if wait_code:
+                match = self.wait_for_code(process, timeout=timeout)
+                self.fake.send_text(f"/start {match.group(1)}")
+            result = process.wait(timeout=timeout)
+        except BaseException:
+            process.kill()
+            raise
+        assert result.code == expect_code, (
+            f"login: exit {result.code} != {expect_code}\n"
+            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        )
+        return result
+
+    def logout(
+        self,
+        *,
+        delete_all: bool = False,
+        extra: Iterable[str] = (),
+        timeout: float = CMD_TIMEOUT,
+    ) -> CliResult:
+        args = ["logout", "--yes"]
+        if delete_all:
+            args.append("--all")
+        args.extend(str(item) for item in extra)
+        args.append("--json")
+        return self.run(*args, timeout=timeout)
+
+    # -- almacenamiento v1.1 ------------------------------------------------
+    @property
+    def paths(self) -> Any:
+        from telegram_cli import config
+
+        try:
+            return config.Paths(self.home)
+        except TypeError:  # pragma: no cover - firma antigua
+            return config.Paths()
+
+    @property
+    def token_file(self) -> Path:
+        """``key.token`` (texto plano o blob AES-GCM)."""
+        return Path(getattr(self.paths, "token_file", self.home / "key.token"))
+
+    @property
+    def secrets_file(self) -> Path:
+        """``secrets.json`` (sesión, nunca contiene el token)."""
+        return Path(getattr(self.paths, "secrets_file", self.home / "secrets.json"))
+
+    @property
+    def legacy_link_file(self) -> Path:
+        return Path(getattr(self.paths, "legacy_link_file", self.home / "link.json"))
+
+    @property
+    def backups_dir(self) -> Path:
+        return Path(getattr(self.paths, "backups_dir", self.home / "backups"))
+
+    def token_raw(self) -> str | None:
+        """Contenido crudo de ``key.token`` (``None`` si no existe)."""
+        try:
+            return self.token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+
+    def token_plain(self) -> str | None:
+        """Token en claro (descifra ``key.token`` si es un blob)."""
+        raw = self.token_raw()
+        if raw is None:
+            return None
+        if raw.startswith("{"):
+            from telegram_cli import crypto
+
+            return crypto.decrypt_secret(self.paths, json.loads(raw))
+        return raw
+
+    def token_blob(self) -> dict[str, Any] | None:
+        raw = self.token_raw()
+        if raw and raw.startswith("{"):
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) else None
+        return None
+
+    def secrets_data(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.secrets_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def session_data(self) -> dict[str, Any] | None:
+        session = self.secrets_data().get("session")
+        return session if isinstance(session, dict) else None
+
+    def backup_dirs(self) -> list[Path]:
+        if not self.backups_dir.is_dir():
+            return []
+        return sorted(path for path in self.backups_dir.iterdir() if path.is_dir())
+
     # -- estado -------------------------------------------------------------
     def link_data(self) -> dict[str, Any]:
-        path = self.home / "link.json"
-        assert path.exists(), f"no existe {path}"
-        return json.loads(path.read_text(encoding="utf-8"))
+        """Vista compuesta de credenciales (key.token + secrets.json).
+
+        En v1.1 NUNCA se lee ``link.json`` (salvo en el test de migración, que
+        usa ``legacy_link_file``). Se mantienen las claves de conveniencia que
+        usan los E2E (``owner``, ``bot_username``...) para no duplicar lógica.
+        """
+        raw = self.token_raw()
+        secrets = self.secrets_data()
+        if raw is not None or secrets:
+            blob = self.token_blob()
+            session = secrets.get("session") if isinstance(secrets.get("session"), dict) else {}
+            bot = session.get("bot") if isinstance(session.get("bot"), dict) else {}
+            owner = session.get("owner")
+            logged_in_at = session.get("logged_in_at")
+            return {
+                "version": secrets.get("version", 1),
+                "api_base": secrets.get("api_base"),
+                "bot_id": bot.get("id"),
+                "bot_username": bot.get("username"),
+                "bot_name": bot.get("name"),
+                "owner": owner,
+                "method": session.get("method"),
+                "logged_in_at": logged_in_at,
+                # alias compatibles con los tests v1.0
+                "linked_at": logged_in_at,
+                "link_method": session.get("method"),
+                "token_enc": blob,
+                "token_encrypted": bool(blob),
+                "token_fingerprint": session.get("token_fingerprint"),
+                "token_present": raw is not None,
+                "session": session,
+                "secrets": secrets,
+            }
+        # Compat temporal: layout v1.0 mientras los módulos migran.
+        legacy = self.home / "link.json"
+        assert legacy.exists(), f"no hay credenciales en {self.home}"
+        return json.loads(legacy.read_text(encoding="utf-8"))
 
     def state_data(self) -> dict[str, Any]:
         path = self.home / "state.json"

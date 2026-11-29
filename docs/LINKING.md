@@ -1,283 +1,314 @@
-# LINKING — vinculación de `tgc` con Telegram
+# LINKING — autenticación en dos pasos y vinculación con Telegram (v1.1)
 
-> Ámbito: módulos `telegram_cli/qr.py`, `telegram_cli/linker.py` y
-> `telegram_cli/lanpair.py`. Contrato: [`docs/INTERFACES.md`](INTERFACES.md) §8-10.
-> El daemon y la Bot API no son de este documento; aquí solo se explica cómo el
-> CLI consigue un token y un **owner** (dueño del bot), de un solo uso.
+> Ámbito: `telegram_cli/linker.py`, `telegram_cli/qr.py`, `telegram_cli/lanpair.py` y
+> el almacenamiento de credenciales de `telegram_cli/config.py`.
+> Contrato: [`docs/INTERFACES.md`](INTERFACES.md) §1, §8-10, §12.
 
-## 1. Las cuatro vías
+`tgc` separa **el token del bot** (paso 1, `tgc set token`) de **la cuenta destino**
+(paso 2, `tgc login`). El bot envía los mensajes; el *owner* es el usuario de
+Telegram que los recibe y el único que puede interactuar con el daemon.
 
-Todas acaban igual: se guarda `link.json` con el **token cifrado** y el **owner**,
-y a partir de ahí el daemon puede arrancar. La diferencia es cómo llega el token
-y cómo se confirma el dueño.
-
-### 1.1 Por token (recomendado en el mismo equipo)
-
-```powershell
-# El CLI pide el token de forma oculta (getpass) si no se pasa por argumento.
-tgc link
-# o directamente:
-tgc link --method token --token "$env:TGC_BOT_TOKEN"
-# o leyendo el token del entorno, sin argumentos:
-$env:TGC_BOT_TOKEN = "123456:ABC..." ; tgc link
+```
+~/.tgc/                     (override: --home DIR > TGC_HOME > ~/.tgc)
+├── key.token               # PASO 1: token del bot (texto plano 0600 o blob AES-256-GCM)
+├── secrets.json            # PASO 2: sesión {owner, bot, api_base, pairing} SIN token
+├── backups/<ts>/           # copia de key.token+secrets.json antes de --force/logout
+├── settings.json  state.json  history.jsonl  key
+├── runtime/daemon.json  logs/daemon.log
+├── inbox/<fecha>/  pairing/
+└── link.json.migrated      # layout v1.0 migrado automáticamente
 ```
 
-1. `getMe` valida el token (si es inválido: `bad_token`, exit 7).
-2. Si ya había un bot vinculado y no se pasa `--force`: `already_linked`
-   (exit 9). Con `--force` se copia el `link.json` anterior a `link.bak`.
-3. El token se cifra con la clave local (`crypto.encrypt_secret`) y se guarda en
-   `link.json` (`token_enc`). **Nunca** se guarda en claro ni se imprime.
-4. Se genera un código de vinculación de 8 caracteres y se muestra el deep link
-   `https://t.me/<bot>?start=<CODIGO>` + QR ASCII (salvo `--method code`).
-5. El usuario abre el enlace/pulsa Start o envía `/start CODIGO` al bot desde su
-   cuenta. Solo se acepta en **chat privado**.
-6. Al recibirlo, se guarda el `owner` y el código se consume.
+## 1. Flujo de dos pasos
 
-### 1.2 Por código manual (terminales sin UTF-8 o sin QR)
+### Paso 1 — `tgc set token` (solo el bot)
 
 ```powershell
-tgc link --method code --token "123456:ABC..."
+# El token se pide de forma oculta si no se pasa; también vale TGC_BOT_TOKEN.
+tgc set token
+tgc set token "123456:ABC..." --api-base "https://api.telegram.org"
+tgc set token --encrypt          # AES-256-GCM con la clave local (~/.tgc/key, 0600)
+tgc set token --no-encrypt       # fuerza texto plano (por defecto)
+tgc set token --no-verify        # guarda sin llamar a getMe (offline/CI)
 ```
 
-Igual que la vía token, pero no dibuja el QR: imprime el deep link y la línea
-exacta `Código de vinculación: XXXXXXXX` para copiarla a mano.
+* Valida el token con `getMe` (salvo `--no-verify`), escribe `key.token` (0600) y
+  el `api_base` en `secrets.json`. **NO crea sesión**: no hay owner todavía.
+* Modo del token: **texto plano 0600 por defecto** (mismo modelo que
+  `~/.ssh`/`~/.aws/credentials`); `--encrypt` guarda un blob
+  `{"v":1,"alg":"aes-256-gcm","nonce":...,"data":...}`. `--encrypt`/`--no-encrypt`
+  fuerzan el modo; sin flag se conserva el actual.
+* Si no existe `cryptography`, `--encrypt` degrada a texto plano **avisando**.
+* Si ya había una sesión de **otro bot**, se conserva pero se emite un warning.
+* Salida JSON: `{ok, bot{id,username,name}, token_file, encrypted, fingerprint, warnings}`.
+  El token **nunca** se imprime.
 
-### 1.3 Por QR + página LAN (el token se pega desde el móvil)
+### Paso 2 — `tgc login` (la cuenta destino)
 
 ```powershell
-tgc link --method qr
+tgc login                          # método code (defecto): deep link + código + QR
+tgc login --method code --no-qr    # terminal sin UTF-8: código a mano
+tgc login --method qr              # QR del deep link
+tgc login --method lan --join --code ABCD2345      # recibir sesión de otro equipo
+tgc login --method lan --serve --yes               # publicar la sesión actual
+tgc login --force                  # re-loguear (backup en backups/<ts>/)
 ```
 
-1. El CLI levanta un servidor HTTP **efímero** en la LAN:
-   * ruta secreta de 256 bits: `http://<IP-LAN>:<puerto>/<secreto>`;
-   * puerto efímero, escucha en las interfaces locales y publica la IP LAN
-     detectada (así funciona igual con varias NIC/VPN);
-   * TTL de la página: **600 s**;
-   * acepta **un único POST**; después la página responde 410 y el servidor se
-     apaga.
-2. El usuario abre esa URL en el navegador del móvil (misma WiFi) y pega el
-   token del bot. La página **no recibe el token por la URL** y el token nunca
-   se escribe en logs.
-3. El propio CLI valida el token en ese POST con `getMe`. Si es inválido, la
-   página muestra el error y **no se consume** (se puede reintentar).
-4. Con el token validado, el CLI muestra el deep link + QR + código y espera al
-   owner igual que en la vía token.
+1. Toma el token de `--token`/`TGC_BOT_TOKEN` o de `key.token`; sin token →
+   `not_linked` (exit 4) con la pista `tgc set token`.
+2. Valida `getMe` y escribe `api_base` si se pasó `--api-base`.
+3. Si ya hay `session.owner` y no `--force` → `already_linked` (exit 9). Con
+   `--force` hace **backup en `backups/<ts>/`** (key.token + secrets.json) y
+   re-loguea.
+4. Genera un **código de un solo uso** de 8 caracteres y muestra deep link
+   `https://t.me/<bot>?start=<CODIGO>` + QR + `Código de vinculación: XXXXXXXX`.
+5. El usuario envía `/start CODIGO` al bot desde su cuenta (chat privado). Solo
+   entonces se escribe `secrets.json → session` con el `owner`, el `bot`, el
+   `method`, `logged_in_at`, `token_fingerprint` y `token_encrypted`.
+6. `key.token` **no se reescribe** salvo que se pase un token explícito distinto.
 
-La página es HTML+JS sin dependencias externas. Si el navegador está en un
-*contexto seguro* (HTTPS o `localhost`) cifra el token con AES-GCM de WebCrypto
-usando una clave efímera embebida; en HTTP sobre IP de LAN los navegadores
-**no exponen WebCrypto**, así que el POST va en claro dentro de la WiFi. Ver
-§4 (modelo de amenaza).
+`tgc login --method lan` delega en `Linker.link_lan` (ver §3.4): `serve` requiere
+sesión (publica token+owner) y `join` recibe y escribe key.token+secrets.json.
 
-### 1.4 LAN P2P (pasar el link de un equipo a otro)
-
-En el equipo que **ya está vinculado**:
+### Atajo compat: `tgc link`
 
 ```powershell
-tgc link lan --serve --yes            # --yes = aprobar automáticamente
-tgc link lan --serve --yes --code ABCD2345
+tgc link --token "123456:ABC..."     # = validate + set token + login
+tgc link                             # usa el token ya guardado en key.token
+tgc link --method code|qr|lan ...
+tgc link --force
 ```
 
-* Anuncia por UDP (puerto **45454**, override `TGC_LAN_PORT`) un beacon JSON cada
-  2 s, por broadcast y por `127.0.0.1` (tests en loopback).
-* Espera una conexión TCP, hace handshake **X25519 + HKDF-SHA256** y frames
-  **AES-GCM**; la clave se deriva con el **código de un solo uso** (`psk`), así
-  que sin el código no se puede descifrar ni falsificar nada.
-* Requiere **aprobación explícita** en el terminal del host (o `--yes`); el
-  código se muestra antes de esperar al otro equipo.
-* 3 intentos de código, timeouts de 5 s por frame. Sin `cryptography` el canal
-  LAN se rechaza (`LanPairError("crypto")`): **nunca** se transfiere en claro.
-* Tras transferir, el host **no debe** volver a arrancar su daemon: dos pollers
-  del mismo bot hacen que Telegram devuelva **409** (`tgc stop`).
+Mantiene los flags y el JSON de v1.0 (`logged_in`, `owner`, `deep_link`,
+`pairing_code`, `qr_ascii`, `url`, …), pero escribe en el layout v1.1.
+
+### Cerrar sesión
+
+```powershell
+tgc logout                 # para el daemon, backup y borra SOLO la sesión (owner)
+tgc logout --all           # ídem + borra key.token  (= tgc unlink)
+tgc unlink                 # compat: = logout --all
+tgc unlink --keep-token    # compat: = logout
+```
+
+`logout` es idempotente: sin sesión devuelve `{logged_out:false}` sin error.
+Siempre intenta backup previo en `backups/<ts>/` (global o por sesión).
+
+## 2. Qué se persiste y qué no
+
+| se guarda | dónde | notas |
+|---|---|---|
+| token del bot | `key.token` | **plano 0600** por defecto; blob AES-256-GCM con `--encrypt` |
+| clave local 32 B | `key` | 0600, solo si algo va cifrado |
+| sesión | `secrets.json → session` | `owner{user_id,chat_id,username,first_name}` + `bot{id,username,name}` + `method` + `logged_in_at` + `api_base` + `token_fingerprint` + `token_encrypted` |
+| pairing en curso | `secrets.json → pairing` | **solo** `code_hash` (sha256), `expires_at`, `attempts`, `method`, `consumed` |
+| backup | `backups/<UTC ts>/` | `key.token` + `secrets.json`, 0600 |
+| offset del `/start` | `state.json → update_offset` | el daemon no reprocesa la confirmación |
+| QR PNG efímero | `pairing/tgc-qr-*.png` | se limpia solo (>24 h) |
+
+**Nunca se persiste ni se loguea:** el token dentro de `secrets.json` (solo el
+fingerprint), el código de pairing en claro (solo el hash), el secreto de la
+página LAN, las claves X25519 efímeras ni el `psk` del canal LAN. Todo texto
+logueable pasa por `crypto.redact()`.
+
+## 3. Las cuatro vías de login
+
+Todas acaban igual: sesión escrita en `secrets.json` (owner + bot, sin token).
+Todas son de **un solo uso** y aceptan `/start CODE`, `/link CODE` o un mensaje
+que contenga el código, **solo en chat privado** y nunca de un bot.
+
+### 3.1 Código / deep link (por defecto)
+
+`tgc login` (o `tgc login --method code`). El código son 8 caracteres del
+alfabeto sin ambigüedad (`ABCDEFGHJKMNPQRSTUVWXYZ23456789`), TTL
+`settings.security.pairing_ttl` (600 s) y máximo
+`settings.security.pairing_max_attempts` intentos (5). Al agotarse o caducar, el
+pairing queda anulado. Un `/start` sin código no gasta intentos.
+
+### 3.2 QR del deep link
+
+`tgc login --method qr` (o `--no-qr` para no dibujarlo). El QR codifica el deep
+link; el código se muestra igualmente para copiarlo.
+
+### 3.3 Página LAN desde el móvil (`Linker.link_qr`, API)
+
+> Nota v1.1: el CLI de dos pasos ya no expone el flujo de la página LAN (el token
+> entra por `tgc set token`). `Linker.link_qr(...)` se mantiene por compatibilidad
+> e integraciones: captura el token desde el móvil, lo guarda en `key.token` y
+> hace login. `tgc link --method qr` muestra solo el QR del deep link.
+
+`Linker(paths).link_qr(api_base=None, force=False, timeout=None, on_pairing=...)`
+
+1. Levanta un servidor HTTP **efímero** en la LAN: ruta con **secreto de
+   256 bits**, puerto efímero, TTL **600 s**, **un único POST**, y se apaga al
+   usarse. La URL se entrega en el `on_pairing` provisional antes de esperar.
+2. El usuario abre esa URL en el móvil (misma WiFi) y pega el token; la página lo
+   valida con `getMe` en ese POST. Un token inválido **no consume** la página.
+3. Tras validarlo, guarda `key.token` + `api_base`, muestra el deep link + QR +
+   código y espera al owner como en §3.1.
+4. La página de éxito muestra el enlace al bot y el `/start CODIGO`.
+
+Es HTML+JS sin dependencias externas. En un *contexto seguro* (HTTPS/localhost)
+el navegador cifra el token con AES-GCM de WebCrypto; en HTTP sobre IP de LAN los
+navegadores **no exponen WebCrypto** y el POST va en claro dentro de la WiFi (ver
+§4).
+
+### 3.4 LAN P2P (`tgc login lan --serve|--join`)
+
+En el equipo que **ya tiene sesión**:
+
+```powershell
+tgc login lan --serve --yes            # --yes = aprobar automáticamente
+tgc login lan --serve --yes --code ABCD2345
+```
+
+* Beacon UDP cada 2 s (puerto **45454**, override `TGC_LAN_PORT`) por broadcast y
+  por `127.0.0.1` (tests).
+* TCP con handshake **X25519 + HKDF-SHA256** (salt = nonces, `info=tgc-lan-pair`,
+  `psk` = código de un solo uso) y frames **AES-GCM**. Sin `cryptography` el canal
+  se rechaza (`LanPairError("crypto")`): **nunca** se transfiere en claro.
+* Aprobación explícita en el terminal (o `--yes`), 3 intentos de código, timeouts
+  de 5 s. Tras transferir, el host **no debe** arrancar su daemon (409).
+* El `join` escribe token+sesión en el layout v1.1 y `tgc link lan join` (compat)
+  hace lo mismo.
 
 En el equipo nuevo:
 
 ```powershell
-tgc link lan --join --code ABCD2345
-# si el descubrimiento UDP no llega (firewall, VLANs):
-tgc link lan --join --code ABCD2345 --peer 192.168.1.42:51234
+tgc login lan --join --code ABCD2345
+tgc login lan --join --code ABCD2345 --peer 192.168.1.42:51234   # si UDP está bloqueado
 ```
-
-1. Descubre peers por UDP y elige (si hay varios y hay TTY, pregunta; si no,
-   hay que pasar `--peer IP:PUERTO`).
-2. Recibe `{token, api_base, owner, bot_username, bot_id}` cifrado, valida el
-   token con `getMe` y escribe su propio `link.json` cifrando el token con la
-   clave local de **este** equipo.
-3. Si este equipo ya tenía un bot vinculado: `already_linked` (usar
-   `tgc unlink` antes).
-
-## 2. Qué se persiste y qué no
-
-Bajo `TGC_HOME` (por defecto `~/.telegram-cli`, en Windows `%USERPROFILE%\.telegram-cli`):
-
-| se guarda | dónde | notas |
-|---|---|---|
-| token **cifrado** | `link.json → token_enc` | AES-256-GCM con la clave local; sin `cryptography` cae a base64 0600 con warning |
-| clave local 32 B | `key` | 0600, se crea al primer uso |
-| bot + owner | `link.json` | `bot_id`, `bot_username`, `bot_name`, `api_base`, `linked_at`, `link_method`, `owner{user_id, chat_id, username, first_name, ...}` |
-| pairing en curso | `link.json → pairing` | **solo** `code_hash` (sha256), `expires_at`, `attempts`, `method` |
-| backup de relink | `link.bak` | solo con `--force` |
-| offset del `/start` | `state.json → update_offset` | para que el daemon no reprocese la confirmación |
-| QR PNG efímero | `pairing/tgc-qr-*.png` | se limpia solo (>24 h) |
-
-**Nunca se persiste ni se loguea:** el token en claro, el código de vinculación en
-claro, el secreto de la página LAN, las claves X25519 efímeras ni el `psk` del
-canal LAN. Todo texto logueable pasa por `crypto.redact()`.
-
-## 3. Semántica de un solo uso
-
-* El código de vinculación son **8 caracteres** de un alfabeto sin ambigüedad
-  (`ABCDEFGHJKMNPQRSTUVWXYZ23456789`), generados con `secrets`.
-* En disco solo queda su **hash sha256**; la comparación es en tiempo constante
-  (`crypto.constant_time_eq(crypto.hash_code(candidato), code_hash)`).
-* TTL `settings.security.pairing_ttl` (600 s por defecto). Al caducar se borra
-  el `pairing` del `link.json`.
-* Máximo `settings.security.pairing_max_attempts` intentos (5 por defecto). Al
-  agotarse, el código queda anulado y la vinculación falla con `denied`.
-* Solo cuenta como intento un mensaje que contenga un token de 8 caracteres;
-  un `/start` suelto no gasta intentos.
-* Se acepta `/start CODE`, `/link CODE` o cualquier mensaje que contenga el
-  código, **solo en chat privado** y **nunca** de un bot.
-* Al éxito: el pairing se elimina del `link.json` (consumido), se guarda el
-  owner y se envía un mensaje de bienvenida (mejor esfuerzo).
-* `link_qr` consume además el **POST** de la página: la URL secreta sirve una
-  sola vez; el código de pairing también es de un solo uso.
-* `link_lan` consume el código del canal P2P y el host deja de aceptar
-  conexiones tras la transferencia.
 
 ## 4. Modelo de amenaza y límites
 
-**En reposo**
+**Token en reposo (cambio v1.1)**
 
-* El token se cifra con AES-256-GCM y una clave local de 32 B en `key` (0600 en
-  POSIX; en Windows, ACL del perfil de usuario). Quien lea `link.json` sin la
-  clave no obtiene el token.
-* Sin `cryptography` el token se guarda en base64 con permisos 0600 y se avisa
-  en el resultado; el QR y la vinculación siguen funcionando. Para cifrado real:
-  `pip install "telegram-cli[crypto]"`.
-* Los códigos de vinculación son de un solo uso, cortos TTL, hasheados y con
-  límite de intentos: no sirven para autenticarse *después* de vincular (el
-  daemon solo acepta al `owner`/`allowed_user_ids`).
-* Si se filtra `link.bak`, contiene el token cifrado con la misma clave local.
+* Por defecto `key.token` es **texto plano con permisos 0600**: protege contra
+  otros usuarios del sistema, no contra root/administrador ni contra un backup
+  del disco. **Recomendado `tgc set token --encrypt`**: AES-256-GCM con una clave
+  local de 32 B en `~/.tgc/key` (0600). `tgc doctor` avisa si está en claro.
+* Sin `cryptography`, `--encrypt` degrada a texto plano con un warning claro.
+* `secrets.json` **nunca** contiene el token: solo `token_fingerprint` y
+  `token_encrypted`; sirve para diagnóstico y para detectar desincronizaciones.
+* Los backups de `backups/<ts>/` heredan el modo del token (si estaba cifrado,
+  queda cifrado con la misma clave local).
 
-**Página HTTP LAN (`--method qr`)**
+**Códigos de pairing**
 
-* Asume **LAN de confianza**: no hay TLS. Mitigaciones: secreto de 256 bits en la
-  ruta (no adivinable), un único POST, TTL 600 s, `Cache-Control: no-store`,
-  `Referrer-Policy: no-referrer`, sin logs y apagado del servidor al usarla.
-* El token viaja en el cuerpo del POST. En un *contexto seguro* el navegador lo
-  cifra con AES-GCM (clave efímera de la página); en HTTP sobre IP de LAN el
-  navegador no ofrece WebCrypto y el POST va en claro: un sniffer en la misma
-  WiFi podría leerlo durante esa ventana. Por eso: no usarla en redes públicas/
-  compartidas, y en ese caso preferir el método token o `link lan` (cifrado).
-* La URL con el secreto no se escribe en logs; si se filtra la URL mientras la
-  página está viva, un atacante en la LAN podría intentar un POST (el servidor
-  solo acepta el primero; un token inválido no consume la página).
+* Un solo uso, TTL corto, solo se persiste el hash sha256, comparación en tiempo
+  constante y límite de intentos: no sirven para autenticarse después del login
+  (el daemon solo acepta al `owner`/`allowed_user_ids`).
+* Un pairing a medias no deja sesión: `secrets.json.session` sigue `null`.
 
-**Canal LAN P2P (`link lan`)**
+**Página HTTP LAN (`link --method qr`)**
 
-* Confidencialidad e integridad: X25519 + HKDF-SHA256 (`salt` = nonces, `info` =
-  `tgc-lan-pair`, `psk` = código) + AES-GCM con AAD. Sin `cryptography` se
-  rechaza: nunca hay fallback en claro.
-* Autenticidad del peer: huella (sha256 del `instance_id`) anunciada en el
-  beacon y repetida en el handshake; el cliente rechaza si no coincide. No es
-  una PKI: un atacante *activo* en la LAN podría suplantar el beacon, pero sin
-  el código de un solo uso no puede completar el canal ni descifrar el payload.
-* El host exige aprobación humana (o `--yes`) y transfiere el token cifrado;
-  después debe **detener su daemon** para no duplicar el polling.
-* Ambos equipos están en la misma WiFi: el descubrimiento por broadcast UDP es
-  visible para la LAN (solo anuncia nombre, puerto y huella; nunca el token).
+* Asume **LAN de confianza**: no hay TLS. Mitigaciones: secreto 256 bits en la
+  ruta, un único POST, TTL 600 s, `Cache-Control: no-store`,
+  `Referrer-Policy: no-referrer`, sin logs y apagado al usarse.
+* El token viaja en el cuerpo del POST; en HTTP sobre IP de LAN puede ir en claro
+  (WebCrypto no existe fuera de contexto seguro). No usarla en redes públicas;
+  en ese caso preferir `set token` local o `login lan` (cifrado extremo a extremo).
+* La URL con el secreto no se loguea; si se filtra mientras la página vive, un
+  atacante en la LAN podría intentar el primer POST (un token inválido no consume
+  la página).
+
+**Canal LAN P2P (`login lan`)**
+
+* Confidencialidad e integridad: X25519 + HKDF-SHA256 + AES-GCM con AAD; sin
+  `cryptography` se rechaza (cero fallback en claro).
+* Huella (sha256 del `instance_id`) en beacon y handshake; no es PKI: un atacante
+  activo puede suplantar un beacon, pero sin el código de un solo uso no puede
+  completar el canal ni descifrar la sesión/token.
+* Aprobación humana en el host; tras transferir debe pararse su daemon (409).
 
 **Un solo poller por bot**
 
-Telegram solo permite un `getUpdates` a la vez: si el daemon sigue corriendo
-durante la vinculación, `getUpdates` devuelve **409 Conflict**. El linker
-detiene el daemon si está vivo antes de su propio polling (`stop_daemon_if_running`)
-y traduce el 409 a `LinkError("conflict")`. Tras un `link lan --serve` el equipo
-origen recibe el aviso de no volver a arrancar el daemon (409).
+Telegram solo permite un `getUpdates` a la vez: si el daemon corre durante el
+login, `getUpdates` devuelve **409**. El linker detiene el daemon antes de su
+propio polling (`stop_daemon_if_running`) y traduce el 409 a
+`LinkError("conflict")`.
 
-## 5. Recuperación
+## 5. Migración desde v1.0 y recuperación
+
+**Migración automática** (idempotente, al primer comando):
+
+* Origen: `link.json` en el home actual, o `~/.telegram-cli/link.json` si
+  `TGC_LEGACY_HOME` está definido (o si el home no es explícito). Los tests con
+  `TGC_HOME` **nunca** leen el `~/.telegram-cli` real.
+* `token_enc` → `key.token` preservando el cifrado (AES se mantiene; `plain-b64`
+  pasa a texto plano); `owner/bot/api_base/pairing` → `secrets.json`.
+* El original se renombra a `link.json.migrated`. Si ya hay `key.token` o
+  `secrets.json`, no se toca nada.
+
+**Recuperación**
 
 ```powershell
-tgc status --json          # ¿hay link? ¿daemon?
-tgc doctor --json          # diagnóstico (token redactado)
-tgc unlink --keep-token --yes   # borra solo el owner, conserva el token
-tgc unlink --yes                # borra owner + token (+ para el daemon)
-tgc link --force --token "123456:ABC..."   # revincular desde cero (guarda link.bak)
+tgc status --json        # logged_in, session, token_present, token_encrypted, paths
+tgc doctor --json        # permisos/modo del token, sesión, home
+tgc set token --encrypt  # rotar token y cifrarlo (conserva la sesión; luego login)
+tgc login --force        # re-loguear (backup en backups/<ts>/)
+tgc logout --all         # borrar sesión y token (nuevo setup desde cero)
 ```
 
-* **Código caducado o fallido:** volver a ejecutar `tgc link` (genera código
-  nuevo). Un pairing a medias queda sin efecto: `link.json` conserva el token
-  cifrado pero sin owner y `is_linked` es falso.
-* **Token rotado en @BotFather:** `Linker.rotate_token(nuevo)` valida con `getMe`,
-  exige que sea el mismo bot y conserva el owner; a nivel CLI, el equivalente
-  operativo es `tgc link --force ...` (revincular completo). Tras rotar hay que
-  reiniciar el daemon (`tgc stop` + siguiente comando).
-* **Clave local perdida/cambiada:** el token guardado no se puede descifrar
-  (`not_linked` con hint); hay que revincular.
-* **`already_linked` al relinkar:** usar `--force` (guarda `link.bak`) o
-  `tgc unlink` primero.
+* **Código caducado/fallido:** repetir `tgc login` (código nuevo).
+* **`already_linked` al loguear:** `--force` (backup) o `tgc logout` primero.
+* **Token rotado en @BotFather:** `tgc set token` + `tgc login --force`; o
+  `Linker.rotate_token(nuevo)` (API, conserva owner si es el mismo bot).
+* **Clave local perdida/cambiada:** `key.token` cifrado no se puede descifrar
+  (`not_linked` con pista); repetir `tgc set token [--encrypt]` + `tgc login`.
 * **409 conflict:** `tgc stop` y reintentar.
-* **LAN: no aparece el peer:** misma WiFi, firewall permitiendo UDP 45454 y TCP
-  efímero, `TGC_LAN_PORT` igual en ambos, o `--peer IP:PUERTO`.
-* **LAN: `crypto`:** instalar el extra `cryptography` (sin él no se permite LAN).
+* **LAN sin peer:** misma WiFi, UDP 45454 libre, `TGC_LAN_PORT` igual, o `--peer`.
 
-Exit codes de vinculación (`protocol.EXIT_*`): `already_linked`/`conflict` → 9,
-`bad_token` → 7, `timeout` → 3, `denied` → 6, `lan` → 1, `not_linked` → 4.
+Exit codes (`protocol.EXIT_*`): `already_linked`/`conflict` → 9, `bad_token` → 7,
+`timeout` → 3, `denied` → 6, `not_linked` → 4, `lan` → 1.
 
 ## 6. QR: codificador propio y cómo se valida
 
 `telegram_cli/qr.py` implementa un codificador QR **puro Python** (sin `qrcode`
 ni `segno`): modo byte UTF-8, versiones 1-10, ECC L/M/Q/H, Reed-Solomon sobre
-GF(256) (polinomio 0x11D), BCH de format/version, finder/timing/alignment,
-módulo oscuro y las 8 máscaras con penalización ISO/IEC 18004. `render_ascii`
-usa medios bloques Unicode (`▀▄█`, 1 módulo × 2 filas) o ASCII puro (`##`/`  `,
-2 columnas por módulo); `pick_charset()` degrada a ASCII cuando la consola no
-puede representar los bloques (p. ej. cp1252 en Windows). `render_png` usa
-Pillow si está instalado; si falta lanza `QRError` con un mensaje que recuerda
-que el QR ASCII siempre funciona.
+GF(256) (0x11D), BCH de format/version, finder/timing/alignment, módulo oscuro y
+las 8 máscaras con penalización ISO/IEC 18004. `render_ascii` usa medios bloques
+Unicode (`▀▄█`, 1 módulo × 2 filas) o ASCII puro (`##`/`  `, 2 columnas por
+módulo); `pick_charset()` degrada a ASCII en consolas cp1252. `render_png` usa
+Pillow si está instalado; si falta lanza `QRError` claro y queda el QR ASCII.
 
-**Método de validación (independiente, en `.scratch/link/`):**
+**Método de validación independiente** (`.scratch/link/`, ignorado por git):
 
-1. **Decodificador propio** (`qrdecode.py`), escrito sin reutilizar el encoder:
-   tablas de bloques RS estáticas del estándar, GF(256) y BCH reimplementados,
-   lectura de format/version info por fuerza bruta, desenmascarado, lectura en
-   zigzag, desentrelazado, verificación de **síndromes RS = 0**, comprobación de
-   patrones estructurales (finder/separadores/timing/alignment/módulo oscuro),
-   bits de resto a cero y parseo de segmentos (numeric/alnum/byte/ECI).
-2. **Round-trip**: `encode → decode` con decenas de payloads (deep links, UTF-8
-   con emoji, textos de 1..271 bytes, saltos de línea) × ECL L/M/Q/H ×
-   versiones 1-10 × máscaras 0-7. **1707 round-trips OK**.
-3. **Contraste con matrices externas**: se descargaron 93 QR en SVG exacto de
-   goQR.me (matriz módulo a módulo, sin ambigüedad de píxeles) para payloads que
-   fuerzan cada versión 1-10 y cada ECL. El decodificador propio las decodifica
-   correctamente (texto, versión, ECL y máscara) y, para las 70 que usan **modo
-   byte puro**, la matriz generada por nuestro encoder es **idéntica módulo a
-   módulo** a la de referencia con la misma versión/ECL/máscara. Las 3 restantes
-   usan segmentación mixta (alfanumérico+byte) de la referencia: el payload
-   decodifica igual, pero la matriz no tiene por qué coincidir (el encoder
-   siempre usa un único segmento byte, que es el contrato).
-   Además las 22 versiones/ECL de frontera confirman las tablas de capacidad:
-   la versión mínima elegida por el encoder coincide con la de la referencia.
-4. **Negativos**: corromper un módulo de formato o de datos rompe la
-   decodificación (RS/síndromes) en ≥25/30 corrupciones aleatorias; texto que no
-   cabe, versión/ECL/máscara inválidas → `QRError`.
-5. **PNG**: `render_png` (Pillow) → decodificar el PNG con el decodificador
-   propio (detección de rejilla y escala) devuelve el mismo texto. También se
-   comprueba el fallback cuando `PIL` no está disponible.
-6. **Consola cp1252**: sin `PYTHONIOENCODING`, `pick_charset()` devuelve `ascii`
-   y la salida es ASCII puro (sin `UnicodeEncodeError`).
+1. **Decodificador propio** (`qrdecode.py`) sin reutilizar el encoder: tablas RS
+   estáticas del estándar, GF(256)/BCH reimplementados, lectura de format/version
+   por fuerza bruta, desenmascarado, lectura zigzag, desentrelazado, síndromes RS
+   = 0, patrones estructurales, bits de resto a cero y parseo de segmentos.
+2. **Round-trip** `encode → decode`: payloads variados (deep links, UTF-8 con
+   emoji, 1..271 bytes) × ECL L/M/Q/H × versiones 1-10 × máscaras 0-7.
+3. **Contraste externo**: 93 SVG exactos de goQR.me (matriz módulo a módulo) que
+   fuerzan cada versión 1-10 y cada ECL. El decoder propio los decodifica
+   correctamente y, para los 70 que usan **modo byte puro**, la matriz del encoder
+   es **idéntica módulo a módulo** a la referencia con la misma versión/ECL/máscara.
+   Las 22 fronteras de capacidad confirman las tablas (versión mínima elegida).
+4. **Negativos**: corrupción de módulos (formato/datos) rompe la decodificación;
+   textos que no caben y parámetros inválidos → `QRError`.
+5. **PNG**: `render_png` → decodificación del PNG (detección de rejilla/escala) →
+   mismo texto; también se prueba el fallback sin Pillow.
+6. **cp1252**: sin `PYTHONIOENCODING`, `pick_charset()` → `ascii` y salida ASCII
+   pura (sin `UnicodeEncodeError`).
 
-Resultado de la última ejecución (`python .scratch/link/validate_qr.py`):
-**1788 checks, 0 fallos** (60 estructurales, 1707 round-trips, 73 referencias
-externas, negativos y PNG). La suite del repo (`tests/test_qr.py`, con su propio
-decodificador independiente) también pasa en verde.
+Última ejecución: **1788 checks, 0 fallos** (60 estructurales, 1707 round-trips,
+73 referencias externas, negativos y PNG). La suite del repo (`tests/test_qr.py`,
+con su propio decodificador) también pasa.
 
-Para reproducir la validación (solo desarrollo, `.scratch/` está ignorado):
+La vinculación v1.1 se valida además con:
+`tests/test_e2e_link.py` (compat link), `tests/test_e2e_auth.py` (set/login/logout,
+migración) y el smoke propio `.scratch/link/test_auth_v11.py` (145 checks, 0 fallos:
+set token plano/cifrado, no-verify, warnings de otro bot, login code/force/backups,
+logout/--all, on_pairing que falla sin abortar, timeout/intentos/grupo, link_qr,
+link_lan serve/join, rotación y migración legacy).
+
+## 7. Reproducir la validación (solo desarrollo)
 
 ```powershell
 $env:PYTHONIOENCODING = 'utf-8'
-python .scratch/link/validate_qr.py      # encoder QR + referencias externas
-python .scratch/link/test_lanpair.py     # canal LAN en 127.0.0.1
-python .scratch/link/test_linker.py      # token/QR/LAN contra la Bot API falsa
+python .scratch/link/validate_qr.py        # encoder QR + referencias externas
+python .scratch/link/test_lanpair.py       # canal LAN en 127.0.0.1
+python .scratch/link/test_auth_v11.py      # set token / login / logout / LAN (fake API)
+python .scratch/link/probe_cli_v11.py      # CLI real: set token → login → logout
 ```

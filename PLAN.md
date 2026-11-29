@@ -1,4 +1,4 @@
-# Plan de desarrollo — `telegram-cli` (v1.0)
+# Plan de desarrollo — `telegram-cli` (v1.1)
 
 > **Qué es**: un CLI en Python (`tgc`) que convierte a un agente de IA en un bot de
 > Telegram capaz de hablar contigo de forma **segura, rápida y privada**: enviar
@@ -257,11 +257,31 @@ el repo; commit inicial en `master`.
 
 ## 10. Roadmap posterior
 
-- **v1.1**: Bot API local (2 GB), `progress` editable con barra en el mismo
+### v1.1 — Autenticación en dos pasos (implementada en esta entrega)
+
+Petición explícita del usuario: separar **el bot** de **la cuenta que recibe** y
+guardarlos en archivos distintos.
+
+- `tgc set token [--encrypt] [--api-base URL]` → escribe `~/.tgc/key.token`
+  (token del bot; texto plano 0600 por defecto, AES-256-GCM opcional). Valida con
+  `getMe` salvo `--no-verify`.
+- `tgc login [--method code|qr|lan] [--force]` → fija la **cuenta destino**
+  (owner) en `~/.tgc/secrets.json` (`session.owner` + `session.bot` +
+  `token_fingerprint`). Nunca guarda el token. Pairing one-time de 8 caracteres
+  con TTL 10 min e intentos limitados; `--force` guarda backup en `backups/<ts>/`.
+- `tgc logout [--all]` → borra la sesión (conservando el token); `--all` borra
+  también `key.token`.
+- `tgc link`/`unlink` quedan como atajos compatibles.
+- Home por defecto `~/.tgc`; migración automática del layout v1.0 (`link.json`)
+  conservando token cifrado/sesión y dejando `link.json.migrated`.
+- `status`/`doctor` exponen `logged_in`, `session`, `paths` y avisan si el token
+  está en claro.
+
+- **v1.2**: Bot API local (2 GB), `progress` editable con barra en el mismo
   mensaje, `tgc notify --progress-id`, plantillas personalizables por proyecto,
   `--quiet-hours`, comandos propios declarados por el agente (`tgc commands`).
-- **v1.2**: múltiples chats/owners autorizados, grupos con menciones, reenvío de
-  archivos grandes por trozos, cifrado E2E opcional de adjuntos.
+- **v1.3**: múltiples sesiones/owners autorizados, grupos con menciones, reenvío
+  de archivos grandes por trozos, cifrado E2E opcional de adjuntos.
 - **v2.0**: modo webhook (servidor público TLS), transporte multiplataforma P2P
   (sin depender de LAN), panel TUI, integración como *tool* MCP/nativa para
   frameworks de agentes.
@@ -273,27 +293,33 @@ el repo; commit inicial en `master`.
 _(Cerrado por el Lead con datos reales; evidencia completa en
 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).)_
 
-**Estado: v1.0 entregada y verificada en este entorno (Windows, Python 3.13).**
+**Estado: v1.1 entregada y verificada en este entorno (Windows, Python 3.13).**
 
 | Comprobación | Resultado |
 |---|---|
-| Suite completa (unitaria + E2E con Bot API falsa) | **330 tests, 0 fallos, 1 skip POSIX**, exit 0 |
-| Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7** (vinculación, notify, ask, menú, formulario, archivo, inbox) |
-| Vinculación por token/código | PASS (owner, token cifrado AES-256-GCM, un solo uso, exit 9 al repetir) |
-| Vinculación por QR + página LAN | PASS (GET/POST de un solo uso, deep link + QR, `/start`) |
-| Vinculación LAN p2p (serve/join) | PASS en loopback (X25519+HKDF+AES-GCM) |
+| Suite completa (unitaria + E2E con Bot API falsa) | **364 passed, 3 skipped (POSIX), 0 fallos**, exit 0 (367 recolectados) |
+| Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7**: autenticación en dos pasos → notify → ask → menú → formulario → archivo → inbox |
+| Autenticación en dos pasos (`set token` + `login`) | PASS: `key.token` 0600 (plano o `--encrypt` AES-GCM), `secrets.json` con owner/bot **sin token**, `--force` con backup, `logout`/`logout --all`, `login` ya logueado → exit 9, sin token → exit 4, token inválido → exit 7 |
+| Migración v1.0 → v1.1 | PASS: `link.json` → `key.token`+`secrets.json` + `link.json.migrated`, idempotente, cifrado preservado |
+| Vinculación por código/QR/LAN (ahora login) | PASS: código one-time, QR del deep link, LAN p2p serve/join loopback (X25519+AES-GCM) |
 | QR propio vs decodificador independiente + 73 referencias externas | 1788 comprobaciones, 0 fallos |
-| `--json` + exit codes + `capabilities` + `skill` | PASS |
-| Consola Windows cp1252 sin `PYTHONIOENCODING` | Sin crashes; QR cae a ASCII |
+| `--json` + exit codes + `capabilities` (28 comandos) + `skill` | PASS (`version` 1.1.0) |
+| Consola Windows cp1252 sin `PYTHONIOENCODING`; stdin DEVNULL sin TTY | Sin crashes; `set token` sin token → exit 2 en <1 s (bug de `getpass` corregido) |
+| Token en claro en los archivos del home | **No** con `--encrypt` (test explícito); por defecto plano 0600 y `doctor` avisa |
 | Prueba real contra `api.telegram.org` | Opcional (`scripts/e2e_live.py`); no ejecutada aquí por no haber token, sin red externa en la suite |
 
-Módulos: `protocol` (615), `config` (383), `crypto` (236), `api` (630),
-`history` (119), `transport` (1210), `daemon` (2212), `qr` (624),
-`lanpair` (646), `linker` (1474), `formats` (872), `menus` (1100), `cli` (3085):
-**≈ 13 300 líneas de producto** + 330 tests + **≈ 168 KB de documentación**.
-Sin dependencias obligatorias fuera de stdlib.
+Módulos: `protocol` (714), `config` (1069), `crypto` (278), `api` (688),
+`history` (137), `transport` (1341), `daemon` (2346), `qr` (728),
+`lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (4096),
+`errors` (143): **≈ 16 400 líneas de producto** + **367 tests** (≈ 8 500 líneas de
+suite y scripts) + **≈ 4 100 líneas de documentación**. Sin dependencias
+obligatorias fuera de stdlib.
 
-Riesgos residuales conocidos: página QR en HTTP de LAN (mitigada y documentada),
-descubrimiento LAN dependiente de UDP broadcast (fallback `--peer`), inbox
-síncrono en el hilo de polling, un único poller por bot (409), sin prueba real de
-Telegram en este entorno (hay script para hacerla con token propio).
+Riesgos residuales conocidos: token en claro por defecto (recomendado `--encrypt`;
+un backup de `key.token` copia el token tal cual), página LAN del método QR en
+HTTP (mitigada y documentada), descubrimiento LAN dependiente de UDP broadcast
+(fallback `--peer`), inbox síncrono en el hilo de polling, un único poller por bot
+(409), sin prueba real de Telegram en este entorno (hay script para hacerla con
+token propio). Bugs abiertos de baja severidad: carrera `denied`/`protocol` en
+lanpair y `menus` con spec de tipo inválido (documentados en el informe de
+pruebas).

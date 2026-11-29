@@ -4,20 +4,22 @@ description: >
   Convierte al agente en un bot de Telegram usando el CLI `tgc`: envía mensajes,
   archivos, fotos y vídeos; pregunta al usuario y ESPERA su respuesta; ejecuta
   menús encadenados y formularios; envía notificaciones de "tarea terminada";
-  lee los archivos que el usuario deja en el inbox; y vincula el bot una sola vez
-  por token, QR, LAN o código. Úsala cuando el usuario pida notificaciones o
-  avisos por Telegram, aprobar decisiones desde el móvil, preguntar antes de una
-  acción destructiva, enviar reportes/logs/diffs/adjuntos, pedir datos con menús
-  o formularios, o vincular un bot de Telegram. Triggers: telegram, bot, tgc,
-  notifícame, avísame, aviso al móvil, pregunta al usuario, espera respuesta,
-  menú de opciones, formulario, envía archivo/reporte/foto, inbox, bandeja de
-  entrada, vincular bot, BotFather, chat id, aprobación remota.
+  lee los archivos que el usuario deja en el inbox; y autentica en dos pasos
+  (token del bot en ~/.tgc/key.token → login de la cuenta destino en
+  ~/.tgc/secrets.json) por código, QR o LAN. Úsala cuando el usuario pida
+  notificaciones o avisos por Telegram, aprobar decisiones desde el móvil,
+  preguntar antes de una acción destructiva, enviar reportes/logs/diffs/adjuntos,
+  pedir datos con menús o formularios, configurar el token del bot o iniciar
+  sesión. Triggers: telegram, bot, tgc, set token, login, logout, notifícame,
+  avísame, aviso al móvil, pregunta al usuario, espera respuesta, menú de
+  opciones, formulario, envía archivo/reporte/foto, inbox, bandeja de entrada,
+  vincular bot, BotFather, chat id, aprobación remota.
 ---
 
 # telegram-cli (`tgc`) — canal humano para agentes
 
 `tgc` conecta al agente con **el móvil del usuario** por Telegram. El bot solo
-atiende al owner (el `user_id` vinculado): no es un bot público.
+atiende al owner (la cuenta que hizo `tgc login`): no es un bot público.
 
 **Regla de oro:** un agente siempre invoca `tgc` con `--json` y lee **stdout
 como un único objeto JSON**. Los mensajes humanos y el progreso van a stderr.
@@ -34,41 +36,73 @@ El resultado se decide por el **exit code** y por los campos `ok`/`status`.
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
 | Leer archivos que el usuario envía al bot | `tgc inbox list` / `tgc inbox get ID` |
-| Ver si el bot está vinculado/operativo | `tgc status --json` / `tgc doctor --json` |
-| Vincular el bot (una sola vez) | `tgc link` (lo hace el humano, no el agente) |
+| Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` |
+| Guardar el token del bot (paso 1) | `tgc set token` (lo hace el humano con TTY) |
+| Iniciar sesión / vincular la cuenta (paso 2) | `tgc login` (lo hace el humano con TTY) |
+| Cerrar sesión / borrar credenciales | `tgc logout` / `tgc logout --all` |
 
 No la uses para: chats públicos, grupos, webhooks remotos ni ejecutar shell desde
 Telegram (fuera de alcance del producto).
 
-## 2. Setup (una sola vez, lo hace el usuario)
+## 2. Autenticación en dos pasos (setup, lo hace el usuario)
 
-El usuario necesita un token de [@BotFather](https://t.me/BotFather). Después,
-**una** de estas vías (idealmente en una terminal con TTY):
+`tgc` separa las credenciales en **dos archivos** dentro de `~/.tgc` (o
+`TGC_HOME`/`--home`):
+
+| archivo | contenido | lo escribe |
+|---|---|---|
+| `key.token` | **token del bot** (texto plano 0600; blob AES-256-GCM si empieza por `{`) | `tgc set token` |
+| `secrets.json` | **sesión**: cuenta destino (owner), bot, api_base; **nunca el token** | `tgc login` |
+
+Pasos (idealmente en una terminal con TTY; el agente no debe pedir ni imprimir
+el token):
 
 ```bash
-tgc link                     # token oculto + deep link + código + QR ASCII
-tgc link --method code       # sin QR (terminales sin UTF-8)
-tgc link --method qr         # terminal headless: página LAN donde pegar el token
-tgc link lan --serve --yes   # publicar para transferir a otra máquina
-tgc link lan --join          # recibir la vinculación en esta máquina
+# 1) guardar el token del bot (oculto si no se pasa como argumento/env)
+tgc set token
+tgc set token --encrypt                  # token cifrado AES-256-GCM en key.token
+tgc set token --api-base http://127.0.0.1:8081   # Bot API local
+
+# 2) iniciar sesión: vincula TU cuenta de Telegram como owner
+tgc login                                # código de un solo uso + deep link + QR
+tgc login --method qr                    # QR del deep link
+tgc login lan --join --code ABCD2345     # recibir la sesión desde otro equipo
+tgc login lan --serve --yes              # publicar esta sesión para transferirla
 ```
 
-Mientras vincula, `tgc` imprime a **stderr** el enlace `t.me`, una línea
-exactamente con `Código de vinculación: ABCD2345` y el QR ASCII, y espera a que el
-usuario pulse *Start* o envíe `/start ABCD2345` al bot. Es de **un solo uso** y
-caduca (10 min por defecto). El agente no debe intentar adivinar ni reutilizar el
-código ni pedir el token por el chat.
+Durante `tgc login`, el CLI imprime a **stderr** el enlace `t.me`, la línea exacta
+`Código de vinculación: ABCD2345` y el QR ASCII, y espera a que el usuario pulse
+*Start* o envíe `/start ABCD2345` al bot. El código es de **un solo uso** y caduca
+(10 min por defecto).
+
+```bash
+# atajo compatible v1.0: set token (si hay --token/env) + login en un solo paso
+tgc link
+tgc link --method code --token 123456:ABC...
+```
+
+Cerrar sesión:
+
+```bash
+tgc logout          # cierra la sesión (borra secrets.json) y CONSERVA key.token
+tgc logout --all    # borra también key.token (equivale a `tgc unlink`)
+tgc unlink --yes            # = logout --all
+tgc unlink --keep-token     # = logout
+```
+
+**Lo que el agente NO debe hacer:** pedir el token por el chat, imprimirlo,
+pegarlo en logs ni ejecutar `set token`/`login` por el usuario (requieren TTY y
+decisión humana). Si falta autenticación, exit **4**: pide al usuario que ejecute
+`tgc set token` y `tgc login` (o `tgc link`).
 
 Verificación rápida:
 
 ```bash
 tgc version --json
-tgc status --json          # {"ok":true,"running":true,"linked":true,...}
-tgc doctor --json          # {"ok":true,"healthy":true,"checks":[...]}
+tgc status --json    # {"ok":true,"running":true,"linked":true,"logged_in":true,
+                     #  "session":{...},"paths":{"home","token_file","secrets_file"}}
+tgc doctor --json    # {"ok":true,"healthy":true,"checks":[token_file, session, token, ...]}
 ```
-
-Si `linked` es `false` o un comando sale con **4**, el bot aún no está vinculado:
-pide al usuario que ejecute `tgc link`. No es un fallo del agente.
 
 ## 3. Contrato JSON y exit codes
 
@@ -81,7 +115,7 @@ Con `--json` (o `TGC_JSON=1`) stdout contiene **solo** el JSON de resultado:
 En error:
 
 ```json
-{"ok": false, "error": {"code": "not_linked", "message": "No hay ninguna vinculacion. Ejecuta `tgc link`..."}}
+{"ok": false, "error": {"code": "not_linked", "message": "No hay token del bot guardado. Ejecuta `tgc set token` primero..."}}
 ```
 
 Códigos de salida estables (`EXIT_*`):
@@ -90,20 +124,34 @@ Códigos de salida estables (`EXIT_*`):
 |---|---|---|---|
 | 0 | — | OK (o `ask` respondida / menú completado) | leer el JSON |
 | 1 | `error` | error genérico | leer `error.message` |
-| 2 | `usage` | argumentos inválidos | corregir la invocación (`tgc <cmd> --help`) |
-| 3 | `timeout` | sin respuesta o **cancelado por el usuario** | mirar `status` (`timeout` vs `cancelled`); no reintentar en bucle |
-| 4 | `not_linked` | bot sin vincular | pedir `tgc link` al usuario |
+| 2 | `usage` | argumentos inválidos (p. ej. `set token` sin token y sin TTY) | corregir la invocación (`tgc <cmd> --help`) |
+| 3 | `timeout` | sin respuesta o **cancelado por el usuario** | mirar `status`; no reintentar en bucle |
+| 4 | `not_linked` | sin token / sin sesión (falta `set token` o `login`) | pedir al usuario el paso que falte |
 | 5 | `daemon` | daemon no disponible / IPC | `tgc serve` o quitar `--no-daemon` |
 | 6 | `denied` | seguridad: no es el owner / LAN sin aprobar | no insistir; pedir al owner |
-| 7 | `telegram` | error de la Bot API (token revocado, chat bloqueado) | avisar; revisar `tgc doctor` |
-| 8 | `qr` | QR no representable | usar `--method code` |
-| 9 | `conflict` | ya vinculado / conflicto | usar `--force` solo si el usuario lo pide |
+| 7 | `telegram` | error de la Bot API (token revocado, chat bloqueado) | `tgc doctor`; el usuario revisa el token |
+| 8 | `qr` | QR no representable | usar `--method code` / `--no-qr` |
+| 9 | `conflict` | ya hay sesión iniciada / conflicto | `--force` solo si el usuario lo pide |
 | 130 | `interrupted` | Ctrl+C | operación interrumpida |
 
+Resultado de la autenticación (JSON):
+
+```json
+{"ok": true, "logged_in": true, "method": "code", "bot_username": "mi_bot",
+ "owner": {"user_id": 42, "chat_id": 42, "username": "yo", "first_name": "Yo"},
+ "token_file": "C:\\Users\\yo\\.tgc\\key.token",
+ "secrets_file": "C:\\Users\\yo\\.tgc\\secrets.json",
+ "deep_link": "https://t.me/mi_bot?start=ABCD2345",
+ "pairing_code": "ABCD2345", "qr_ascii": "██...", "url": null, "warnings": []}
+```
+
+`tgc set token --json` devuelve
+`{"ok":true,"bot":{"id","username","name"},"token_file":...,"encrypted":bool,"fingerprint":"sha256:...","warnings":[]}`
+(el token **nunca** aparece: solo el fingerprint).
+
 Reglas de parseo: **stdout es JSON puro**; nunca mezcles stdout y stderr. Si
-`ok` es `false`, lee `error.code` antes que el mensaje (el mensaje es para
-humanos). `ask`/`wait` con `status` `timeout` o `cancelled` salen con **3** pero
-el JSON es válido y lo distingue.
+`ok` es `false`, lee `error.code` antes que el mensaje. `ask`/`wait` con `status`
+`timeout` o `cancelled` salen con **3** pero el JSON es válido y lo distingue.
 
 ## 4. Recetas copy-paste
 
@@ -127,7 +175,8 @@ tgc notify progress "Desplegando 3/5" --duration 45 --json
 
 Tipos: `done`, `error`, `info`, `progress`. `--details K=V` es repetible;
 `--duration` va en segundos (se muestra en formato humano); `--file` adjunta un
-archivo con el texto como pie.
+archivo con el texto como pie. Títulos por defecto: «Tarea completada», «Error»,
+«Información», «En progreso».
 
 ### 4.2 Preguntar y esperar respuesta (bloqueante)
 
@@ -202,7 +251,7 @@ tgc menu --file deploy.json --start main --timeout 900 --json
 
 ```json
 {"ok": true, "status": "completed", "menu": "deploy",
- "path": ["main", "confirm", "done"], "answers": {"main": "prod"},
+ "path": ["main", "confirm", "done"], "answers": {"main": "prod", "confirm": "si"},
  "final_node": "done", "elapsed": 21.0}
 ```
 
@@ -265,21 +314,21 @@ tgc send "Log del fallo" --document error.log --reply-to 42 --json
 
 ```bash
 tgc inbox list --limit 20 --json
-# -> {"ok":true,"items":[{"id":"20260101-3f2a1b","file_name":"datos.xlsx",
-#     "kind":"document","file_size":18432,"local_path":"C:\\...\\inbox\\...", ...}],"count":1}
+# -> {"ok":true,"items":[{"id":"20260101-3f2a1b","name":"datos.xlsx",
+#     "kind":"document","size":18432,"path":"C:\\...\\inbox\\...", ...}],"count":1}
 
 tgc inbox get 20260101-3f2a1b --json
 # -> {"ok":true,"item":{...}}
 ```
 
 El daemon descarga automáticamente los archivos entrantes del owner a
-`<home>/inbox/<fecha>/` y los indexa. Usa `item.local_path` para leerlos.
+`<home>/inbox/<fecha>/` y los indexa. Usa `item.path` para leerlos.
 
 ### 4.8 Historial y diagnóstico
 
 ```bash
 tgc history --limit 20 --json                      # historial redactado (sin token)
-tgc status --json                                  # daemon + vinculación
+tgc status --json                                  # daemon + autenticación
 tgc doctor --json                                  # {"healthy":true|false,"checks":[...]}
 tgc logs --lines 100                               # log del daemon (a stdout)
 tgc serve                                          # arranca el daemon (idempotente)
@@ -298,8 +347,8 @@ tgc stop                                           # lo para
 5. **Una pregunta = una decisión.** No encadenes 5 `ask` seguidos: usa `menu` o
    `form`.
 6. **Silencio cuando corresponda:** `--silent` para envíos de baja prioridad.
-7. **Nunca vincules desde el agente** ni pidas el token por el chat: es un paso
-   humano (`tgc link`). Si falta vinculación, exit 4.
+7. **Autenticación = paso humano.** El agente no ejecuta `set token`/`login`
+   (requieren TTY y el token) ni pide el token por el chat; si falta, exit 4.
 8. **Reutiliza el daemon:** no lances `tgc serve` si ya está en marcha (`status`
    dice `running:true`); los comandos lo auto-arrancan salvo `--no-daemon`.
 9. **No dejes daemons colgando en tests:** usa `--no-daemon` o `tgc stop` al
@@ -309,19 +358,18 @@ tgc stop                                           # lo para
 
 ## 6. Seguridad
 
+- **Dos archivos separados:** `key.token` guarda solo el token del bot (texto
+  plano 0600 por defecto, ampliable a AES-256-GCM con `tgc set token --encrypt`);
+  `secrets.json` guarda solo la sesión (owner/bot/api_base) y **nunca el token**.
 - **Solo el owner** de Telegram puede interactuar; el resto de usuarios/grupos se
   ignora (salvo `security.allowed_user_ids` / `allow_groups`).
-- **Nunca imprimas ni pegues el token.** `tgc` nunca lo escribe en stdout, JSON,
-  logs, historial ni excepciones; `doctor` solo muestra una versión redactada.
-  Para automatizar el link usa la variable de entorno `TGC_BOT_TOKEN`, no la
-  línea de comandos (queda en el historial del shell).
-- El token se guarda cifrado (AES-256-GCM con `cryptography`; fallback base64
-  con permisos 0600 y aviso) en `<home>/link.json`. El daemon escucha solo en
-  `127.0.0.1` con secreto; los códigos de vinculación son de un solo uso,
-  hasheados, con TTL e intentos limitados.
-- En una máquina compartida: `tgc unlink --yes` al terminar (o
-  `--keep-token` para conservar solo el token). Revoca el bot con @BotFather si
-  sospechas compromiso.
+- **Nunca imprimas ni pegues el token.** `tgc` solo muestra el fingerprint
+  (`sha256:...`); `doctor` lo muestra redactado. Para automatizar `set token` usa
+  `TGC_BOT_TOKEN` (no `--token`, que queda en el historial del shell).
+- El daemon escucha solo en `127.0.0.1` con secreto; los códigos de vinculación
+  son de un solo uso, hasheados, con TTL e intentos limitados.
+- En una máquina compartida: `tgc logout --all --yes` al terminar (borra sesión y
+  token). Revoca el bot con @BotFather si sospechas compromiso.
 - No envíes secretos por Telegram; el canal es el chat contigo, pero el teléfono
   puede perderse.
 
@@ -329,15 +377,17 @@ tgc stop                                           # lo para
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
-| exit 4, `error.code=not_linked` | bot sin vincular | el usuario ejecuta `tgc link` (una vez) |
+| exit 4, `error.code=not_linked` | falta token (`set token`) o sesión (`login`) | pedir al usuario el paso que falte (`tgc set token` / `tgc login`); `tgc status` dice cuál |
 | exit 5, `error.code=daemon` | daemon caído o `--no-daemon` | `tgc serve`; quita `--no-daemon`; revisa `tgc logs` |
 | exit 3, `status=timeout` | el usuario no respondió a tiempo | informar; subir `--timeout`; no reintentar en bucle |
 | exit 3, `status=cancelled` | el usuario canceló | no insistir; preguntar luego o usar un default |
-| exit 7, `error.code=telegram` | token revocado, bot bloqueado, mensaje inválido | `tgc doctor --json`; el usuario revisa @BotFather / desbloquea el bot |
-| exit 9, `error.code=conflict` / `already_linked` | ya hay owner vinculado | `--force` solo si el usuario lo pide (guarda `link.bak`) |
-| exit 6, `error.code=denied` | no es el owner / LAN sin aprobación | pedir al owner; `tgc link lan --serve --yes` en el host |
-| exit 8, `error.code=qr` | terminal no representa el QR | `tgc link --method code` |
-| exit 2, `error.code=usage` | flags/posicionales mal | `tgc <comando> --help`; revisa esta skill |
+| exit 7, `error.code=telegram` / `bad_token` | token revocado o inválido, bot bloqueado | el usuario revisa @BotFather y repite `tgc set token`; `tgc doctor --json` |
+| exit 9, `error.code=already_linked` | ya hay sesión iniciada | `tgc logout` y `tgc login`, o `login --force` si el usuario lo pide |
+| exit 6, `error.code=denied` | no es el owner / LAN sin aprobación | pedir al owner; `tgc login lan --serve --yes` en el host |
+| exit 8, `error.code=qr` | terminal no representa el QR | `tgc login --method code --no-qr` |
+| exit 2, `error.code=usage` | flags/posicionales mal, o `set token` sin token y sin TTY | `tgc <comando> --help`; usa `--token`/`TGC_BOT_TOKEN` |
+| `doctor` avisa `token_file` en texto plano | token sin cifrar | `tgc set token --encrypt` |
+| `doctor` dice `session` sin token o sin sesión | falta un paso de la autenticación | `tgc set token` y/o `tgc login` |
 | JSON inválido en stdout | se mezcló salida humana | usa `--json` y lee solo stdout; stderr es para humanos |
 | `config` no cambia nada | clave desconocida | `tgc config show --json` y usa claves punteadas existentes |
 | spec de menú/form inválido | JSON/YAML mal formado o `--start` inexistente | validar con `--inline` o revisar `nodes`/`questions` |
@@ -348,6 +398,7 @@ Para descubrir la superficie completa de forma machine-readable:
 tgc capabilities --json
 ```
 
-Devuelve comandos, argumentos, ejemplos, esquemas de salida y exit codes. Si algo
+Devuelve comandos (28, incluye `set` con sus subcomandos `token`/`api-base`,
+`login` y `logout`), argumentos, ejemplos, esquemas de salida y exit codes. Si algo
 no coincide con esta skill, **manda `tgc capabilities --json`** (es la fuente real
 del parser).

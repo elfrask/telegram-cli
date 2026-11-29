@@ -13,13 +13,16 @@ hablar contigo desde Telegram:
 - 📋 **Formularios** de varias preguntas con opciones, validación y resumen
   (`tgc form --file briefing.yaml`).
 - 📥 **Recibir tus archivos** en un inbox local (`tgc inbox`).
-- 🔗 **Vinculación de un solo uso** por **token**, **QR**, **LAN/p2p en WiFi** o
-  **código manual**, con el token cifrado en disco.
+- 🔐 **Autenticación en dos pasos** de un solo uso: `tgc set token` guarda el bot
+  en `~/.tgc/key.token` y `tgc login` fija **la cuenta a la que llegarán los
+  mensajes** en `~/.tgc/secrets.json` (por token, QR, LAN/p2p en WiFi o código).
 
 Sin dependencias obligatorias (solo Python ≥ 3.10 y stdlib), sin abrir puertos,
 sin servidores propios: la Bot API de Telegram hace de puente con tu móvil.
 
 ```bash
+tgc set token 123456:ABC...           # bot de @BotFather → ~/.tgc/key.token
+tgc login                             # te vincula como cuenta destino (una vez)
 tgc notify done "Migración completada" --details filas=1240 --duration 312
 tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
@@ -45,72 +48,78 @@ pip install -e ".[full]"     # cryptography (cifrado), Pillow (QR PNG), PyYAML, 
 
 | Extra | Para qué | Sin él |
 |---|---|---|
-| `cryptography` | token cifrado AES-256-GCM y canal LAN cifrado | token en base64 con permisos 0600 (avisa) y LAN deshabilitada |
+| `cryptography` | cifrar el token en reposo y el canal LAN | token en `key.token` en claro con permisos 0600 (avisa) y LAN deshabilitada |
 | `Pillow` | QR en PNG (`pairing/qr.png`) | QR ASCII en terminal (siempre funciona) |
 | `PyYAML` | specs `.yaml` de menús/formularios | usar `.json` |
 | `rich` | colores y tablas | salida ANSI simple |
 
 ---
 
-## Vinculación (una sola vez)
+## Autenticación (en dos pasos, una sola vez)
 
-Necesitas un bot de Telegram: habla con [@BotFather](https://t.me/BotFather),
-`/newbot`, y copia el token. Después elige **una** vía:
+`tgc` separa **el bot que envía** del **usuario que recibe**. Son dos archivos
+distintos bajo `~/.tgc/` (configurable con `TGC_HOME`):
 
-### 1) Token (terminal normal)
+| Archivo | Qué guarda | Comando |
+|---|---|---|
+| `~/.tgc/key.token` | **token del bot** (texto plano 0600; opcionalmente cifrado) | `tgc set token` |
+| `~/.tgc/secrets.json` | **sesión**: a qué cuenta/usuario llegan los mensajes (owner), bot, método y fecha | `tgc login` |
 
-```bash
-tgc link                      # pide el token sin mostrarlo
-```
+`secrets.json` **nunca** contiene el token: solo sus metadatos (fingerprint).
 
-Valida el token, te muestra un **QR con el deep link**, lo abres en el móvil y
-pulsas *Start*. Ese chat queda vinculado como único dueño (owner). Para siempre:
-`~/.telegram-cli/link.json` guarda el token cifrado y el owner.
+### Paso 1 — el bot
 
-### 2) QR (terminal headless, sin pegar el token)
-
-```bash
-tgc link --method qr
-```
-
-El CLI sirve una página de **un solo uso en tu WiFi** y pinta un QR. Lo escaneas
-con el móvil, pegas el token en la página (se transfiere a tu máquina), y luego
-escaneas el deep link para confirmar el owner. Solo LAN, solo una vez, caduca en
-10 minutos.
-
-![QR de ejemplo generado por el encoder propio](docs/qr-demo.png)
-
-> El QR lo genera `telegram_cli/qr.py` en Python puro (sin dependencias): se puede
-> validar con cualquier móvil. La imagen de ejemplo es
-> `https://t.me/tu_bot?start=DEMO2345`.
-
-### 3) LAN / p2p en WiFi (ya tienes el bot vinculado en otra máquina)
+Habla con [@BotFather](https://t.me/BotFather), `/newbot`, y copia el token:
 
 ```bash
-# En la máquina que YA tiene el bot vinculado:
-tgc link lan --serve           # muestra un código de un solo uso y espera
-
-# En el agente/máquina nueva, misma WiFi:
-tgc link lan --join            # descubre el host y pide el código
+tgc set token                      # pide el token de forma oculta (getpass)
+tgc set token 123456:ABC...        # o pásalo directamente
+TGC_BOT_TOKEN=123456:ABC tgc set token   # o por entorno (CI/agentes)
 ```
 
-La transferencia va cifrada con **X25519 + HKDF-SHA256 + AES-GCM** (el código
-hace de PSK) y requiere tu aprobación en la máquina origen. Al terminar, la
-instancia origen suelta el bot (un bot = un solo poller, por diseño).
-
-### 4) Código manual (sin QR, SSH raro)
+Se valida con `getMe` y se guarda en `~/.tgc/key.token` (0600). Si quieres
+cifrarlo en reposo con AES-256-GCM (requiere `cryptography`):
 
 ```bash
-tgc link --method code        # imprime un código de 8 caracteres
+tgc set token --encrypt            # guarda un blob cifrado y avisa al resto del CLI
 ```
 
-Escríbelo en el chat del bot (`/start CODIGO`). Caduca en 10 minutos, 5 intentos,
-un solo uso.
+### Paso 2 — la cuenta destino (`tgc login`)
 
-> **Un solo uso de verdad**: un segundo `tgc link` sin `--force` falla con exit 9.
-> `tgc unlink` borra la vinculación; para rotar el token de @BotFather re-vincula
-> con `tgc link --token NUEVO --force` (guarda `link.bak` y conserva el flujo de
-> confirmación del owner).
+```bash
+tgc login                          # deep link + QR + código; pulsa Start en el móvil
+```
+
+El CLI muestra un QR y un **código de un solo uso** (`Código de vinculación:
+ABCD2345`), abre el chat del bot y espera a que envíes `/start ABCD2345` desde
+**tu** cuenta. Esa cuenta queda guardada como `session.owner` en `secrets.json`:
+es la única que puede interactuar con el agente y la que recibe todo. Caduca en
+10 minutos, admite 5 intentos y **no se reutiliza**.
+
+Vías alternativas de login:
+
+```bash
+tgc login --method code      # solo código en texto (terminales sin UTF-8)
+tgc login --method qr        # QR + URL del deep link (sin teclear nada)
+tgc login --method lan       # transferir la sesión desde otro equipo ya logueado
+tgc login lan --serve        # (en la máquina origen) publica la sesión con un código
+tgc login lan --join         # (en la máquina nueva) recibe token+sesión cifrados
+```
+
+> **Un solo uso de verdad**: un segundo `tgc login` sin `--force` falla con exit 9.
+> `--force` guarda una copia en `~/.tgc/backups/<fecha>/` y vuelve a empezar.
+> `tgc logout` borra la sesión pero **conserva** el token; `tgc logout --all`
+> borra también `key.token`.
+>
+> **Atajo compatible**: `tgc link` = `set token` + `login` en un solo paso (útil
+> para automatizar); `tgc link --token …` y `tgc unlink` siguen disponibles.
+
+### Migración desde v1.0
+
+Si ya tenías `~/.telegram-cli/link.json` (o un `link.json` dentro de un
+`TGC_HOME`), la primera orden de `tgc` lo migra automáticamente a
+`key.token` + `secrets.json`, preservando el cifrado y la sesión, y deja el
+original como `link.json.migrated`. No hace falta hacer nada.
 
 ---
 
@@ -121,8 +130,11 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 
 | Comando | Qué hace |
 |---|---|
-| `tgc link [--method token\|qr\|lan\|code]` | Vincula el bot (una vez) |
-| `tgc unlink`, `tgc status`, `tgc doctor` | Estado, desvinculación, diagnóstico |
+| `tgc set token [--encrypt]` | Guarda el token del bot en `key.token` |
+| `tgc login [--method code\|qr\|lan]` | Vincula la cuenta destino en `secrets.json` |
+| `tgc logout [--all]` | Borra la sesión (conservando el token salvo `--all`) |
+| `tgc link` | Atajo: set token + login en un paso |
+| `tgc status`, `tgc doctor` | Estado y diagnóstico (sesión, archivos, permisos) |
 | `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |
 | `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos |
 | `tgc ask TEXTO [--option …] [--free-text]` | Pregunta y **espera** la respuesta |
@@ -168,8 +180,8 @@ nodes:
     next: {deploy: confirm, status: info}
   confirm:
     text: "¿Seguro, a *producción*?"
-    options: [{label: "✅ Sí", value: yes}, {label: "↩️ Volver", value: no}]
-    next: {yes: done, no: main}
+    options: [{label: "✅ Sí", value: "yes"}, {label: "↩️ Volver", value: "no"}]
+    next: {"yes": done, "no": main}
   info:   {text: "Todo en verde.", terminal: true}
   done:   {text: "✅ Lanzado. Te aviso al acabar.", terminal: true}
 ```
@@ -217,17 +229,19 @@ JSON y los exit codes. `tgc capabilities --json` da el catálogo completo en
 tiempo de ejecución.
 
 Contrato de salida estable: un objeto JSON por comando, exit codes fijos
-(`0` ok, `2` uso, `3` timeout, `4` sin vincular, `5` daemon, `6` seguridad,
+(`0` ok, `2` uso, `3` timeout, `4` sin sesión/token, `5` daemon, `6` seguridad,
 `7` Bot API, `9` conflicto). El token nunca aparece en salidas ni logs.
 
 ---
 
 ## Seguridad y privacidad
 
-- **Solo tú**: el bot atiende únicamente al `user_id` del owner (chat privado;
+- **Solo tú**: el bot atiende únicamente al `user_id` de la sesión (chat privado;
   grupos desactivados por defecto).
-- **Token cifrado** en reposo (AES-256-GCM con clave local 0600) y **redactado**
-  en logs, historial y errores.
+- **Token en `key.token`** con permisos 0600; por defecto en claro (como
+  `~/.ssh`/`~/.aws`) y opcionalmente **cifrado AES-256-GCM** con
+  `tgc set token --encrypt`. `tgc doctor` avisa si está en claro.
+- **`secrets.json` no contiene el token**, solo la sesión y su fingerprint.
 - **Daemon solo en loopback**, autenticado con secreto de 32 bytes.
 - **Códigos de vinculación** hasheados, TTL 10 min, 5 intentos, un solo uso.
 - **LAN cifrada** (X25519 + HKDF + AES-GCM) y con aprobación explícita.
@@ -248,8 +262,8 @@ agente ──tgc subcomando──► IPC local ──► DAEMON (único poller) 
 Un daemon mantiene una sola conexión `getUpdates` (Telegram solo permite una por
 bot) y expone primitivas por IPC local; los comandos son clientes efímeros y
 concurrentes, así que un `ask` puede esperar mientras el agente sigue enviando
-mensajes. Estado en `~/.telegram-cli/` (`TGC_HOME`): `link.json`,
-`settings.json`, `state.json`, `history.jsonl`, `inbox/`, `logs/`.
+mensajes. Estado en `~/.tgc/` (`TGC_HOME`): `key.token`, `secrets.json`,
+`settings.json`, `state.json`, `history.jsonl`, `inbox/`, `logs/`, `backups/`.
 
 ---
 
@@ -257,14 +271,14 @@ mensajes. Estado en `~/.telegram-cli/` (`TGC_HOME`): `link.json`,
 
 ```bash
 python -m pytest -q                 # suite completa contra una Bot API falsa (sin red)
-python scripts/demo_offline.py      # demo reproducible: link → notify → ask → menú → form
+python scripts/demo_offline.py      # demo reproducible: set token → login → notify → ask → menú → form
 TGC_BOT_TOKEN=123:ABC python scripts/e2e_live.py   # prueba real opcional con tu móvil
 ```
 
-La suite integra CLI + daemon + Bot API falsa en localhost: vinculación one-time,
-seguridad de owner, envíos, archivos, preguntas (callback, texto, timeout),
-menús, formularios, inbox y reinicios. Evidencia en
-[`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
+La suite integra CLI + daemon + Bot API falsa en localhost: autenticación en dos
+pasos y migración, vinculación one-time, seguridad de owner, envíos, archivos,
+preguntas (callback, texto, timeout), menús, formularios, inbox y reinicios.
+Evidencia en [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
 
 ---
 
@@ -272,7 +286,7 @@ menús, formularios, inbox y reinicios. Evidencia en
 
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos.
-- [`docs/LINKING.md`](docs/LINKING.md) — las 4 vías de vinculación y su modelo de amenaza.
+- [`docs/LINKING.md`](docs/LINKING.md) — autenticación, archivos y modelo de amenaza.
 - [`docs/INTERACTION.md`](docs/INTERACTION.md) — esquema de menús y formularios.
 - [`docs/USAGE.md`](docs/USAGE.md) — guía de uso por casos.
 - [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — pruebas y resultados.

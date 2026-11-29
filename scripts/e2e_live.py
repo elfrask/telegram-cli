@@ -16,8 +16,10 @@ Uso:
     python scripts/e2e_live.py
     python scripts/e2e_live.py --home .scratch/live --timeout 120
 
-Pasos: getMe -> tgc link (te muestra deep link/QR/código) -> tgc send ->
-tgc ask (te pide pulsar un botón, con timeout) -> tgc notify done -> tgc stop.
+Pasos: `tgc set token` (guarda el bot en ~/.tgc/key.token) -> `tgc login`
+(te muestra deep link/QR/código para fijar la cuenta destino en secrets.json) ->
+`tgc send` -> `tgc ask` (te pide pulsar un botón, con timeout) -> status/doctor ->
+`tgc notify done` -> `tgc stop`.
 
 Si algo falla, el script imprime el comando exacto y su salida para diagnosticar.
 """
@@ -93,25 +95,26 @@ def main(argv: list[str] | None = None) -> int:
     print(f"TGC_HOME: {home}")
     failures: list[str] = []
 
-    # 1) getMe (valida el token sin vincular)
-    _banner("1/5 · Validar el token (getMe)")
-    proc = _cli(env, "version")
-    print(f"tgc version -> {proc.returncode}")
-    proc = _cli(env, "doctor")
-    doctor = _json(proc)
-    checks = doctor.get("checks") or []
-    for check in checks:
-        if check.get("name") in {"token", "link", "api_base", "daemon"}:
-            print(f"  [{check.get('status')}] {check.get('name')}: {check.get('detail')}")
-
-    # 2) vinculación
-    if args.skip_link:
-        _banner("2/5 · Vinculación (--skip-link: ya vinculado)")
+    # 1) token del bot (getMe) → ~/.tgc/key.token
+    _banner("1/6 · Guardar el token del bot (tgc set token)")
+    proc = _cli(env, "set", "token", token, "--json")
+    data = _json(proc)
+    if proc.returncode != 0 or not data.get("ok"):
+        failures.append("set token")
+        print(f"  ERROR: set token exit {proc.returncode}: {data}")
     else:
-        _banner("2/5 · Vincular (escanea el QR o abre el enlace y pulsa Start)")
+        bot = data.get("bot") or {}
+        print(f"  OK: @{bot.get('username')} -> {data.get('token_file')} "
+              f"(cifrado: {data.get('encrypted')})")
+
+    # 2) login: la cuenta destino recibe los mensajes (~/.tgc/secrets.json)
+    if args.skip_link:
+        _banner("2/6 · Login (--skip-link: ya logueado)")
+    else:
+        _banner("2/6 · Login: escanea el QR o abre el enlace y pulsa Start")
         proc = subprocess.Popen(
-            [sys.executable, "-m", "telegram_cli", "--json", "link",
-             "--token", token, "--timeout", str(int(args.timeout))],
+            [sys.executable, "-m", "telegram_cli", "--json", "login",
+             "--method", "code", "--timeout", str(int(args.timeout))],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="replace", env=env, cwd=ROOT,
         )
@@ -141,14 +144,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             data = {}
         if proc.returncode != 0 or not data.get("ok"):
-            failures.append("link")
-            print(f"  ERROR: link exit {proc.returncode}: {data}")
+            failures.append("login")
+            print(f"  ERROR: login exit {proc.returncode}: {data}")
         else:
-            print(f"  OK: bot @{data.get('bot_username')} vinculado; "
-                  f"owner {(data.get('owner') or {}).get('username')}")
+            print(f"  OK: sesion de {(data.get('owner') or {}).get('username')} en "
+                  f"{data.get('secrets_file')} (bot @{data.get('bot_username')})")
 
     # 3) send
-    _banner("3/5 · Enviar un mensaje (debe llegar a tu móvil)")
+    _banner("3/6 · Enviar un mensaje (debe llegar a tu móvil)")
     proc = _cli(env, "send", "✅ e2e_live: mensaje de prueba de telegram-cli")
     data = _json(proc)
     if proc.returncode != 0 or not data.get("ok"):
@@ -158,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  OK: message_ids={data.get('message_ids')}")
 
     # 4) ask real (requiere que el humano pulse un botón)
-    _banner("4/5 · Pregunta real: PULSA un botón en tu móvil ahora")
+    _banner("4/6 · Pregunta real: PULSA un botón en tu móvil ahora")
     proc = _cli(env, "ask", "¿Funciona telegram-cli?",
                 "--option", "si,Sí, funciona", "--option", "no,No funciona",
                 "--timeout", str(int(args.timeout)))
@@ -169,8 +172,24 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"  OK: respuesta={data.get('value')} en {data.get('elapsed'):.1f}s")
 
-    # 5) notify + limpieza
-    _banner("5/5 · Notificación de fin y parada del daemon")
+    # 5) status/doctor y 6) notify + limpieza
+    _banner("5/6 · Diagnóstico (status/doctor)")
+    for args_list in (("status",), ("doctor",)):
+        proc = _cli(env, *args_list)
+        data = _json(proc)
+        interesting = data.get("checks") or []
+        summary = data.get("session") or data.get("daemon") or data
+        print(f"  {args_list[0]}: ok={data.get('ok')} "
+              f"logged_in={data.get('logged_in')} "
+              f"healthy={data.get('healthy')}")
+        if interesting:
+            bad = [c for c in interesting if c.get("status") != "ok"]
+            for check in bad:
+                print(f"    [{check.get('status')}] {check.get('name')}: {check.get('detail')}")
+        elif isinstance(summary, dict) and summary:
+            print(f"    session: { {k: summary.get(k) for k in ('logged_in', 'method', 'owner')} }")
+
+    _banner("6/6 · Notificación de fin y parada del daemon")
     proc = _cli(env, "notify", "done", "e2e_live completado",
                 "--duration", "5", "--details", "prueba=real")
     if proc.returncode != 0:

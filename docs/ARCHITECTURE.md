@@ -21,9 +21,11 @@ el proceso del agente que lo lanzó muera (con `--no-wait` + `tgc wait`).
 
 ## 2. Ciclo de vida de un comando
 
-1. `tgc` resuelve `TGC_HOME` (`--home` › env › `~/.telegram-cli`), asegura dirs.
-2. Carga `settings.json` y `link.json`. Si el comando requiere vinculación y no
-   hay owner → error `not_linked` (exit 4).
+1. `tgc` resuelve `TGC_HOME` (`--home` › env › `~/.tgc`), asegura dirs y migra el
+   layout v1.0 (`link.json`) si hiciera falta.
+2. Carga `settings.json` y compone las credenciales:
+   `key.token` (token del bot) + `secrets.json` (sesión/owner). Si el comando
+   requiere sesión y no hay owner → error `not_linked` (exit 4).
 3. Se conecta al daemon (`runtime/daemon.json`: host, puerto, secreto). Si no
    está y `actions.auto_start_daemon` (o falta `--no-daemon`) → `spawn_daemon()`
    detached y espera `ping` hasta 20 s.
@@ -31,6 +33,22 @@ el proceso del agente que lo lanzó muera (con `--no-wait` + `tgc wait`).
    primera línea `{"auth": "<secreto>"}`.
 5. Consume líneas `{"id","event","data"}` hasta `done`/`error`; imprime humano o
    JSON; traduce errores a exit codes.
+
+### Autenticación en dos pasos (v1.1)
+
+```
+tgc set token    ──►  ~/.tgc/key.token      (token del bot; 0600)
+                          │  (plano por defecto | blob AES-GCM con --encrypt)
+tgc login        ──►  ~/.tgc/secrets.json   (sesión: owner destino + bot + pairing)
+                          │  (NUNCA contiene el token, solo su fingerprint)
+tgc login --method lan --join  ──►  recibe ambos por canal cifrado X25519/AES-GCM
+```
+
+`config.load_link()` es la vista compuesta que consumen daemon y linker
+(`LinkInfo` con `token_enc` + `owner` + `pairing`), de modo que el resto del
+sistema no cambia entre v1.0 y v1.1. `tgc link` sigue existiendo como atajo que
+ejecuta ambos pasos.
+
 
 ## 3. Daemon
 
@@ -47,8 +65,10 @@ Hilos:
 Estado en `state.json` (escritura atómica): `update_offset`, `msg_map`
 (`chat:mensaje → request_id` para free-text por reply), `asks` pendientes
 (persistidas para sobrevivir un reinicio), cola de respuestas de `ask_start`,
-índice de `inbox`. `link.json` guarda el owner y el token cifrado;
-`settings.json` la configuración; la clave local vive en `key` (0600).
+índice de `inbox`. `secrets.json` guarda la sesión (owner=cuenta destino, bot,
+método, `api_base`) y el pairing en curso; el token vive en `key.token` (0600,
+plano o cifrado); `settings.json` la configuración; la clave local AES vive en
+`key` (0600) y solo se crea si hay secretos cifrados.
 
 Ruteo de un update entrante:
 
@@ -95,27 +115,28 @@ S: {"id":"r1","event":"answer","data":{"value":"si","text":"Sí","by_username":"
 S: {"id":"r1","event":"done","data":{"status":"answered","value":"si","elapsed":3.2}}
 ```
 
-## 5. Vinculación (máquina de estados)
+## 5. Autenticación (máquina de estados v1.1)
 
 ```
-sin_link ──token──► token_guardado ──pairing──► vinculado
-   │                    │                        │
-   │                    └──timeout──► token_guardado (reintentar pairing)
-   ├──qr (LAN)──────────┘
-   ├──lan join ─────────► (payload cifrado) ──► vinculado
-   └──code ─────────────► pairing ──► vinculado
-vinculado ──unlink──► sin_link     vinculado ──rotate-token──► vinculado
+sin_token ──set token──► token_guardado ──login──► logueado
+                              │                     │
+                              │                     ├──logout────► token_guardado
+                              │                     └──logout --all──► sin_token
+                              ├──login --method lan --join──► logueado (token+sesión cifrados)
+                              └──login --force──► backup/ ──► logueado de nuevo
 ```
 
-Mientras se vincula, el daemon se detiene: el linker hace su propio `getUpdates`
-para recibir `/start <código>`. Sólo se persiste el **hash** del código; el
-owner se fija con el primer chat privado que lo presenta correctamente.
+`set token` solo escribe `key.token`; `login` solo escribe `secrets.json`. El
+login usa el mismo pairing one-time que la v1.0 (código hasheado, TTL, intentos,
+solo chat privado) y fija `session.owner` = cuenta destino. `link` ejecuta ambos
+pasos (compatibilidad).
 
 ## 6. Seguridad
 
 | Elemento | Protección |
 |---|---|
-| Token del bot | AES-256-GCM con clave local 0600 (`key`), o `plain-b64` con aviso si falta `cryptography` |
+| Token del bot | `key.token` 0600; por defecto en claro (como `~/.ssh`) y opcionalmente AES-256-GCM (`tgc set token --encrypt`); `doctor` avisa si está en claro |
+| Sesión | `secrets.json` 0600: owner/bot/fingerprint; **nunca** el token |
 | Daemon | bind `127.0.0.1` + secreto de 32 B por sesión IPC |
 | Autorización | sólo `owner.user_id` (y `security.allowed_user_ids`); grupos off por defecto |
 | Códigos de vinculación | hash SHA-256, TTL 10 min, 5 intentos, un solo uso |
@@ -123,10 +144,12 @@ owner se fija con el primer chat privado que lo presenta correctamente.
 | Logs/historial | `crypto.redact()` enmascara tokens antes de escribir |
 | Archivos | límite de subida (`max_upload_mb`, 50 MB API pública) y descarga (`max_download_mb`), nombres saneados |
 | URI de QR (método `qr`) | secreto de 256 bits en la URL, single-use, TTL, sólo LAN |
+| Backups | `backups/<ts>/{key.token,secrets.json}` con 0600 en `--force`/`logout` |
 
-Lo que **no** cubre la v1.0: malware con tu sesión de usuario, teléfono
-comprometido, servidores de Telegram, y LAN hostil (el método `qr` usa HTTP en
-LAN: úsalo sólo en redes de confianza; `lan` sí va cifrado).
+Lo que **no** cubre la v1.1: malware con tu sesión de usuario (podría leer
+`key.token` si no está cifrado), teléfono comprometido, servidores de Telegram, y
+LAN hostil (el método `qr` usa HTTP en LAN: úsalo sólo en redes de confianza;
+`lan` sí va cifrado).
 
 ## 7. Fallos y recuperación
 
@@ -134,7 +157,11 @@ LAN: úsalo sólo en redes de confianza; `lan` sí va cifrado).
 |---|---|
 | Daemon caído | El CLI lo relanza (salvo `--no-daemon`) y reintenta una vez |
 | Daemon doble | Lock de instancia + `409` → exit `EXIT_DAEMON` con mensaje claro |
-| Token revocado | `getMe` falla → exit 7 y `doctor` sugiere `tgc link --method token` |
+| Falta el token | `login` → exit 4 con pista `tgc set token`; `send`/`ask` → exit 4 |
+| Token revocado | `getMe` falla → exit 7 y `doctor` sugiere `tgc set token` de nuevo |
+| Ya logueado | `login` → exit 9; `--force` hace backup y re-loguea |
+| `key.token` en claro | Aviso en `doctor`; `tgc set token --encrypt` lo cifra |
+| `link.json` de v1.0 | Migración automática a `key.token`+`secrets.json`; original a `link.json.migrated` |
 | Mensaje muy largo | `formats.split_message` corta en párrafos/fences |
 | Markdown inválido | Se reenvía como texto plano (fallback) |
 | Foto/vídeo con formato raro | `api.send_media` degrada a `document` |
@@ -145,14 +172,14 @@ LAN: úsalo sólo en redes de confianza; `lan` sí va cifrado).
 
 ## 8. Puntos de extensión
 
-- **Nueva vía de vinculación**: implementar el flujo en `linker.py` y, si es de
+- **Nueva vía de autenticación**: implementar el flujo en `linker.py` y, si es de
   red, el transporte en `lanpair.py`; el resto (owner binding, one-time,
-  `link.json`) se reutiliza.
+  `key.token`/`secrets.json`) se reutiliza.
 - **Nuevo tipo de pregunta**: `protocol.FormQuestion.type` + render en
   `menus.FormEngine` (la validación es declarativa por regex).
 - **Nuevas plantillas de notificación**: `settings.templates` o
   `formats.DEFAULT_TEMPLATES`.
-- **Bot API local** (archivos hasta 2 GB): `tgc link --api-base http://127.0.0.1:8081`
-  o `settings`/`link.api_base`; el cliente ya es agnóstico de la base.
+- **Bot API local** (archivos hasta 2 GB): `tgc set token --api-base http://127.0.0.1:8081`
+  o `tgc link --api-base …`; el cliente ya es agnóstico de la base.
 - **Nuevos comandos**: `cli.py` (parser + `capabilities`) y actualizar
   `telegram_cli/skill/SKILL.md`.

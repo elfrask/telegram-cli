@@ -118,22 +118,26 @@ _DEFAULT_BOT_COMMANDS: dict[str, list[dict[str, str]]] = {
 _DESCRIPTION = (
     "tgc convierte a un agente en un bot de Telegram: envia mensajes, archivos,\n"
     "preguntas que esperan respuesta, menus encadenados, formularios y\n"
-    "notificaciones. Vinculacion unica por token, QR, LAN o codigo."
+    "notificaciones. Autenticacion en dos pasos: `tgc set token` guarda el token\n"
+    "del bot (key.token) y `tgc login` vincula tu cuenta (secrets.json)."
 )
 
 _EPILOG = """\
 ejemplos:
-  tgc link                                             vincula el bot (token oculto)
+  tgc set token                                        guarda el token del bot oculto
+  tgc login                                            vincula tu cuenta (codigo + QR)
+  tgc login lan --join --code ABCDEFGH                 recibe la sesion de otro equipo
   tgc notify done "Migracion completada" --duration 312
   tgc ask "¿Despliego a produccion?" --option si --option no --timeout 600
   tgc send "Informe semanal" --file reporte.pdf --format markdown
   tgc menu --file deploy.json --json
-  tgc capabilities --json                              catalogo para agentes
+  tgc logout --all                                     cierra sesion y borra el token
+  tgc link                                             atajo v1.0: set token + login
 
 salida:
   Con --json (o TGC_JSON=1) stdout lleva SOLO el JSON de resultado y los
   mensajes humanos van a stderr. Codigos de salida: 0 ok, 1 error, 2 uso,
-  3 timeout, 4 no vinculado, 5 daemon, 6 denegado, 7 Telegram, 8 QR, 9 conflicto.
+  3 timeout, 4 no autenticado, 5 daemon, 6 denegado, 7 Telegram, 8 QR, 9 conflicto.
 """
 
 
@@ -573,7 +577,8 @@ def _require_linked(ctx: _Ctx) -> Any:
     if not getattr(link, "is_linked", False):
         raise CliError(
             "not_linked",
-            "No hay ninguna vinculacion. Ejecuta `tgc link` para vincular el bot.",
+            "No hay ninguna sesion iniciada. Ejecuta `tgc set token` y luego "
+            "`tgc login` (o el atajo `tgc link`).",
             EXIT_NOT_LINKED,
         )
     return link
@@ -919,19 +924,107 @@ def _best_effort_home(home: str | None = None) -> str:
             return str(config.resolve_home(None))
         except Exception:
             pass
-    return str((Path.home() / ".telegram-cli").resolve())
+    return str((Path.home() / ".tgc").resolve())
 
 
 # ---------------------------------------------------------------------------
 # Catalogo de comandos (fuente unica de parser + capabilities + skill)
 # ---------------------------------------------------------------------------
 _META: dict[str, dict[str, Any]] = {
-    "link": {
-        "summary": "Vincula el bot (token, QR, LAN o codigo)",
+    "set": {
+        "summary": "Autenticacion (paso 1): configura el token del bot o la API base",
         "description": (
-            "Vincula el bot de Telegram con tu cuenta (una sola vez). Por defecto\n"
-            "pide el token con la entrada oculta y muestra deep link, codigo de\n"
-            "vinculacion y QR ASCII mientras espera tu confirmacion."
+            "Configura las credenciales del bot en dos pasos separados: el token\n"
+            "del bot (key.token) y la sesion/cuenta destino (secrets.json, via\n"
+            "`tgc login`). `tgc set` nunca inicia sesion ni envia mensajes."
+        ),
+        "usage": "tgc set token [TOKEN] | tgc set api-base URL",
+        "examples": ["tgc set token", "tgc set token --encrypt", "tgc set api-base http://127.0.0.1:8081"],
+        "json_output": {"ok": "siempre true", "subcommands": "token | api-base"},
+    },
+    "set token": {
+        "summary": "Guarda el token del bot en ~/.tgc/key.token (paso 1)",
+        "description": (
+            "Valida el token con getMe (salvo --no-verify) y lo guarda en\n"
+            "<home>/key.token con permisos 0600. Por defecto conserva el modo de\n"
+            "cifrado actual; --encrypt/--no-encrypt lo fuerzan. Nunca inicia sesion:\n"
+            "para eso usa `tgc login`."
+        ),
+        "usage": "tgc set token [TOKEN] [--encrypt|--no-encrypt] [--api-base URL] [--no-verify]",
+        "examples": [
+            "tgc set token",
+            "TGC_BOT_TOKEN=123:abc tgc set token --json",
+            "tgc set token --encrypt --api-base http://127.0.0.1:8081",
+            "tgc set token 123456:ABC --no-verify",
+        ],
+        "json_output": {
+            "ok": "siempre true",
+            "bot": "bot validado {id, username, name}",
+            "token_file": "ruta de key.token",
+            "encrypted": "si el token quedo cifrado (AES-256-GCM)",
+            "fingerprint": "sha256:... (nunca el token)",
+            "warnings": "avisos no fatales",
+        },
+    },
+    "set api-base": {
+        "summary": "Guarda la base de la Bot API (Bot API local)",
+        "description": "Guarda `api_base` en secrets.json sin tocar el token ni la sesion.",
+        "usage": "tgc set api-base URL",
+        "examples": ["tgc set api-base https://api.telegram.org", "tgc set api-base http://127.0.0.1:8081 --json"],
+        "json_output": {"ok": "siempre true", "api_base": "URL guardada", "secrets_file": "ruta de secrets.json"},
+    },
+    "login": {
+        "summary": "Autenticacion (paso 2): vincula la cuenta destino (owner)",
+        "description": (
+            "Inicia sesion con el token guardado y vincula tu cuenta de Telegram\n"
+            "(owner) mediante un codigo de un solo uso, deep link y QR ASCII.\n"
+            "Requiere `tgc set token` previo. Guarda el owner en secrets.json."
+        ),
+        "usage": "tgc login [--method code|qr|lan] [--force] [--timeout S] [--no-qr] [--token T] [--api-base URL]",
+        "examples": [
+            "tgc login",
+            "tgc login --method qr",
+            "tgc login --force",
+            "tgc login lan --join --code ABCDEFGH",
+            "tgc login lan --serve --yes",
+        ],
+        "json_output": {
+            "ok": "true si la sesion quedo iniciada",
+            "logged_in": "sesion activa (owner + token)",
+            "owner": "cuenta destino {user_id, chat_id, username, first_name}",
+            "bot_username": "bot que envia los mensajes",
+            "method": "code|qr|lan",
+            "token_file": "ruta de key.token",
+            "secrets_file": "ruta de secrets.json",
+            "deep_link": "https://t.me/<bot>?start=<codigo>",
+            "pairing_code": "codigo de vinculacion de 8 caracteres",
+            "qr_ascii": "QR ASCII del deep link",
+            "url": "URL de la pagina LAN (si aplica)",
+            "warnings": "avisos no fatales",
+        },
+    },
+    "logout": {
+        "summary": "Cierra la sesion (conserva el token; --all borra también el token)",
+        "description": (
+            "Para el daemon y borra la sesion (owner) conservando key.token.\n"
+            "Con --all borra tambien el token (equivale a `tgc unlink`).\n"
+            "Hace backup en backups/<ts>/ antes de borrar."
+        ),
+        "usage": "tgc logout [--all] [--yes]",
+        "examples": ["tgc logout --yes", "tgc logout --all --yes", "tgc logout --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "logged_out": "si habia sesion y se cerro",
+            "token_removed": "si se borro key.token (--all)",
+            "backup": "ruta del backup (o null)",
+        },
+    },
+    "link": {
+        "summary": "Atajo compat: set token + login en un paso",
+        "description": (
+            "Atajo de la v1.0: guarda el token indicado (o usa key.token ya\n"
+            "guardado) e inicia sesion. Equivale a `tgc set token` + `tgc login`.\n"
+            "Para el flujo en dos pasos usa los comandos `set`/`login`."
         ),
         "usage": "tgc link [--method token|qr|lan|code] [--token T] [--api-base URL] [--force] [--no-qr] [--timeout S]",
         "examples": [
@@ -944,6 +1037,7 @@ _META: dict[str, dict[str, Any]] = {
         ],
         "json_output": {
             "ok": "true si la vinculacion se completo",
+            "logged_in": "sesion iniciada",
             "method": "token|qr|lan|code",
             "bot_username": "usuario del bot (sin @)",
             "owner": "owner de Telegram {user_id, username, first_name}",
@@ -952,25 +1046,37 @@ _META: dict[str, dict[str, Any]] = {
             "qr_ascii": "QR en ASCII (null si no aplica)",
             "qr_png": "ruta del QR PNG (opcional)",
             "url": "URL de la pagina LAN one-time (solo --method qr)",
+            "token_file": "ruta de key.token",
+            "secrets_file": "ruta de secrets.json",
             "warnings": "avisos no fatales",
         },
     },
     "unlink": {
-        "summary": "Desvincula el bot y borra el token",
-        "description": "Borra el owner y el token (o solo el owner con --keep-token) y para el daemon.",
+        "summary": "Compat: cierra sesion y borra el token (logout --all)",
+        "description": "Equivale a `tgc logout --all`; con --keep-token equivale a `tgc logout`. Para el daemon.",
         "usage": "tgc unlink [--keep-token] [--yes]",
         "examples": ["tgc unlink --yes", "tgc unlink --keep-token --yes"],
-        "json_output": {"ok": "siempre true", "unlinked": "si habia algo que borrar", "kept_token": "si se conservo el token"},
+        "json_output": {
+            "ok": "siempre true",
+            "unlinked": "si habia algo que borrar (sesion o token)",
+            "kept_token": "si se conservo el token",
+            "logged_out": "si habia sesion",
+            "token_removed": "si se borro key.token",
+            "backup": "ruta del backup (o null)",
+        },
     },
     "status": {
-        "summary": "Estado del daemon y de la vinculacion",
+        "summary": "Estado del daemon y de la autenticacion",
         "description": "Consulta el daemon; si no esta en ejecucion informa 'sin daemon' sin fallar (exit 0).",
         "usage": "tgc status",
         "examples": ["tgc status", "tgc status --json"],
         "json_output": {
             "ok": "siempre true",
             "running": "daemon en ejecucion",
-            "linked": "bot vinculado",
+            "linked": "sesion iniciada (owner + token)",
+            "logged_in": "igual que linked (sesion en secrets.json)",
+            "session": "resumen: bot, owner, method, logged_in_at, api_base, token_present, token_encrypted...",
+            "paths": "{home, token_file, secrets_file}",
             "daemon": "DaemonStatus (running, pid, port, uptime, bot_username, owner_username, pending...)",
             "home": "directorio de datos",
         },
@@ -1187,6 +1293,9 @@ _META: dict[str, dict[str, Any]] = {
 
 # Orden estable para help/capabilities (hoja por hoja).
 _LEAF_ORDER: list[str] = [
+    "set",
+    "login",
+    "logout",
     "link",
     "unlink",
     "status",
@@ -1230,11 +1339,12 @@ _EXIT_DESCRIPTIONS: dict[int, str] = {
 _GLOBAL_DESTS: set[str] = {"json", "home", "no_color", "no_daemon", "locale"}
 
 _ENV_DOCS: dict[str, str] = {
-    ENV_HOME: "directorio de datos (por defecto ~/.telegram-cli)",
+    ENV_HOME: "directorio de datos (por defecto ~/.tgc)",
     ENV_JSON: "1 equivale a --json",
     ENV_API_BASE: "base de la Bot API (por defecto https://api.telegram.org)",
     ENV_LOCALE: "idioma de plantillas: es|en",
-    "TGC_BOT_TOKEN": "token del bot para `tgc link` sin prompt",
+    "TGC_BOT_TOKEN": "token del bot para `tgc set token`/`tgc link` sin prompt",
+    "TGC_LEGACY_HOME": "home v1.0 a migrar (por defecto ~/.telegram-cli)",
     "TGC_LOG_LEVEL": "nivel de log del daemon: debug|info|warning|error",
 }
 
@@ -1255,7 +1365,7 @@ def _common_parent() -> argparse.ArgumentParser:
         "--home",
         metavar="DIR",
         default=argparse.SUPPRESS,
-        help="directorio de datos (por defecto TGC_HOME o ~/.telegram-cli)",
+        help="directorio de datos (por defecto TGC_HOME o ~/.tgc)",
     )
     parent.add_argument(
         "--no-color",
@@ -1353,7 +1463,73 @@ def build_parser() -> argparse.ArgumentParser:
 
     parents = [common]
 
-    # -- vinculacion -------------------------------------------------------
+    # -- autenticacion en dos pasos (v1.1) --------------------------------
+    set_cmd = _add_sub(subparsers, "set", parents)
+    set_sub = set_cmd.add_subparsers(
+        dest="set_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser
+    )
+    set_token = _add_sub(set_sub, "set token", parents, parser_name="token")
+    set_token.add_argument(
+        "token",
+        nargs="?",
+        metavar="TOKEN",
+        help="token del bot (si falta se usa TGC_BOT_TOKEN o se pide oculto)",
+    )
+    token_mode = set_token.add_mutually_exclusive_group()
+    token_mode.add_argument(
+        "--encrypt",
+        action="store_true",
+        help="guardar el token cifrado (AES-256-GCM; requiere cryptography)",
+    )
+    token_mode.add_argument(
+        "--no-encrypt",
+        action="store_true",
+        help="guardar el token en texto plano con permisos 0600",
+    )
+    set_token.add_argument(
+        "--api-base",
+        metavar="URL",
+        help="base de la Bot API a guardar junto al token (p. ej. Bot API local)",
+    )
+    set_token.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="no validar el token con getMe (util sin red; se validara al hacer login)",
+    )
+    set_api = _add_sub(set_sub, "set api-base", parents, parser_name="api-base")
+    set_api.add_argument("url", metavar="URL", help="base de la Bot API (http(s)://...)")
+
+    login = _add_sub(subparsers, "login", parents)
+    login.add_argument(
+        "method_pos",
+        nargs="?",
+        choices=["code", "qr", "lan"],
+        metavar="METODO",
+        help="metodo: code|qr|lan (alternativa a --method; p.ej. `tgc login lan --join`)",
+    )
+    login.add_argument("--method", choices=["code", "qr", "lan"], help="metodo de login (por defecto code)")
+    login.add_argument("--token", metavar="TOKEN", help="token del bot (si falta usa key.token o TGC_BOT_TOKEN)")
+    login.add_argument("--api-base", metavar="URL", help="base de la Bot API (se guarda antes de login)")
+    login.add_argument("--force", action="store_true", help="re-loguear aunque ya haya una sesion (backup previo)")
+    login.add_argument("--no-qr", action="store_true", help="no mostrar el QR ASCII")
+    login.add_argument(
+        "--timeout",
+        type=float,
+        metavar="S",
+        help=f"segundos de espera para confirmar (por defecto {int(DEFAULT_LINK_TIMEOUT)})",
+    )
+    login_lan = login.add_mutually_exclusive_group()
+    login_lan.add_argument("--serve", action="store_true", help="(LAN) publicar esta sesion para otro equipo")
+    login_lan.add_argument("--join", action="store_true", help="(LAN) recibir la sesion de otro equipo")
+    login.add_argument("--yes", action="store_true", help="(LAN) aprobar automaticamente la transferencia")
+    login.add_argument("--code", metavar="CODIGO", help="(LAN) codigo de un solo uso del otro equipo")
+    login.add_argument("--peer", metavar="IP:PUERTO", help="(LAN join) peer concreto, sin descubrimiento UDP")
+
+    logout = _add_sub(subparsers, "logout", parents)
+    logout.add_argument("--all", action="store_true", help="borrar tambien key.token (sesion + token)")
+    logout.add_argument("--yes", action="store_true", help="no pedir confirmacion")
+
+    # -- vinculacion (compat v1.0 = set token + login) ---------------------
     link = _add_sub(subparsers, "link", parents)
     link.add_argument(
         "method_pos",
@@ -1365,7 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
     link.add_argument("--method", choices=["token", "qr", "lan", "code"], help="metodo de vinculacion (por defecto token)")
     link.add_argument("--token", metavar="TOKEN", help="token del bot (si falta se pide oculto o se usa TGC_BOT_TOKEN)")
     link.add_argument("--api-base", metavar="URL", help="base de la Bot API (por defecto la guardada o TGC_API_BASE)")
-    link.add_argument("--force", action="store_true", help="re-vincular aunque ya haya owner (guarda link.bak)")
+    link.add_argument("--force", action="store_true", help="re-loguear aunque ya haya sesion (guarda backup en backups/)")
     link.add_argument("--no-qr", action="store_true", help="no mostrar el QR ASCII")
     link.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera para confirmar (por defecto {int(DEFAULT_LINK_TIMEOUT)})")
     lan_group = link.add_mutually_exclusive_group()
@@ -1524,22 +1700,22 @@ def _describe_actions(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
     return described
 
 
-def _capabilities_payload() -> dict[str, Any]:
-    global_options = _describe_actions(_COMMON_PARSER or _common_parent())
-    commands: list[dict[str, Any]] = []
-    for name in _LEAF_ORDER:
+def _describe_subcommands(names: list[str]) -> list[dict[str, Any]]:
+    """Describe subcomandos anidados (p. ej. ``set token`` / ``set api-base``)."""
+    described: list[dict[str, Any]] = []
+    for name in names:
         parser = _REGISTRY.get(name)
         if parser is None:
             continue
         meta = _META.get(name, {})
-        commands.append(
+        short = name.split(" ", 1)[-1]
+        described.append(
             {
-                "name": f"{APP_NAME} {name}",
                 "command": name,
+                "name": f"{APP_NAME} {name}",
+                "subcommand": short,
                 "summary": meta.get("summary") or (parser.description or ""),
                 "usage": meta.get("usage") or parser.format_usage().removeprefix("usage: ").strip(),
-                # Las opciones globales se documentan una sola vez en
-                # ``global_options``; repetirlas en cada comando infla el JSON.
                 "options": [
                     option
                     for option in _describe_actions(parser)
@@ -1549,6 +1725,35 @@ def _capabilities_payload() -> dict[str, Any]:
                 "json_output": dict(meta.get("json_output") or {}),
             }
         )
+    return described
+
+
+def _capabilities_payload() -> dict[str, Any]:
+    global_options = _describe_actions(_COMMON_PARSER or _common_parent())
+    commands: list[dict[str, Any]] = []
+    for name in _LEAF_ORDER:
+        parser = _REGISTRY.get(name)
+        if parser is None:
+            continue
+        meta = _META.get(name, {})
+        entry: dict[str, Any] = {
+            "name": f"{APP_NAME} {name}",
+            "command": name,
+            "summary": meta.get("summary") or (parser.description or ""),
+            "usage": meta.get("usage") or parser.format_usage().removeprefix("usage: ").strip(),
+            # Las opciones globales se documentan una sola vez en
+            # ``global_options``; repetirlas en cada comando infla el JSON.
+            "options": [
+                option
+                for option in _describe_actions(parser)
+                if not option.get("global")
+            ],
+            "examples": list(meta.get("examples") or []),
+            "json_output": dict(meta.get("json_output") or {}),
+        }
+        if name == "set":
+            entry["subcommands"] = _describe_subcommands(["set token", "set api-base"])
+        commands.append(entry)
     exit_codes = [
         {"code": code, "name": name, "description": _EXIT_DESCRIPTIONS.get(code, "")}
         for code, name in sorted(EXIT_CODES.items())
@@ -1880,6 +2085,431 @@ def _show_link_instructions(
         _err_line(f"Aviso: no se pudieron mostrar todas las instrucciones ({_redact(exc)}).")
 
 
+def _paths_info(ctx: _Ctx) -> dict[str, str]:
+    """Rutas de credenciales v1.1 (home, key.token, secrets.json)."""
+    paths = ctx.paths
+    root = Path(paths.root)
+    token_file = Path(getattr(paths, "token_file", None) or (root / "key.token"))
+    secrets_file = Path(getattr(paths, "secrets_file", None) or (root / "secrets.json"))
+    return {
+        "home": str(root),
+        "token_file": str(token_file),
+        "secrets_file": str(secrets_file),
+    }
+
+
+def _session_summary(ctx: _Ctx) -> dict[str, Any]:
+    """Resumen tolerante de la sesion (secrets.json) via config.session_summary."""
+    config = _optional_module("config")
+    fn = getattr(config, "session_summary", None) if config is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        data = fn(ctx.paths)
+    except Exception:
+        return {}
+    return dict(data) if isinstance(data, Mapping) else {}
+
+
+def _load_saved_token(ctx: _Ctx) -> str | None:
+    """Token guardado en key.token (descifrado si hace falta), o None."""
+    config = _optional_module("config")
+    fn = getattr(config, "load_token", None) if config is not None else None
+    if not callable(fn):
+        return None
+    try:
+        token = fn(ctx.paths)
+    except Exception:
+        return None
+    text = str(token).strip() if token else ""
+    return text or None
+
+
+def _validate_api_base(url: Any) -> str:
+    from urllib.parse import urlparse
+
+    text = str(url or "").strip()
+    if not text:
+        raise UsageError("Falta la URL de la Bot API.")
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise UsageError(f"URL de Bot API invalida: {text!r} (debe ser http(s)://host[:puerto])")
+    return text
+
+
+def _save_api_base(ctx: _Ctx, url: Any) -> dict[str, Any]:
+    """Guarda api_base en secrets.json sin tocar token ni sesion."""
+    value = _validate_api_base(url)
+    config = _require_module("config")
+    load = getattr(config, "load_secrets", None)
+    save = getattr(config, "save_secrets", None)
+    if not callable(load) or not callable(save):
+        raise CliError(
+            "internal",
+            "config no soporta secrets.json (actualiza telegram-cli a v1.1).",
+            EXIT_ERROR,
+        )
+    paths = ctx.paths
+    try:
+        data = dict(load(paths) or {})
+        data["version"] = data.get("version", 1)
+        data["api_base"] = value
+        save(paths, data)
+    except Exception as exc:
+        raise CliError("config", f"No se pudo guardar la API base: {_redact(exc)}", EXIT_ERROR) from exc
+    return {"api_base": value, "secrets_file": _paths_info(ctx)["secrets_file"]}
+
+
+def _patch_session_method(ctx: _Ctx, method: str) -> None:
+    """Compat v1.0: refleja el metodo pedido en la sesion guardada."""
+    config = _optional_module("config")
+    load = getattr(config, "load_secrets", None) if config is not None else None
+    save = getattr(config, "save_secrets", None) if config is not None else None
+    if not callable(load) or not callable(save):
+        return
+    try:
+        paths = ctx.paths
+        data = dict(load(paths) or {})
+        session = data.get("session")
+        if not isinstance(session, Mapping):
+            return
+        if session.get("method") == method:
+            return
+        updated = dict(session)
+        updated["method"] = method
+        data["session"] = updated
+        save(paths, data)
+    except Exception:
+        return
+
+
+def _stdin_has_console() -> bool:
+    """``True`` solo si stdin es una consola interactiva de verdad.
+
+    En Windows, ``subprocess.DEVNULL`` (NUL) tambien devuelve ``isatty()==True``
+    porque es un dispositivo de caracteres; ``getpass`` usaria ``msvcrt.getwch``
+    y se quedaria bloqueado esperando una tecla. Comprobamos el modo de consola
+    con ``GetConsoleMode`` para no colgarnos nunca sin TTY real.
+    """
+    try:
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+    except Exception:
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint()
+        return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except Exception:
+        # Sin ctypes (raro en Windows) no arriesgamos un bloqueo: asumimos que
+        # hay consola solo si isatty lo dijo, y getpass podria colgar; por eso
+        # preferimos devolver False y pedir --token/TGC_BOT_TOKEN.
+        return False
+
+
+def _prompt_token(ctx: _Ctx, prompt: str = "Token del bot (@BotFather), no se mostrara: ") -> str:
+    if not _stdin_has_console():
+        raise UsageError(
+            "Falta el token: usa --token TOKEN o TGC_BOT_TOKEN (no hay TTY para "
+            "pedirlo de forma oculta)."
+        )
+    try:
+        token = getpass.getpass(prompt).strip()
+    except (EOFError, KeyboardInterrupt) as exc:
+        raise CliError("cancelled", "Entrada del token cancelada.", EXIT_ERROR) from exc
+    if not token:
+        raise UsageError("El token esta vacio.")
+    return token
+
+
+def _call_linker(linker: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Invoca un metodo del linker filtrando kwargs no soportados (compat)."""
+    fn = getattr(linker, method_name, None)
+    if not callable(fn):
+        raise CliError(
+            "internal",
+            f"El linker no implementa `{method_name}` (actualiza telegram-cli a v1.1).",
+            EXIT_ERROR,
+        )
+    params = _param_names(linker, method_name)
+    if params is None:
+        return fn(*args, **kwargs)
+    accepted = {key: value for key, value in kwargs.items() if key in params}
+    return fn(*args, **accepted)
+
+
+def _linker_auth(ctx: _Ctx, *required: str) -> Any:
+    linker = _new_linker(ctx)
+    missing = [name for name in required if not callable(getattr(linker, name, None))]
+    if missing:
+        raise CliError(
+            "internal",
+            "El linker no soporta la autenticacion en dos pasos "
+            f"(faltan: {', '.join(missing)}); actualiza telegram-cli a v1.1.",
+            EXIT_ERROR,
+        )
+    return linker
+
+
+def _perform_login(
+    ctx: _Ctx,
+    *,
+    method: str,
+    token: str | None,
+    force: bool,
+    timeout: float,
+    render_qr: bool,
+    api_base: str | None = None,
+) -> Any:
+    """Ejecuta Linker.login con instrucciones incrementales en stderr."""
+    linker = _linker_auth(ctx, "login")
+    countdown = _Countdown(ctx, timeout)
+    captured: dict[str, Any] = {}
+
+    def on_pairing(provisional: Any) -> None:
+        info = _obj_dict(provisional)
+        for key in ("pairing_code", "deep_link", "qr_ascii", "qr_png", "url", "bot_username"):
+            if info.get(key):
+                captured.setdefault(key, info[key])
+        _show_link_instructions(ctx, provisional, timeout, render_qr=render_qr)
+        countdown.start()
+
+    kwargs: dict[str, Any] = {
+        "token": token,
+        "method": method,
+        "force": bool(force),
+        "timeout": timeout,
+        "render_qr": bool(render_qr),
+        "on_pairing": on_pairing,
+    }
+    if api_base:
+        kwargs["api_base"] = api_base
+    try:
+        try:
+            result = _call_linker(linker, "login", **kwargs)
+        except TypeError as exc:
+            text = str(exc)
+            if "on_pairing" not in text and "unexpected keyword" not in text:
+                raise
+            ctx.progress("Aviso: linker sin soporte de on_pairing; instrucciones al terminar.")
+            kwargs.pop("on_pairing", None)
+            result = _call_linker(linker, "login", **kwargs)
+            _show_link_instructions(ctx, result, timeout, render_qr=render_qr)
+    finally:
+        countdown.stop()
+    _merge_pairing_capture(result, captured)
+    return result
+
+
+def _finish_auth(
+    ctx: _Ctx,
+    result: Any,
+    *,
+    kind: str,
+    method_override: str | None = None,
+) -> int:
+    """Emite el resultado de login/link (JSON estable + humano en español)."""
+    if method_override:
+        try:
+            setattr(result, "method", method_override)
+        except Exception:
+            pass
+        link_obj = getattr(result, "link", None)
+        if link_obj is not None:
+            try:
+                setattr(link_obj, "link_method", method_override)
+            except Exception:
+                pass
+        if kind == "link" and method_override in ("token", "code"):
+            _patch_session_method(ctx, method_override)
+
+    payload = _link_payload(result)
+    info = _paths_info(ctx)
+    session = _session_summary(ctx)
+    if payload.get("logged_in") is None:
+        payload["logged_in"] = bool(session.get("logged_in", True))
+    if not payload.get("token_file"):
+        payload["token_file"] = info["token_file"]
+    if not payload.get("secrets_file"):
+        payload["secrets_file"] = info["secrets_file"]
+    if not payload.get("session"):
+        payload["session"] = session or None
+    if method_override:
+        payload["method"] = method_override
+
+    bot_info = (session.get("bot") or {}) if isinstance(session.get("bot"), Mapping) else {}
+
+    def human() -> None:
+        bot = payload.get("bot_username") or bot_info.get("username") or "bot"
+        if kind == "link":
+            _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion completada con @{bot}")
+        else:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Sesion iniciada con @{bot}")
+        owner = payload.get("owner") or {}
+        if isinstance(owner, Mapping) and owner:
+            who = f"@{owner.get('username')}" if owner.get("username") else str(owner.get("user_id") or "?")
+            _out_line(f"  Owner: {who}")
+        _out_line(f"  Metodo: {payload.get('method') or 'code'}")
+        _out_line(f"  Token: {info['token_file']}")
+        _out_line(f"  Sesion: {info['secrets_file']}")
+
+    _emit(ctx, payload, human)
+    for warning in payload.get("warnings") or []:
+        if warning:
+            ctx.progress(f"Aviso: {warning}")
+    return EXIT_OK
+
+
+def _cmd_set(ctx: _Ctx, args: argparse.Namespace) -> int:
+    subcommand = getattr(args, "set_command", None)
+    if subcommand == "token":
+        return _cmd_set_token(ctx, args)
+    if subcommand == "api-base":
+        return _cmd_set_api_base(ctx, args)
+    raise UsageError("`tgc set` requiere un subcomando: token o api-base.")
+
+
+def _cmd_set_token(ctx: _Ctx, args: argparse.Namespace) -> int:
+    linker = _linker_auth(ctx, "set_token")
+    token = (getattr(args, "token", None) or os.environ.get("TGC_BOT_TOKEN") or "").strip()
+    if not token:
+        token = _prompt_token(ctx)
+    if getattr(args, "encrypt", False):
+        encrypt: bool | None = True
+    elif getattr(args, "no_encrypt", False):
+        encrypt = False
+    else:
+        encrypt = None
+    api_base = getattr(args, "api_base", None) or None
+    result = _call_linker(
+        linker,
+        "set_token",
+        token,
+        encrypt=encrypt,
+        api_base=api_base,
+        verify=not bool(getattr(args, "no_verify", False)),
+    )
+    result = dict(result or {})
+    info = _paths_info(ctx)
+    payload = {
+        "ok": True,
+        "bot": result.get("bot") or {},
+        "token_file": result.get("token_file") or info["token_file"],
+        "encrypted": bool(result.get("encrypted")),
+        "fingerprint": result.get("fingerprint"),
+        "warnings": list(result.get("warnings") or []),
+    }
+    bot = payload["bot"] if isinstance(payload["bot"], Mapping) else {}
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, '✅', 'green')} Token guardado en {payload['token_file']}")
+        if bot:
+            name = bot.get("name") or ""
+            extra = f" ({name})" if name else ""
+            _out_line(f"  Bot: @{bot.get('username') or '?'}{extra} · id {bot.get('id') or '?'}")
+        mode = "cifrado AES-256-GCM" if payload["encrypted"] else "texto plano 0600"
+        _out_line(f"  Modo: {mode}")
+        if payload.get("fingerprint"):
+            _out_line(f"  Fingerprint: {payload['fingerprint']}")
+        _out_line(f"  Siguiente paso: {_paint(ctx, 'tgc login', 'bold')} (vincula tu cuenta)")
+
+    _emit(ctx, payload, human)
+    for warning in payload.get("warnings") or []:
+        if warning:
+            ctx.progress(f"Aviso: {warning}")
+    return EXIT_OK
+
+
+def _cmd_set_api_base(ctx: _Ctx, args: argparse.Namespace) -> int:
+    saved = _save_api_base(ctx, args.url)
+    payload = {"ok": True, **saved}
+
+    def human() -> None:
+        _out_line(f"{_paint(ctx, '✅', 'green')} API base guardada: {payload['api_base']}")
+        _out_line(f"  Archivo: {payload['secrets_file']}")
+        _out_line("  Se aplica al reiniciar el daemon (`tgc stop` y el siguiente comando lo arranca).")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_login(ctx: _Ctx, args: argparse.Namespace) -> int:
+    method_pos = getattr(args, "method_pos", None)
+    method_flag = getattr(args, "method", None)
+    if method_pos and method_flag and method_pos != method_flag:
+        raise UsageError(f"Metodo contradictorio: posicional {method_pos!r} y --method {method_flag!r}.")
+    method = method_flag or method_pos or "code"
+
+    if method == "lan":
+        if args.serve and args.join:
+            raise UsageError("Usa solo uno de --serve o --join.")
+        if not args.serve and not args.join:
+            raise UsageError("`tgc login lan` requiere --serve o --join.")
+        return _cmd_link_lan(ctx, args, "serve" if args.serve else "join", kind="login")
+    if args.serve or args.join:
+        raise UsageError("--serve y --join solo se usan con `tgc login lan`.")
+
+    api_base = getattr(args, "api_base", None) or None
+    if api_base:
+        _save_api_base(ctx, api_base)
+    token = (getattr(args, "token", None) or os.environ.get("TGC_BOT_TOKEN") or "").strip() or None
+    if token is None and _load_saved_token(ctx) is None:
+        raise CliError(
+            "not_linked",
+            "No hay token del bot guardado. Ejecuta `tgc set token` primero "
+            "(o pasa --token / TGC_BOT_TOKEN).",
+            EXIT_NOT_LINKED,
+        )
+    timeout = _link_timeout(ctx, args)
+    result = _perform_login(
+        ctx,
+        method=method,
+        token=token,
+        force=bool(args.force),
+        timeout=timeout,
+        render_qr=not bool(args.no_qr),
+        api_base=api_base,
+    )
+    return _finish_auth(ctx, result, kind="login")
+
+
+def _cmd_logout(ctx: _Ctx, args: argparse.Namespace) -> int:
+    linker = _linker_auth(ctx, "logout")
+    delete_token = bool(getattr(args, "all", False))
+    if not args.yes:
+        suffix = "Tambien se borrara el token. " if delete_token else "El token se conserva. "
+        if not _confirm(ctx, f"¿Cerrar la sesion? {suffix}[s/N] "):
+            raise CliError("cancelled", "Operacion cancelada por el usuario.", EXIT_ERROR)
+    result = dict(_call_linker(linker, "logout", delete_token=delete_token) or {})
+    payload = {
+        "ok": True,
+        "logged_out": bool(result.get("logged_out")),
+        "token_removed": bool(result.get("token_removed")),
+        "backup": result.get("backup"),
+    }
+    info = _paths_info(ctx)
+
+    def human() -> None:
+        if payload["logged_out"]:
+            _out_line(f"{_paint(ctx, '✅', 'green')} Sesion cerrada.")
+        else:
+            _out_line("No habia ninguna sesion activa.")
+        if payload["token_removed"]:
+            _out_line(f"  Token eliminado ({info['token_file']}).")
+        else:
+            _out_line(f"  El token se conserva en {info['token_file']} (usa --all para borrarlo).")
+        if payload.get("backup"):
+            _out_line(f"  Backup: {payload['backup']}")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
 def _link_payload(result: Any) -> dict[str, Any]:
     payload = _obj_dict(result)
     payload.setdefault("ok", True)
@@ -1898,6 +2528,12 @@ def _link_payload(result: Any) -> dict[str, Any]:
             )
         if not payload.get("bot_username"):
             payload["bot_username"] = link.get("bot_username")
+        # Seguridad: `token_enc` es un blob interno (en modo plain-b64 decodifica
+        # al token). Nunca debe salir en stdout/JSON.
+        if "token_enc" in link:
+            sanitized = dict(link)
+            sanitized["token_enc"] = None
+            payload["link"] = sanitized
     payload.setdefault("method", None)
     payload.setdefault("pairing_code", None)
     payload.setdefault("deep_link", None)
@@ -1905,35 +2541,8 @@ def _link_payload(result: Any) -> dict[str, Any]:
     return payload
 
 
-def _finish_link(ctx: _Ctx, result: Any, *, timeout: float | None, render_qr: bool) -> int:
-    if render_qr:
-        payload = _obj_dict(result)
-        if not payload.get("qr_ascii") and payload.get("deep_link"):
-            qr_ascii = _render_qr_ascii(str(payload["deep_link"]))
-            if qr_ascii:
-                try:
-                    setattr(result, "qr_ascii", qr_ascii)
-                except Exception:
-                    pass
-    payload = _link_payload(result)
-
-    def human() -> None:
-        bot = payload.get("bot_username") or "bot"
-        _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion completada con @{bot}")
-        owner = payload.get("owner") or {}
-        if isinstance(owner, Mapping) and owner:
-            who = f"@{owner.get('username')}" if owner.get("username") else str(owner.get("user_id") or "?")
-            _out_line(f"  Owner: {who}")
-        _out_line(f"  Metodo: {payload.get('method') or 'token'}")
-
-    _emit(ctx, payload, human)
-    for warning in payload.get("warnings") or []:
-        if warning:
-            ctx.progress(f"Aviso: {warning}")
-    return EXIT_OK
-
-
 def _cmd_link(ctx: _Ctx, args: argparse.Namespace) -> int:
+    """Compat v1.0: atajo ``set token`` + ``login`` en un solo comando."""
     method_pos = getattr(args, "method_pos", None)
     method_flag = getattr(args, "method", None)
     if method_pos and method_flag and method_pos != method_flag:
@@ -1949,173 +2558,112 @@ def _cmd_link(ctx: _Ctx, args: argparse.Namespace) -> int:
     if args.serve or args.join:
         raise UsageError("--serve y --join solo se usan con `tgc link lan`.")
 
-    if method == "qr":
-        return _cmd_link_qr(ctx, args)
-
+    linker = _linker_auth(ctx, "set_token", "login")
     token = (getattr(args, "token", None) or os.environ.get("TGC_BOT_TOKEN") or "").strip()
+    explicit = bool(token)
     if not token:
-        if not sys.stdin.isatty():
-            raise UsageError(
-                "Falta el token: usa --token TOKEN o la variable TGC_BOT_TOKEN "
-                "(no hay TTY para pedirlo de forma oculta)."
-            )
-        try:
-            token = getpass.getpass("Token del bot (@BotFather), no se mostrara: ").strip()
-        except (EOFError, KeyboardInterrupt) as exc:
-            raise CliError("cancelled", "Vinculacion cancelada.", EXIT_ERROR) from exc
-    if not token:
-        raise UsageError("El token esta vacio.")
+        stored = _load_saved_token(ctx)
+        if stored:
+            token = stored
+        else:
+            token = _prompt_token(ctx)
+            explicit = True
+    api_base = getattr(args, "api_base", None) or None
 
+    if explicit:
+        # set token (valida getMe; si falla no se guarda) y luego login lee key.token
+        _call_linker(
+            linker,
+            "set_token",
+            token,
+            encrypt=None,
+            api_base=api_base,
+            verify=True,
+        )
+    elif api_base:
+        _save_api_base(ctx, api_base)
+
+    login_method = "code" if method in ("token", "code") else method
     timeout = _link_timeout(ctx, args)
     render_qr = method != "code" and not bool(args.no_qr)
-    linker = _new_linker(ctx)
-    api_base = getattr(args, "api_base", None) or None
-    countdown = _Countdown(ctx, timeout)
-    captured: dict[str, Any] = {}
-
-    def on_pairing(provisional: Any) -> None:
-        info = _obj_dict(provisional)
-        for key in ("pairing_code", "deep_link", "qr_ascii", "qr_png", "url", "bot_username"):
-            if info.get(key):
-                captured.setdefault(key, info[key])
-        _show_link_instructions(ctx, provisional, timeout, render_qr=render_qr)
-        countdown.start()
-
-    supports = _param_names(linker, "link_with_token")
     try:
-        try:
-            if supports is not None and "on_pairing" in supports:
-                result = linker.link_with_token(
-                    token,
-                    api_base=api_base,
-                    method=method,
-                    force=bool(args.force),
-                    pair_timeout=timeout,
-                    render_qr=render_qr,
-                    on_pairing=on_pairing,
-                )
-            else:
-                raise TypeError("on_pairing no soportado")
-        except TypeError as exc:
-            text = str(exc)
-            if "on_pairing" not in text and "unexpected keyword" not in text:
-                raise
-            if supports is not None and "on_pairing" in supports:
-                # La firma dice aceptarlo pero la implementacion no: degradamos.
-                ctx.progress(
-                    "Aviso: esta version de linker no acepta on_pairing; "
-                    "las instrucciones se mostraran al terminar."
-                )
-            else:
-                ctx.progress(
-                    "Aviso: esta version de linker no soporta on_pairing; "
-                    "las instrucciones se mostraran al terminar."
-                )
-            result = linker.link_with_token(
-                token,
-                api_base=api_base,
-                method=method,
-                force=bool(args.force),
-                pair_timeout=timeout,
-                render_qr=render_qr,
-            )
-            _show_link_instructions(ctx, result, timeout, render_qr=render_qr)
-    finally:
-        countdown.stop()
-    _merge_pairing_capture(result, captured)
-    return _finish_link(ctx, result, timeout=timeout, render_qr=render_qr)
+        result = _perform_login(
+            ctx,
+            method=login_method,
+            token=None if explicit else token,
+            force=bool(args.force),
+            timeout=timeout,
+            render_qr=render_qr,
+            api_base=api_base,
+        )
+    except Exception as exc:
+        if _is_link_error(exc, "already_linked"):
+            # Compat v1.0: el mensaje menciona "vinculado".
+            raise CliError(
+                "already_linked",
+                "ya hay un bot vinculado/una sesion iniciada; usa --force para volver a vincular.",
+                EXIT_CONFLICT,
+            ) from exc
+        raise
+    return _finish_auth(ctx, result, kind="link", method_override=method)
 
 
-def _cmd_link_qr(ctx: _Ctx, args: argparse.Namespace) -> int:
-    timeout = _link_timeout(ctx, args)
-    render_qr = not bool(args.no_qr)
-    linker = _new_linker(ctx)
-    api_base = getattr(args, "api_base", None) or None
-    countdown = _Countdown(ctx, timeout)
-    captured: dict[str, Any] = {}
-
-    def on_pairing(provisional: Any) -> None:
-        info = _obj_dict(provisional)
-        for key in ("pairing_code", "deep_link", "qr_ascii", "qr_png", "url", "bot_username"):
-            if info.get(key):
-                captured.setdefault(key, info[key])
-        _show_link_instructions(ctx, provisional, timeout, render_qr=render_qr)
-        countdown.start()
-
-    supports = _param_names(linker, "link_qr")
-    try:
-        try:
-            if supports is not None and "on_pairing" in supports:
-                result = linker.link_qr(
-                    token=getattr(args, "token", None) or None,
-                    api_base=api_base,
-                    force=bool(args.force),
-                    timeout=timeout,
-                    on_pairing=on_pairing,
-                )
-            else:
-                raise TypeError("on_pairing no soportado")
-        except TypeError as exc:
-            text = str(exc)
-            if "on_pairing" not in text and "unexpected keyword" not in text:
-                raise
-            ctx.progress(
-                "Aviso: esta version de linker no soporta on_pairing; "
-                "las instrucciones se mostraran al terminar."
-            )
-            result = linker.link_qr(
-                token=getattr(args, "token", None) or None,
-                api_base=api_base,
-                force=bool(args.force),
-                timeout=timeout,
-            )
-            _show_link_instructions(ctx, result, timeout, render_qr=render_qr)
-    finally:
-        countdown.stop()
-    _merge_pairing_capture(result, captured)
-    return _finish_link(ctx, result, timeout=timeout, render_qr=render_qr)
-
-
-def _cmd_link_lan(ctx: _Ctx, args: argparse.Namespace, role: str) -> int:
+def _cmd_link_lan(ctx: _Ctx, args: argparse.Namespace, role: str, *, kind: str = "link") -> int:
     timeout = _link_timeout(ctx, args)
     linker = _new_linker(ctx)
-    if role == "serve" and not args.yes and not sys.stdin.isatty():
+    if role == "serve" and not args.yes and not _stdin_has_console():
         raise CliError(
             "denied",
-            "Publicar el link por LAN requiere aprobacion explicita: usa --yes.",
+            "Publicar la sesion por LAN requiere aprobacion explicita: usa --yes.",
             EXIT_DENIED,
         )
-    try:
-        result = linker.link_lan(
-            role=role,
-            code=getattr(args, "code", None),
-            peer=getattr(args, "peer", None),
-            timeout=timeout,
-            auto_approve=bool(args.yes),
-        )
-    except TypeError:
-        result = linker.link_lan(
-            role=role,
-            code=getattr(args, "code", None),
-            peer=getattr(args, "peer", None),
-            timeout=timeout,
-        )
+    result = _call_linker(
+        linker,
+        "link_lan",
+        role=role,
+        code=getattr(args, "code", None),
+        peer=getattr(args, "peer", None),
+        timeout=timeout,
+        auto_approve=bool(args.yes),
+    )
     payload = _link_payload(result)
+    info = _paths_info(ctx)
+    session = _session_summary(ctx)
+    if payload.get("logged_in") is None:
+        payload["logged_in"] = bool(session.get("logged_in", kind == "login" and role == "join"))
+    if not payload.get("token_file"):
+        payload["token_file"] = info["token_file"]
+    if not payload.get("secrets_file"):
+        payload["secrets_file"] = info["secrets_file"]
+    if not payload.get("session"):
+        payload["session"] = session or None
+    if kind == "link":
+        payload.setdefault("method", "lan")
+    command = "link" if kind == "link" else "login"
 
     def human() -> None:
         if role == "serve":
-            _out_line(f"{_paint(ctx, '✅', 'green')} Link publicado para transferencia LAN.")
+            if kind == "link":
+                _out_line(f"{_paint(ctx, '✅', 'green')} Link publicado para transferencia LAN.")
+            else:
+                _out_line(f"{_paint(ctx, '✅', 'green')} Sesion publicada para transferencia LAN.")
             code = payload.get("pairing_code")
             if code:
                 _out_line(f"  Código de vinculación: {code}")
-                _out_line(f"  En el otro equipo: tgc link lan --join --code {code}")
+                _out_line(f"  En el otro equipo: tgc {command} lan --join --code {code}")
             else:
-                _out_line("  En el otro equipo: tgc link lan --join --code <CODIGO>")
+                _out_line(f"  En el otro equipo: tgc {command} lan --join --code <CODIGO>")
         else:
-            _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion recibida por LAN.")
-            bot = payload.get("bot_username")
+            if kind == "link":
+                _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion recibida por LAN.")
+            else:
+                _out_line(f"{_paint(ctx, '✅', 'green')} Sesion recibida por LAN.")
+            bot = payload.get("bot_username") or (payload.get("session") or {}).get("bot", {}).get("username")
             if bot:
                 _out_line(f"  Bot: @{bot}")
+            owner = payload.get("owner") or {}
+            if isinstance(owner, Mapping) and owner.get("username"):
+                _out_line(f"  Owner: @{owner['username']}")
         for warning in payload.get("warnings") or []:
             if warning:
                 ctx.progress(f"Aviso: {warning}")
@@ -2125,7 +2673,7 @@ def _cmd_link_lan(ctx: _Ctx, args: argparse.Namespace, role: str) -> int:
 
 
 def _confirm(ctx: _Ctx, prompt: str) -> bool:
-    if not sys.stdin.isatty():
+    if not _stdin_has_console():
         ctx.progress("Sin TTY para confirmar: continuando (equivalente a --yes).")
         return True
     try:
@@ -2136,24 +2684,40 @@ def _confirm(ctx: _Ctx, prompt: str) -> bool:
 
 
 def _cmd_unlink(ctx: _Ctx, args: argparse.Namespace) -> int:
-    linker = _new_linker(ctx)
-    if not args.yes and not _confirm(ctx, "¿Desvincular el bot y borrar el token? [s/N] "):
+    """Compat v1.0: ``unlink`` = ``logout --all``; ``--keep-token`` = ``logout``."""
+    linker = _linker_auth(ctx, "logout")
+    keep_token = bool(args.keep_token)
+    if not args.yes and not _confirm(
+        ctx,
+        "¿Cerrar la sesion y borrar el token? [s/N] " if not keep_token else "¿Cerrar la sesion? [s/N] ",
+    ):
         raise CliError("cancelled", "Operacion cancelada por el usuario.", EXIT_ERROR)
-    unlinked = True
     try:
-        linker.unlink(keep_token=bool(args.keep_token))
+        result = dict(_call_linker(linker, "logout", delete_token=not keep_token) or {})
     except Exception as exc:
         if _is_link_error(exc, "not_linked"):
-            unlinked = False
+            result = {"logged_out": False, "token_removed": False, "backup": None}
         else:
             raise
-    payload = {"ok": True, "unlinked": unlinked, "kept_token": bool(args.keep_token)}
+    logged_out = bool(result.get("logged_out"))
+    token_removed = bool(result.get("token_removed"))
+    unlinked = logged_out or token_removed
+    payload = {
+        "ok": True,
+        "unlinked": unlinked,
+        "kept_token": keep_token,
+        "logged_out": logged_out,
+        "token_removed": token_removed,
+        "backup": result.get("backup"),
+    }
 
     def human() -> None:
         if unlinked:
             _out_line(f"{_paint(ctx, '✅', 'green')} Vinculacion eliminada.")
-            if args.keep_token:
-                _out_line("  El token se conservo; solo se borro el owner.")
+            if keep_token:
+                _out_line("  El token se conservo; solo se borro la sesion.")
+            elif result.get("backup"):
+                _out_line(f"  Backup: {result['backup']}")
         else:
             _out_line("No habia ninguna vinculacion que eliminar.")
 
@@ -2190,10 +2754,16 @@ def _cmd_status(ctx: _Ctx, args: argparse.Namespace) -> int:
         status_data = _status_from_disk(link, paths)
     status_data["running"] = bool(running)
     status_data.setdefault("linked", bool(getattr(link, "is_linked", False)))
+    session = _session_summary(ctx)
+    logged_in = bool(session.get("logged_in", status_data.get("linked", getattr(link, "is_linked", False))))
+    paths_info = _paths_info(ctx)
     payload = {
         "ok": True,
         "running": bool(running),
         "linked": bool(status_data.get("linked", getattr(link, "is_linked", False))),
+        "logged_in": logged_in,
+        "session": session or None,
+        "paths": paths_info,
         "daemon": status_data,
         "home": str(paths.root),
     }
@@ -2210,20 +2780,31 @@ def _cmd_status(ctx: _Ctx, args: argparse.Namespace) -> int:
             )
         else:
             _out_line(f"{_paint(ctx, '○', 'grey')} Daemon: sin daemon")
-        linked = payload["linked"]
-        bot = payload["daemon"].get("bot_username")
-        owner = payload["daemon"].get("owner_username")
-        if linked:
+        if logged_in:
+            bot = session.get("bot_username") or payload["daemon"].get("bot_username")
+            bot = bot or (session.get("bot") or {}).get("username")
+            owner = session.get("owner") or {}
+            owner_name = owner.get("username") if isinstance(owner, Mapping) else None
+            owner_name = owner_name or payload["daemon"].get("owner_username")
             detail = f"si — @{bot}" if bot else "si"
-            if owner:
-                detail += f" (owner @{owner})"
+            if owner_name:
+                detail += f" (owner @{owner_name})"
+            method = session.get("method")
+            if method:
+                detail += f" · login: {method}"
+            _out_line(f"  Logueado: {detail}")
         else:
+            token_present = bool(session.get("token_present"))
             detail = "no"
-        _out_line(f"  Vinculado: {detail}")
+            if token_present:
+                detail += " (hay token guardado pero falta `tgc login`)"
+            _out_line(f"  Logueado: {detail}")
         pending = payload["daemon"].get("pending")
         if pending:
             _out_line(f"  Preguntas pendientes: {pending}")
         _out_line(f"  Home: {payload['home']}")
+        _out_line(f"  Token: {paths_info['token_file']}")
+        _out_line(f"  Sesion: {paths_info['secrets_file']}")
         if not running:
             _out_line(_paint(ctx, "  Pista: `tgc serve` lo arranca (o cualquier comando lo auto-arranca).", "dim"))
 
@@ -2302,46 +2883,114 @@ def _cmd_doctor(ctx: _Ctx, args: argparse.Namespace) -> int:
             add(
                 "crypto",
                 "warn",
-                "sin cryptography: token en base64 (0600) y vinculacion LAN deshabilitada",
+                "sin cryptography: --encrypt no disponible (token en texto plano 0600) y LAN deshabilitada",
                 "Instala telegram-cli[crypto] para cifrado real.",
             )
 
-    # Vinculacion
+    # Credenciales v1.1: key.token (token del bot) + secrets.json (sesion)
     link = None
+    session: dict[str, Any] = {}
     config = _optional_module("config")
     if config is None:
-        add("link", "fail", "modulo config no disponible")
+        add("token_file", "fail", "modulo config no disponible")
+        add("session", "fail", "modulo config no disponible")
     else:
         try:
             link = config.load_link(paths)
-            if getattr(link, "is_linked", False):
-                owner = getattr(link, "owner", None)
-                who = (
-                    f"@{getattr(owner, 'username', '')}"
-                    if owner and getattr(owner, "username", None)
-                    else str(getattr(owner, "user_id", "?"))
-                )
-                add("link", "ok", f"vinculado a @{getattr(link, 'bot_username', '?')} (owner {who})")
-            else:
-                add("link", "warn", "sin vincular", "Ejecuta `tgc link`.")
         except Exception as exc:
-            add("link", "fail", f"no se pudo leer link.json: {_redact(exc)}")
+            add("session", "fail", f"no se pudo leer la sesion: {_redact(exc)}")
+            link = None
+        session = _session_summary(ctx)
+        token_info = _paths_info(ctx)
+        token_path = Path(token_info["token_file"])
 
-    # Token (getMe redactado)
-    if link is not None and getattr(link, "is_linked", False):
+        # key.token: existe / permisos / cifrado
+        exists = False
         try:
-            token = crypto.decrypt_secret(paths, link.token_enc) if crypto is not None else ""
-            api = _require_module("api")
-            client = api.TelegramAPI(
-                token,
-                base_url=getattr(link, "api_base", API_BASE_DEFAULT) or API_BASE_DEFAULT,
-                timeout=10.0,
-                retries=1,
+            exists = token_path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            add("token_file", "warn", f"no existe {token_path}", "Ejecuta `tgc set token`.")
+        else:
+            encrypted = bool(session.get("token_encrypted"))
+            if not encrypted:
+                try:
+                    first = token_path.read_text(encoding="utf-8", errors="replace").lstrip()[:1]
+                    encrypted = first == "{"
+                except OSError:
+                    encrypted = False
+            detail = str(token_path)
+            detail += " · cifrado AES-256-GCM" if encrypted else " · texto plano 0600"
+            perms_ok = True
+            if os.name == "posix":
+                try:
+                    mode = token_path.stat().st_mode & 0o777
+                    perms_ok = (mode & 0o077) == 0
+                    detail += f" · permisos {oct(mode)[2:]}"
+                except OSError:
+                    perms_ok = False
+            add(
+                "token_file",
+                "ok" if (encrypted and perms_ok) else "warn",
+                detail,
+                None
+                if encrypted and perms_ok
+                else (
+                    "Sugerencia: `tgc set token --encrypt` para cifrar el token."
+                    if not encrypted
+                    else "Ajusta permisos a 0600: chmod 600 key.token"
+                ),
             )
-            me = client.get_me()
-            username = (me or {}).get("username") if isinstance(me, Mapping) else None
-            redacted = _redact(token)
-            add("token", "ok", f"getMe OK: @{username or '?'} (token {redacted})")
+
+        # secrets.json: sesion (owner) valida
+        if session.get("logged_in"):
+            bot = session.get("bot") or {}
+            owner = session.get("owner") or {}
+            if owner.get("username"):
+                who = f"@{owner.get('username')}"
+            else:
+                who = str(owner.get("user_id") or "?")
+            method = session.get("method") or "?"
+            add(
+                "session",
+                "ok",
+                f"sesion iniciada: @{bot.get('username') or '?'} (owner {who}, metodo {method}) "
+                f"· api_base {session.get('api_base') or API_BASE_DEFAULT}",
+            )
+        elif session.get("token_present"):
+            add(
+                "session",
+                "warn",
+                "token guardado pero sin sesion (owner)",
+                "Ejecuta `tgc login` para vincular tu cuenta.",
+            )
+        else:
+            add(
+                "session",
+                "warn",
+                "sin token ni sesion",
+                "Ejecuta `tgc set token` y luego `tgc login` (o `tgc link`).",
+            )
+
+    # Token (getMe redactado) si hay token guardado
+    if not bool(session.get("token_present")):
+        add("token", "warn", "sin token (no autenticado)")
+    else:
+        try:
+            token = _load_saved_token(ctx) or ""
+            if not token:
+                raise CliError("not_linked", "el token guardado esta vacio", EXIT_NOT_LINKED)
+            api = _require_module("api")
+            api_base = (
+                session.get("api_base")
+                or (getattr(link, "api_base", None) if link is not None else None)
+                or API_BASE_DEFAULT
+            )
+            client = api.TelegramAPI(token, base_url=api_base, timeout=10.0, retries=1)
+            me = client.get_me() or {}
+            username = me.get("username") if isinstance(me, Mapping) else None
+            add("token", "ok", f"getMe OK: @{username or '?'} (token {_redact(token)})")
         except Exception as exc:
             api_module = _optional_module("api")
             telegram_error = getattr(api_module, "TelegramError", None) if api_module else None
@@ -2351,12 +3000,10 @@ def _cmd_doctor(ctx: _Ctx, args: argparse.Namespace) -> int:
                 "token",
                 "fail" if hard_fail else "warn",
                 f"getMe fallo: {_redact(exc)}",
-                "Revisa el token; si cambio, `tgc link --force`."
+                "Revisa el token: `tgc set token` (y `tgc login --force`)."
                 if hard_fail
                 else "Puede ser un problema de red o del api_base.",
             )
-    else:
-        add("token", "warn", "sin token (no vinculado)")
 
     # Daemon
     transport = _optional_module("transport")
@@ -3296,6 +3943,9 @@ def _cmd_commands(ctx: _Ctx, args: argparse.Namespace) -> int:
 # Dispatch y main
 # ---------------------------------------------------------------------------
 _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
+    "set": _cmd_set,
+    "login": _cmd_login,
+    "logout": _cmd_logout,
     "link": _cmd_link,
     "unlink": _cmd_unlink,
     "status": _cmd_status,
@@ -3327,6 +3977,8 @@ def _resolve_handler(args: argparse.Namespace) -> Callable[[_Ctx, argparse.Names
         raise UsageError("Falta un comando. Usa `tgc --help` para ver los disponibles.")
     if command == "inbox" and not getattr(args, "inbox_command", None):
         raise UsageError("`tgc inbox` requiere un subcomando: list o get.")
+    if command == "set" and not getattr(args, "set_command", None):
+        raise UsageError("`tgc set` requiere un subcomando: token o api-base.")
     if command == "config" and not getattr(args, "config_command", None):
         raise UsageError("`tgc config` requiere un subcomando: show, get o set.")
     handler = _HANDLERS.get(str(command))

@@ -1,45 +1,90 @@
-"""Estado local de ``telegram-cli`` bajo ``Paths.root``.
+"""Estado local de ``telegram-cli`` bajo ``Paths.root`` (layout v1.1).
 
-Reglas que implementa este modulo:
+Almacenamiento separado en dos piezas (peticion del usuario en v1.1):
 
-* ``TGC_HOME`` manda sobre ``~/.telegram-cli`` (los tests siempre usan un tmp).
-* Escrituras atomicas (``tempfile`` + ``os.replace``) para no dejar JSON a
-  medias si el proceso muere; permisos ``0600`` en ``link.json``,
-  ``settings.json`` y ``key`` (en POSIX).
-* Lectura tolerante: un JSON corrupto no rompe el CLI, devuelve el default.
-* Lock de instancia unica con ``msvcrt`` (Windows) o ``fcntl`` (POSIX).
+* ``key.token`` → **token del bot** (lo escribe ``tgc set token``). Texto plano
+  con permisos ``0600`` por defecto (mismo modelo que ``~/.ssh`` o
+  ``~/.aws/credentials``); si el contenido empieza por ``{`` se interpreta como
+  blob cifrado ``{"v":1,"alg":"aes-256-gcm","nonce":...,"data":...}``.
+* ``secrets.json`` → **sesion / cuenta de destino** (la escribe ``tgc login``)
+  mas ``api_base`` y el pairing en curso. **NUNCA** contiene el token.
+* ``key`` → clave local de 32 B (solo si algo va cifrado).
+* ``link.json`` → layout **legacy** v1.0; ``migrate_legacy`` lo convierte al
+  layout nuevo y lo renombra a ``link.json.migrated`` (idempotente).
 
-Nada de este modulo hace I/O al importarse.
+``load_link``/``save_link`` siguen existiendo como **vista compuesta** (un
+``LinkInfo`` con ``token_enc`` + ``owner`` + ``pairing``) para no tocar los
+consumidores internos (daemon/linker/cli), delegando en los archivos nuevos.
+
+Reglas generales:
+
+* ``TGC_HOME`` manda sobre ``~/.tgc`` (los tests siempre usan un tmp). El
+  parametro explicito ``home`` manda sobre ambos.
+* Escrituras atomicas (``tempfile`` + ``os.replace``) y permisos ``0600``.
+* Lectura tolerante: un JSON corrupto no rompe el CLI.
+* Import de ``crypto`` **perezoso dentro de funciones** (config <-> crypto tiene
+  ciclo si se importa a nivel de modulo).
+* Nada de I/O al importarse el modulo.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from . import errors
-from .protocol import ENV_HOME, LinkInfo, Settings
+from .protocol import (
+    API_BASE_DEFAULT,
+    ENV_HOME,
+    LinkInfo,
+    Owner,
+    PairingState,
+    Settings,
+    from_dict,
+    now,
+    to_dict,
+)
 
 __all__ = [
     "Paths",
     "ConfigError",
+    "DEFAULT_HOME_DIRNAME",
+    "LEGACY_HOME_DIRNAME",
+    "ENV_LEGACY_HOME",
     "resolve_home",
+    # v1.1 credenciales separadas
+    "load_token",
+    "save_token",
+    "delete_token",
+    "token_fingerprint",
+    "token_encrypted",
+    "load_secrets",
+    "save_secrets",
+    "session_summary",
+    "migrate_legacy",
+    "backup_credentials",
+    # vista compuesta compatible
     "load_link",
     "save_link",
+    # utilidades de estado
     "load_settings",
     "save_settings",
     "load_state",
     "save_state",
     "atomic_write_json",
+    "atomic_write_bytes",
     "read_json",
     "file_lock",
     "pid_alive",
+    "mkdir_private",
 ]
 
 log = logging.getLogger(__name__)
@@ -48,18 +93,20 @@ log = logging.getLogger(__name__)
 # que la definicion de la seccion 1 del contrato.
 ConfigError = errors.ConfigError
 
-DEFAULT_HOME_DIRNAME = ".telegram-cli"
+DEFAULT_HOME_DIRNAME = ".tgc"
+LEGACY_HOME_DIRNAME = ".telegram-cli"
+ENV_LEGACY_HOME = "TGC_LEGACY_HOME"
+
 _MISSING = object()
+_TOKEN_ENC_ALG = "aes-256-gcm"
+_TOKEN_PLAIN_ALG = "plain-b64"
 
 
 # ---------------------------------------------------------------------------
 # Rutas
 # ---------------------------------------------------------------------------
 def resolve_home(home: str | os.PathLike[str] | None = None) -> Path:
-    """Resuelve el home del estado: ``TGC_HOME`` > ``~/.telegram-cli``.
-
-    Un ``home`` explicito tiene prioridad sobre el entorno (util para tests).
-    """
+    """Resuelve el home del estado: ``home`` > ``TGC_HOME`` > ``~/.tgc``."""
     if home is not None:
         raw = os.fspath(home)
     else:
@@ -69,12 +116,29 @@ def resolve_home(home: str | os.PathLike[str] | None = None) -> Path:
     return Path(os.path.expanduser(f"~/{DEFAULT_HOME_DIRNAME}")).resolve()
 
 
+def _resolve_legacy_home() -> Path | None:
+    """Home legacy de migracion (``TGC_LEGACY_HOME`` o ``~/.telegram-cli``)."""
+    raw = os.environ.get(ENV_LEGACY_HOME) or ""
+    if raw:
+        return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve()
+    return None
+
+
 class Paths:
     """Todas las rutas de estado del producto, derivadas de un unico root."""
 
     def __init__(self, home: str | os.PathLike[str] | None = None) -> None:
+        # Se guarda de donde salio el home para decidir si es seguro leer el
+        # ``~/.telegram-cli`` real durante la migracion (v1.1).
+        self._explicit_home = home is not None
+        self._env_home = bool(os.environ.get(ENV_HOME))
         self.root: Path = resolve_home(home)
-        self.link_file: Path = self.root / "link.json"
+        # -- credenciales v1.1 -------------------------------------------------
+        self.token_file: Path = self.root / "key.token"
+        self.secrets_file: Path = self.root / "secrets.json"
+        self.legacy_link_file: Path = self.root / "link.json"
+        self.backups_dir: Path = self.root / "backups"
+        # -- estado general ----------------------------------------------------
         self.settings_file: Path = self.root / "settings.json"
         self.state_file: Path = self.root / "state.json"
         self.key_file: Path = self.root / "key"
@@ -86,7 +150,6 @@ class Paths:
         self.lock_file: Path = self.root / "tgc.lock"
         self.daemon_info_file: Path = self.runtime_dir / "daemon.json"
         self.log_file: Path = self.logs_dir / "daemon.log"
-        self.link_backup_file: Path = self.root / "link.bak"
 
     # -- utilidades ---------------------------------------------------------
     def __repr__(self) -> str:  # pragma: no cover - trivial
@@ -96,12 +159,15 @@ class Paths:
         return str(self.root)
 
     def ensure(self) -> None:
-        """Crea los directorios necesarios de forma idempotente.
-
-        En POSIX los directorios propios se crean con permisos ``0700`` (el
-        contenido incluye el token cifrado y la clave local).
-        """
-        dirs = (self.root, self.inbox_dir, self.logs_dir, self.runtime_dir, self.pairing_dir)
+        """Crea los directorios necesarios de forma idempotente (0700 POSIX)."""
+        dirs = (
+            self.root,
+            self.inbox_dir,
+            self.logs_dir,
+            self.runtime_dir,
+            self.pairing_dir,
+            self.backups_dir,
+        )
         for directory in dirs:
             mkdir_private(directory)
 
@@ -131,6 +197,18 @@ def _chmod_best_effort(path: Path, mode: int) -> None:
         os.chmod(path, mode)
     except OSError:  # pragma: no cover - FS exoticos
         log.debug("no se pudo ajustar permisos de %s", path)
+
+
+def _file_mode(path: Path) -> int | None:
+    """Permisos del archivo (POSIX) o ``None`` si no aplica/no existe."""
+    if os.name != "posix":
+        return None
+    try:
+        import stat
+
+        return stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +254,7 @@ def atomic_write_json(path: Path, data: object, *, mode: int = 0o600) -> None:
 
 
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Igual que :func:`atomic_write_json` pero para bytes (clave local)."""
+    """Igual que :func:`atomic_write_json` pero para bytes (token/clave)."""
     path = Path(path)
     mkdir_private(path.parent)
     fd, tmp_name = tempfile.mkstemp(
@@ -209,25 +287,564 @@ def read_json(path: Path, default: Any = None) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# link / settings / state
+# Token del bot (key.token)
+# ---------------------------------------------------------------------------
+def token_fingerprint(token: str) -> str:
+    """Huella estable y no reversible del token: ``sha256:`` + 16 hex."""
+    clean = str(token or "").strip()
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+    return f"sha256:{digest}"
+
+
+def _read_token_text(paths: Paths) -> str | None:
+    """Contenido crudo de ``key.token`` (sin descifrar); ``None`` si no existe."""
+    try:
+        text = paths.token_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConfigError(f"no se pudo leer {paths.token_file}: {exc.strerror}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"{paths.token_file} no es texto UTF-8 válido",
+            hint="volvé a ejecutar `tgc set token`",
+        ) from exc
+    text = text.strip()
+    return text or None
+
+
+def _token_blob(text: str) -> dict[str, Any] | None:
+    """Si ``text`` parece un blob cifrado JSON, lo devuelve; si no, ``None``."""
+    candidate = text.lstrip()
+    if not candidate.startswith("{"):
+        return None
+    try:
+        blob = json.loads(candidate)
+    except ValueError:
+        return None
+    return dict(blob) if isinstance(blob, dict) else None
+
+
+def token_encrypted(paths: Paths) -> bool:
+    """``True`` si ``key.token`` es un blob AES-256-GCM (cifrado real)."""
+    try:
+        text = _read_token_text(paths)
+    except ConfigError:
+        return False
+    if text is None:
+        return False
+    blob = _token_blob(text)
+    return bool(blob and str(blob.get("alg") or "") == _TOKEN_ENC_ALG)
+
+
+def load_token(paths: Paths) -> str | None:
+    """Token del bot en claro (descifra si ``key.token`` es un blob); ``None`` si no hay."""
+    text = _read_token_text(paths)
+    if text is None:
+        return None
+    blob = _token_blob(text)
+    if blob is None:
+        if text.lstrip().startswith("{"):
+            raise ConfigError(
+                f"{paths.token_file.name} parece un blob cifrado pero es JSON inválido",
+                hint="volvé a ejecutar `tgc set token`",
+            )
+        return text
+    from . import crypto  # import perezoso: evita el ciclo config <-> crypto
+
+    try:
+        return crypto.decrypt_secret(paths, blob)
+    except errors.TgcError as exc:
+        raise ConfigError(
+            f"no se pudo descifrar {paths.token_file.name}",
+            hint="volvé a ejecutar `tgc set token` (o revisá que exista `key`)",
+        ) from exc
+
+
+def save_token(
+    paths: Paths,
+    token: str,
+    *,
+    encrypt: bool | None = None,
+    api_base: str | None = None,
+) -> dict[str, Any]:
+    """Guarda el token del bot (atomico, 0600). No valida en red.
+
+    ``encrypt=None`` conserva el modo actual; ``True/False`` lo fuerza. Si se
+    pide cifrar pero falta ``cryptography`` se degrada a texto plano avisando.
+    ``api_base`` se persiste en ``secrets.json`` sin tocar la sesion.
+    """
+    if not isinstance(token, str):
+        raise ConfigError("el token del bot debe ser texto")
+    clean = token.strip()
+    if not clean:
+        raise ConfigError("el token del bot está vacío")
+    paths.ensure()
+    current_encrypted = token_encrypted(paths)
+    want_encrypt = current_encrypted if encrypt is None else bool(encrypt)
+    blob: dict[str, Any] | None = None
+    if want_encrypt:
+        from . import crypto  # import perezoso
+
+        if not crypto.has_crypto_backend():
+            log.warning(
+                "se pidió guardar el token cifrado pero falta `cryptography`; "
+                "se guarda en texto plano 0600"
+            )
+            want_encrypt = False
+        else:
+            try:
+                candidate = crypto.encrypt_secret(paths, clean)
+            except errors.TgcError as exc:
+                raise ConfigError(f"no se pudo cifrar el token: {exc}") from exc
+            if isinstance(candidate, dict) and str(candidate.get("alg") or "") == _TOKEN_ENC_ALG:
+                blob = candidate
+            else:  # pragma: no cover - backend cambiando en caliente
+                want_encrypt = False
+    if want_encrypt and blob is not None:
+        raw = json.dumps(blob, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        atomic_write_bytes(paths.token_file, raw, mode=0o600)
+        encrypted = True
+    else:
+        raw = clean.encode("utf-8")
+        atomic_write_bytes(paths.token_file, raw, mode=0o600)
+        encrypted = False
+    if api_base is not None:
+        _update_api_base(paths, str(api_base))
+    return {
+        "path": str(paths.token_file),
+        "encrypted": bool(encrypted),
+        "fingerprint": token_fingerprint(clean),
+        "bytes": len(raw),
+    }
+
+
+def delete_token(paths: Paths) -> bool:
+    """Borra ``key.token``. Devuelve ``True`` si existia."""
+    try:
+        paths.token_file.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ConfigError(
+            f"no se pudo borrar {paths.token_file}: {exc.strerror}"
+        ) from exc
+
+
+def _update_api_base(paths: Paths, api_base: str) -> None:
+    """Persiste ``api_base`` en ``secrets.json`` preservando la sesion."""
+    secrets = load_secrets(paths)
+    if not secrets:
+        secrets = {"version": 1, "session": None, "pairing": None}
+    secrets["version"] = int(secrets.get("version") or 1)
+    secrets["api_base"] = str(api_base or API_BASE_DEFAULT)
+    secrets.setdefault("session", None)
+    secrets.setdefault("pairing", None)
+    save_secrets(paths, secrets)
+
+
+# ---------------------------------------------------------------------------
+# Sesion / pairing (secrets.json)
+# ---------------------------------------------------------------------------
+def load_secrets(paths: Paths) -> dict[str, Any]:
+    """Lee ``secrets.json`` de forma tolerante: corrupto/ausente -> ``{}``."""
+    raw = read_json(paths.secrets_file, default=_MISSING)
+    if raw is _MISSING or not isinstance(raw, dict):
+        return {}
+    return dict(raw)
+
+
+def save_secrets(paths: Paths, data: Mapping[str, Any]) -> None:
+    """Guarda ``secrets.json`` de forma atomica y con permisos ``0600``."""
+    if not isinstance(data, Mapping):
+        raise ConfigError("save_secrets espera un mapping")
+    paths.ensure()
+    atomic_write_json(paths.secrets_file, dict(data), mode=0o600)
+
+
+def _session_owner_dict(owner: Owner) -> dict[str, Any]:
+    return {
+        "user_id": owner.user_id,
+        "chat_id": owner.chat_id,
+        "username": owner.username,
+        "first_name": owner.first_name,
+    }
+
+
+def _session_bot_dict(
+    bot_id: int | None, bot_username: str | None, bot_name: str | None
+) -> dict[str, Any]:
+    return {"id": bot_id, "username": bot_username, "name": bot_name}
+
+
+def _session_dict(
+    paths: Paths,
+    link: LinkInfo,
+    *,
+    token_text: str | None,
+    existing: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Construye ``secrets.session`` a partir de un ``LinkInfo`` (o ``None``)."""
+    if link.owner is None:
+        return None
+    previous = existing if isinstance(existing, Mapping) else {}
+    created = 0.0
+    try:
+        created = float(previous.get("created_at") or 0.0)
+    except (TypeError, ValueError):
+        created = 0.0
+    logged_in = float(link.linked_at or created or now())
+    fingerprint = ""
+    if token_text:
+        fingerprint = token_fingerprint(token_text)
+    elif isinstance(previous.get("token_fingerprint"), str):
+        fingerprint = str(previous["token_fingerprint"])
+    return {
+        "created_at": created or logged_in,
+        "logged_in_at": logged_in,
+        "method": str(link.link_method or previous.get("method") or "token"),
+        "bot": _session_bot_dict(link.bot_id, link.bot_username, link.bot_name),
+        "owner": _session_owner_dict(link.owner),
+        "token_fingerprint": fingerprint,
+        "token_encrypted": token_encrypted(paths),
+    }
+
+
+def session_summary(paths: Paths) -> dict[str, Any]:
+    """Resumen JSON-friendly de la sesion y el token para CLI/doctor."""
+    try:
+        migrate_legacy(paths)
+    except Exception:  # pragma: no cover - la migracion nunca debe romper status
+        log.debug("migración legacy falló al resumir la sesión", exc_info=True)
+    secrets = load_secrets(paths)
+    session = secrets.get("session")
+    session = dict(session) if isinstance(session, Mapping) else None
+    token_present = False
+    encrypted = False
+    fingerprint: str | None = None
+    try:
+        text = _read_token_text(paths)
+        token_present = text is not None
+        if text is not None:
+            blob = _token_blob(text)
+            encrypted = bool(blob and str(blob.get("alg") or "") == _TOKEN_ENC_ALG)
+            token = load_token(paths)
+            fingerprint = token_fingerprint(token) if token else None
+    except (ConfigError, errors.TgcError):
+        token_present = paths.token_file.is_file()
+    bot = session.get("bot") if session else None
+    owner = session.get("owner") if session else None
+    bot_dict = dict(bot) if isinstance(bot, Mapping) else None
+    owner_dict = dict(owner) if isinstance(owner, Mapping) else None
+    return {
+        "logged_in": bool(session and owner_dict),
+        "bot": bot_dict,
+        "owner": owner_dict,
+        "method": session.get("method") if session else None,
+        "logged_in_at": session.get("logged_in_at") if session else None,
+        "api_base": str(secrets.get("api_base") or API_BASE_DEFAULT),
+        "token_present": bool(token_present),
+        "token_encrypted": bool(encrypted),
+        "token_fingerprint": fingerprint,
+        "token_mode": _file_mode(paths.token_file),
+        "token_file": str(paths.token_file),
+        "secrets_file": str(paths.secrets_file),
+        "home": str(paths.root),
+    }
+
+
+def backup_credentials(paths: Paths) -> Path:
+    """Copia token+sesion a ``backups/<UTC ts>/`` y devuelve el directorio."""
+    paths.ensure()
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = paths.backups_dir / stamp
+    counter = 1
+    while destination.exists():
+        destination = paths.backups_dir / f"{stamp}-{counter}"
+        counter += 1
+    mkdir_private(destination)
+    copied = False
+    for source in (paths.token_file, paths.secrets_file):
+        try:
+            if not source.is_file():
+                continue
+            target = destination / source.name
+            shutil.copyfile(source, target)
+            _chmod_best_effort(target, 0o600)
+            copied = True
+        except OSError as exc:  # pragma: no cover - permisos/disco
+            log.warning("no se pudo respaldar %s: %s", source, exc)
+    if copied:
+        log.info("credenciales respaldadas en %s", destination)
+    return destination
+
+
+# ---------------------------------------------------------------------------
+# Migracion v1.0 -> v1.1
+# ---------------------------------------------------------------------------
+def _legacy_sources(paths: Paths) -> list[tuple[Paths, Path]]:
+    """Pares (paths_de_origen, link.json) candidatos a migrar, en orden."""
+    sources: list[tuple[Paths, Path]] = []
+    try:
+        if paths.legacy_link_file.is_file():
+            sources.append((paths, paths.legacy_link_file))
+    except OSError:  # pragma: no cover - FS raro
+        pass
+    override = _resolve_legacy_home()
+    legacy_root: Path | None = override
+    if legacy_root is None and not paths._explicit_home and not paths._env_home:
+        legacy_root = Path(os.path.expanduser(f"~/{LEGACY_HOME_DIRNAME}")).resolve()
+    if legacy_root is not None and legacy_root != paths.root:
+        legacy_paths = Paths(legacy_root)
+        try:
+            if legacy_paths.legacy_link_file.is_file():
+                sources.append((legacy_paths, legacy_paths.legacy_link_file))
+        except OSError:  # pragma: no cover
+            pass
+    return sources
+
+
+def migrate_legacy(paths: Paths) -> bool:
+    """Migra el layout v1.0 (``link.json``) al nuevo; idempotente.
+
+    Devuelve ``True`` si migro algo. El original queda como
+    ``link.json.migrated``. Si ya existe ``key.token`` o ``secrets.json`` no
+    toca nada.
+    """
+    try:
+        if paths.token_file.exists() or paths.secrets_file.exists():
+            return False
+    except OSError:  # pragma: no cover
+        return False
+    for source_paths, legacy_file in _legacy_sources(paths):
+        try:
+            if _migrate_from(source_paths, legacy_file, paths):
+                return True
+        except Exception:  # pragma: no cover - migracion best effort
+            log.warning("no se pudo migrar %s", legacy_file, exc_info=True)
+    return False
+
+
+def _migrate_from(source_paths: Paths, legacy_file: Path, paths: Paths) -> bool:
+    """Migra un unico ``link.json`` legacy. Devuelve ``True`` si lo hizo."""
+    raw = read_json(legacy_file, default=_MISSING)
+    if raw is _MISSING or not isinstance(raw, dict):
+        return False
+    try:
+        old = LinkInfo.from_dict(raw)
+    except (TypeError, ValueError):  # pragma: no cover - defensivo
+        return False
+    if not (
+        old.has_token
+        or old.owner is not None
+        or old.pairing is not None
+        or old.bot_id is not None
+        or old.bot_username
+    ):
+        return False
+    paths.ensure()
+    token_text: str | None = None
+    preserved_blob: dict[str, Any] | None = None
+    from . import crypto  # import perezoso
+
+    if isinstance(old.token_enc, Mapping) and old.token_enc:
+        blob = dict(old.token_enc)
+        algorithm = str(blob.get("alg") or "")
+        try:
+            token_text = crypto.decrypt_secret(source_paths, blob)
+        except errors.TgcError as exc:
+            log.warning("migración: no se pudo descifrar el token legacy: %s", exc)
+            if algorithm == _TOKEN_ENC_ALG and blob.get("nonce") and blob.get("data"):
+                preserved_blob = blob
+        else:
+            if algorithm == _TOKEN_ENC_ALG and crypto.has_crypto_backend():
+                save_token(paths, token_text, encrypt=True)
+            else:
+                save_token(paths, token_text, encrypt=False)
+    if preserved_blob is not None:
+        # Se conserva el ciphertext tal cual; si la clave estaba en el home
+        # legacy y el nuevo no tiene, se copia para que siga siendo legible.
+        atomic_write_bytes(
+            paths.token_file,
+            json.dumps(preserved_blob, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            ),
+            mode=0o600,
+        )
+        try:
+            if (
+                source_paths.key_file != paths.key_file
+                and source_paths.key_file.is_file()
+                and not paths.key_file.exists()
+            ):
+                atomic_write_bytes(
+                    paths.key_file, source_paths.key_file.read_bytes(), mode=0o600
+                )
+        except OSError:  # pragma: no cover
+            log.debug("no se pudo copiar la clave local legacy", exc_info=True)
+    session: dict[str, Any] | None = None
+    if old.owner is not None:
+        logged_in = float(old.linked_at or now())
+        session = {
+            "created_at": logged_in,
+            "logged_in_at": logged_in,
+            "method": str(old.link_method or "token"),
+            "bot": _session_bot_dict(old.bot_id, old.bot_username, old.bot_name),
+            "owner": _session_owner_dict(old.owner),
+            "token_fingerprint": token_fingerprint(token_text) if token_text else "",
+            "token_encrypted": token_encrypted(paths),
+        }
+    pairing = to_dict(old.pairing) if old.pairing is not None else None
+    save_secrets(
+        paths,
+        {
+            "version": 1,
+            "api_base": str(old.api_base or API_BASE_DEFAULT),
+            "session": session,
+            "pairing": pairing,
+        },
+    )
+    migrated_name = legacy_file.with_name(legacy_file.name + ".migrated")
+    try:
+        os.replace(legacy_file, migrated_name)
+    except OSError as exc:  # pragma: no cover
+        log.warning("no se pudo renombrar %s: %s", legacy_file, exc)
+    log.info("migrado layout v1.0 -> v1.1 desde %s", legacy_file)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Vista compuesta LinkInfo (compatibilidad con daemon/linker/cli)
 # ---------------------------------------------------------------------------
 def load_link(paths: Paths) -> LinkInfo:
-    """Carga ``link.json``; cualquier problema devuelve un ``LinkInfo`` vacio."""
-    raw = read_json(paths.link_file, default=_MISSING)
-    if raw is _MISSING or not isinstance(raw, dict):
-        return LinkInfo()
+    """Carga la vista compuesta ``token_enc`` + sesion + pairing.
+
+    Migra el layout v1.0 automaticamente. Es tolerante: ante corrupcion
+    devuelve un ``LinkInfo`` vacio (o parcial) sin romper el CLI.
+    """
     try:
-        return LinkInfo.from_dict(raw)
-    except (TypeError, ValueError) as exc:  # pragma: no cover - defensivo
-        log.warning("link.json corrupto, se ignora: %s", exc)
-        return LinkInfo()
+        migrate_legacy(paths)
+    except Exception:  # pragma: no cover - la migracion nunca debe romper
+        log.debug("migración legacy falló al cargar el link", exc_info=True)
+    secrets = load_secrets(paths)
+    token_enc: dict[str, Any] | None = None
+    try:
+        text = _read_token_text(paths)
+    except ConfigError as exc:
+        log.warning("key.token ilegible: %s", exc)
+        text = None
+    if text is not None:
+        blob = _token_blob(text)
+        if blob is not None:
+            token_enc = blob
+        elif text.lstrip().startswith("{"):
+            log.warning("key.token corrupto (JSON inválido); se ignora el token")
+        else:
+            from . import crypto  # import perezoso
+
+            token_enc = {
+                "v": 1,
+                "alg": _TOKEN_PLAIN_ALG,
+                "data": crypto.b64e(text.encode("utf-8")),
+            }
+    pairing_value = secrets.get("pairing")
+    pairing: PairingState | None = None
+    if isinstance(pairing_value, Mapping):
+        try:
+            pairing = from_dict(PairingState, pairing_value)
+        except (TypeError, ValueError):  # pragma: no cover - defensivo
+            pairing = None
+    link = LinkInfo(
+        version=1,
+        api_base=str(secrets.get("api_base") or API_BASE_DEFAULT),
+        token_enc=token_enc,
+        pairing=pairing,
+    )
+    session = secrets.get("session")
+    if isinstance(session, Mapping):
+        owner_value = session.get("owner")
+        if isinstance(owner_value, Mapping):
+            try:
+                link.owner = Owner.from_dict(owner_value)
+            except (TypeError, ValueError):  # pragma: no cover
+                link.owner = None
+        bot_value = session.get("bot")
+        if isinstance(bot_value, Mapping):
+            try:
+                raw_id = bot_value.get("id")
+                link.bot_id = int(raw_id) if raw_id is not None else None
+            except (TypeError, ValueError):  # pragma: no cover
+                link.bot_id = None
+            username = bot_value.get("username")
+            name = bot_value.get("name")
+            link.bot_username = str(username) if username else None
+            link.bot_name = str(name) if name else None
+        try:
+            linked_at = session.get("logged_in_at") or session.get("created_at")
+            link.linked_at = float(linked_at) if linked_at else None
+        except (TypeError, ValueError):  # pragma: no cover
+            link.linked_at = None
+        method = session.get("method")
+        link.link_method = str(method) if method else None
+    return link
 
 
 def save_link(paths: Paths, link: LinkInfo) -> None:
-    """Guarda ``link.json`` de forma atomica y con permisos ``0600``."""
-    atomic_write_json(paths.link_file, link.to_dict(), mode=0o600)
+    """Escribe ``key.token`` + ``secrets.json`` desde un ``LinkInfo`` compuesto.
+
+    Mantiene la compatibilidad con daemon/linker/cli v1.0: si el ``token_enc``
+    es un blob AES-GCM se conserva tal cual (misma clave); si es ``plain-b64``
+    (o cualquier otro formato) se descifra y se guarda como texto plano.
+    """
+    if not isinstance(link, LinkInfo):
+        raise TypeError("save_link espera un LinkInfo")
+    paths.ensure()
+    token_text: str | None = None
+    blob = link.token_enc if isinstance(link.token_enc, Mapping) else None
+    if blob:
+        algorithm = str(blob.get("alg") or "")
+        if algorithm == _TOKEN_ENC_ALG and blob.get("nonce") and blob.get("data"):
+            # Conserva el ciphertext: mismo home => misma clave local.
+            raw = json.dumps(dict(blob), ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            atomic_write_bytes(paths.token_file, raw, mode=0o600)
+        else:
+            from . import crypto  # import perezoso
+
+            try:
+                token_text = crypto.decrypt_secret(paths, blob)
+            except errors.TgcError as exc:
+                log.warning("save_link no pudo descifrar token_enc: %s", exc)
+                token_text = None
+            if token_text:
+                save_token(paths, token_text, encrypt=False)
+    if token_text is None:
+        try:
+            token_text = load_token(paths)
+        except (ConfigError, errors.TgcError):  # pragma: no cover - defensivo
+            token_text = None
+    existing = load_secrets(paths)
+    previous_session = existing.get("session") if isinstance(existing, Mapping) else None
+    secrets = dict(existing) if existing else {}
+    secrets["version"] = int(secrets.get("version") or 1)
+    secrets.setdefault("api_base", str(link.api_base or API_BASE_DEFAULT))
+    if link.api_base:
+        secrets["api_base"] = str(link.api_base)
+    secrets["session"] = _session_dict(
+        paths,
+        link,
+        token_text=token_text,
+        existing=previous_session if isinstance(previous_session, Mapping) else None,
+    )
+    secrets["pairing"] = to_dict(link.pairing) if link.pairing is not None else None
+    save_secrets(paths, secrets)
 
 
+# ---------------------------------------------------------------------------
+# settings / state
+# ---------------------------------------------------------------------------
 def load_settings(paths: Paths) -> Settings:
     """Carga ``settings.json`` tolerando corrupcion."""
     raw = read_json(paths.settings_file, default=_MISSING)
@@ -265,7 +882,6 @@ def load_state(paths: Paths) -> dict[str, Any]:
             state[key] = dict(default) if isinstance(default, dict) else (
                 list(default) if isinstance(default, list) else default
             )
-    # Normalizacion defensiva de tipos.
     try:
         state["update_offset"] = int(state.get("update_offset") or 0)
     except (TypeError, ValueError):

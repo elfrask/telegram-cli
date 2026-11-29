@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from telegram_cli import config, errors
+from telegram_cli import config, crypto, errors
 from telegram_cli.protocol import LinkInfo, Owner, Settings
 
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="permisos POSIX")
@@ -38,13 +38,17 @@ def test_resolve_home_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
 def test_resolve_home_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TGC_HOME", raising=False)
     resolved = config.resolve_home()
-    assert resolved.name == ".telegram-cli"
+    assert resolved.name == ".tgc"
     assert resolved.is_absolute()
 
 
 def test_paths_layout(paths: config.Paths) -> None:
     root = paths.root
-    assert paths.link_file == root / "link.json"
+    # v1.1: credenciales separadas token/sesión + legacy y backups.
+    assert paths.token_file == root / "key.token"
+    assert paths.secrets_file == root / "secrets.json"
+    assert paths.legacy_link_file == root / "link.json"
+    assert paths.backups_dir == root / "backups"
     assert paths.settings_file == root / "settings.json"
     assert paths.state_file == root / "state.json"
     assert paths.key_file == root / "key"
@@ -56,17 +60,17 @@ def test_paths_layout(paths: config.Paths) -> None:
     assert paths.lock_file.parent == root
     assert paths.daemon_info_file == root / "runtime" / "daemon.json"
     assert paths.log_file == root / "logs" / "daemon.log"
-    assert paths.link_backup_file == root / "link.bak"
 
 
 def test_paths_ensure_creates_dirs_idempotently(paths: config.Paths) -> None:
     paths.ensure()
     for directory in (paths.root, paths.inbox_dir, paths.logs_dir,
-                      paths.runtime_dir, paths.pairing_dir):
+                      paths.runtime_dir, paths.pairing_dir, paths.backups_dir):
         assert directory.is_dir()
-    # Idempotente y no crea archivos de estado por adelantado.
+    # Idempotente y no crea credenciales por adelantado.
     paths.ensure()
-    assert not paths.link_file.exists()
+    assert not paths.token_file.exists()
+    assert not paths.secrets_file.exists()
     assert not paths.settings_file.exists()
 
 
@@ -123,28 +127,43 @@ def test_atomic_write_permissions(paths: config.Paths) -> None:
 
 
 # ---------------------------------------------------------------------------
-# link / settings / state
+# credenciales compuestas (link/settings/state)
 # ---------------------------------------------------------------------------
 def test_link_roundtrip(paths: config.Paths) -> None:
+    """``save_link``/``load_link`` componen key.token + secrets.json."""
+    blob = crypto.encrypt_secret(paths, "123456789:AAFakeTokenForTests_0123456789")
     link = LinkInfo(bot_id=1, bot_username="bot", bot_name="Bot", linked_at=10.0,
-                    link_method="token", token_enc={"v": 1, "alg": "aes-256-gcm",
-                                                   "nonce": "x", "data": "y"})
+                    link_method="token", api_base="http://127.0.0.1:9", token_enc=blob)
     link.owner = Owner(user_id=7, chat_id=7, username="ana", first_name="Ana")
     config.save_link(paths, link)
+
+    assert paths.token_file.exists()
+    assert paths.secrets_file.exists()
+    assert config.load_token(paths) == "123456789:AAFakeTokenForTests_0123456789"
     loaded = config.load_link(paths)
     assert loaded.is_linked is True
     assert loaded.owner is not None and loaded.owner.user_id == 7
     assert loaded.bot_username == "bot"
-    assert loaded.token_enc == link.token_enc
+    # Un blob AES-GCM se conserva tal cual (misma clave local).
+    assert loaded.token_enc == blob
+    # secrets.json NUNCA lleva el token.
+    raw_secrets = paths.secrets_file.read_text(encoding="utf-8")
+    assert "AAFakeTokenForTests" not in raw_secrets
 
 
 def test_load_link_tolerates_missing_and_corrupt(paths: config.Paths) -> None:
     assert config.load_link(paths).is_linked is False
     paths.ensure()
-    paths.link_file.write_text("{corrupto", encoding="utf-8")
+    # secrets.json corrupto: se ignora la sesión pero no rompe.
+    paths.secrets_file.write_text("{corrupto", encoding="utf-8")
     assert config.load_link(paths).is_linked is False
-    paths.link_file.write_text('["no", "es", "dict"]', encoding="utf-8")
+    paths.secrets_file.write_text('["no", "es", "dict"]', encoding="utf-8")
     assert config.load_link(paths).is_linked is False
+    # key.token corrupto: load_link no revienta y devuelve link vacío.
+    paths.token_file.write_text("{json-roto", encoding="utf-8")
+    broken = config.load_link(paths)
+    assert broken.is_linked is False
+    assert broken.token_enc is None
 
 
 def test_settings_roundtrip(paths: config.Paths) -> None:
