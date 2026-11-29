@@ -467,8 +467,13 @@ tgc plug-install tunnel-pi --json           # pi
 tgc plug-list --json                        # comprobar qué hay instalado
 ```
 
-- DSH requiere `--register` (usa el CLI `dsh`; si falla, exit **7** e instrucciones
-  manuales) y **reiniciar/recargar** DSH. opencode recarga el plugin; pi con
+- DSH necesita que el paquete quede **seleccionado como bundle** en el perfil: en
+  la app de escritorio, instálalo desde **Ajustes → Plugins** (o con la
+  herramienta `plugin_manager`, `install_bundle`) apuntando a
+  `~/.tgc/plugins/tunnel-dsh`; en un perfil de CLI, `dsh plugin --profile <perfil>
+  add <dir>` **más** añadir `tgc-tunnel-dsh` a `dsh.profile.bundles`. `--register`
+  hace el `add` y verifica el bundle (si no está seleccionado, exit **7** con
+  instrucciones). Después recarga/reinicia DSH. opencode recarga el plugin; pi con
   `/reload`.
 - `--dir DEST` fuerza un destino (útil para pruebas; nunca toca las rutas reales),
   `--dry-run` solo muestra lo que haría, `--force` sobreescribe con backup `.bak`.
@@ -493,7 +498,20 @@ tgc tunnel stop [ID]           # cierra el túnel (o el más reciente) y avisa a
 - Escribir texto normal → se convierte en **prompt** del agente (no se duplica).
 - `/tgc-status` (estado), `/tgc-cancel` (cancelar el trabajo), `/tgc-detach`
   (cerrar el túnel), `/tgc-help`.
-- Solo **texto**: fotos/adjuntos se rechazan con un mensaje claro.
+- **Comandos del harness (v1.4, plugin DSH actualizado)**: cualquier slash que no
+  sea del bot se ejecuta en la sesión del agente vía `command`/`command_result`.
+  Destacan `/models` (lista; `/models N` o `/models provider/model` cambia),
+  `/sessions` (sesiones vivas y cuál espeja el túnel), `/compact` (si el perfil
+  tiene `compaction-basic`), `/commands` (comandos humanos registrados) y
+  `/h <comando>` para cualquier otro (`/h /goal`, `/h /plan …`).
+- **Adjuntos (v1.5, plugin DSH actualizado)**: fotos, vídeos, audio/voz y
+  documentos del owner se descargan a `~/.tgc/inbox/<día>/` (quedan en
+  `tgc inbox list`) y el plugin los inyecta en la sesión como contenido (imagen/
+  archivo) con el caption. En sentido agente → Telegram se espejan las imágenes/
+  archivos de los resultados de herramientas (`media_out` → `sendPhoto`/
+  `sendDocument`/…), y el agente siempre puede usar `tgc send --file …`.
+  Límites: descarga 20 MB (Bot API), subida 48 MB; si el plugin es antiguo el
+  chat avisa de que no soporta adjuntos.
 
 **JSON / exit codes**
 
@@ -507,9 +525,11 @@ tgc tunnel stop [ID]           # cierra el túnel (o el más reciente) y avisa a
 
 **Limitaciones**: un túnel por sesión de agente; solo texto desde Telegram;
 requiere el plugin instalado + recarga del agente y el daemon vivo; hay límites
-de túneles simultáneos y de eventos por minuto. El agente **no debe instalar el
-plugin ni abrir túneles por su cuenta**: lo pide el humano; el agente puede
-consultar `tgc tunnel list/status` y cerrar con `stop` si se lo piden.
+de túneles simultáneos y de eventos por minuto. Los comandos del harness
+necesitan el plugin DSH ≥1.4 (si es anterior, el daemon avisa). El agente **no
+debe instalar el plugin ni abrir túneles por su cuenta**: lo pide el humano; el
+agente puede consultar `tgc tunnel list/status` y cerrar con `stop` si se lo
+piden.
 
 ## 6. Buenas prácticas
 
@@ -570,8 +590,8 @@ consultar `tgc tunnel list/status` y cerrar con `stop` si se lo piden.
 | tunnel/status/attach → exit 4 | no hay túnel abierto para ese agente/sesión | abre `/tgc-tunnel` dentro del agente y `tgc tunnel list` |
 | tunnel → exit 5 | daemon caído (los túneles lo necesitan) | `tgc serve` |
 | plug-install → exit 2 | agente desconocido o combinación de flags inválida | usa `tunnel-dsh|tunnel-opencode|tunnel-pi` (o dsh/opencode/pi) y revisa `--help` |
-| plug-install → exit 7 | `--register` de DSH falló (CLI `dsh` no disponible) | los archivos están copiados; registra a mano con el comando que imprime `instructions` y reinicia DSH |
-| `/tgc-tunnel` no existe en el agente | plugin no instalado o agente sin recargar | `tgc plug-install tunnel-<agente>` y reinicia/recarga el agente |
+| plug-install → exit 7 | `--register` de DSH no pudo dejar el paquete como bundle (sin CLI `dsh`, o perfil gestionado por la app de escritorio) | los archivos están copiados; sigue `instructions` (Ajustes → Plugins / `plugin_manager install_bundle`) y reinicia o recarga DSH |
+| `/tgc-tunnel` no existe en el agente | plugin no instalado, no seleccionado como bundle o agente sin recargar | `tgc plug-install tunnel-<agente>`, selecciona el bundle en DSH y reinicia/recarga el agente |
 | `tgc tunnel list` vacío tras abrir | bridge cerró (link/daemon) o sesión distinta | `tgc status`; revisa `~/.tgc/logs/tunnel-<agente>-<sesión>.log` |
 | `doctor` avisa `token_file` en texto plano | token sin cifrar | `tgc set token --encrypt` |
 | `doctor` dice `session` sin token o sin sesión | falta un paso de la autenticación | `tgc set token` y/o `tgc login` |

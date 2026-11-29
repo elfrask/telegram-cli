@@ -43,11 +43,14 @@ from .protocol import (
     EXIT_ERROR,
     EXIT_NOT_LINKED,
     MAX_MESSAGE_LEN,
+    TUNNEL_COMMAND_MAX_CHARS,
+    TUNNEL_COMMAND_TIMEOUT,
     TUNNEL_EDIT_INTERVAL,
     TUNNEL_IDLE_CLOSE,
     TUNNEL_INPUT_TIMEOUT,
     TUNNEL_MAX_MIRROR_CHARS,
     TUNNEL_MAX_OPEN,
+    TUNNEL_MEDIA_SEND_MAX_MB,
     TUNNEL_SLASH_PREFIX,
     VERSION,
     Op,
@@ -77,6 +80,19 @@ CONTROL_AUTH_TIMEOUT = 10.0
 CONTROL_HEARTBEAT = 20.0
 ATTACH_CONNECT_TIMEOUT = 5.0
 _RECV_CHUNK = 65536
+
+# Alias de tipo de adjunto del agente → método de envío de Telegram.
+_MEDIA_KIND_ALIASES: dict[str, str] = {
+    "image": "photo",
+    "photo": "photo",
+    "picture": "photo",
+    "video": "video",
+    "audio": "audio",
+    "voice": "voice",
+    "animation": "animation",
+    "document": "document",
+    "file": "document",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +906,7 @@ class TunnelRenderer:
         self._status_id: int | None = None
         self._status_state: str | None = None
         self._notice_id: int | None = None
+        self._commands: dict[str, dict[str, Any]] = {}
         self._mirrored = 0
 
     # -- helpers ------------------------------------------------------------
@@ -943,6 +960,39 @@ class TunnelRenderer:
         if reason:
             text += f"\nMotivo: {reason}"
         return self._send(text)
+
+    # -- comandos del harness (v1.4) ----------------------------------------
+    def command_pending(self, command_id: str, line: str) -> int | None:
+        """Avisa de un comando en curso; devuelve el id del mensaje a editar."""
+        text = f"⚡ {line} · ejecutando…"
+        message_id = self._send(text)
+        if message_id:
+            self._commands[str(command_id)] = {
+                "message_id": message_id,
+                "line": str(line),
+                "ts": time.monotonic(),
+                "pending": True,
+            }
+        return message_id
+
+    def expire_stale_commands(self, timeout: float = TUNNEL_COMMAND_TIMEOUT) -> int:
+        """Marca fallidos los comandos sin respuesta (plugin antiguo o colgado)."""
+        deadline = time.monotonic() - max(0.0, float(timeout))
+        stale = [
+            command_id
+            for command_id, entry in self._commands.items()
+            if entry.get("pending") and float(entry.get("ts") or 0.0) < deadline
+        ]
+        for command_id in stale:
+            entry = self._commands.get(command_id)
+            if not entry:
+                continue
+            entry["pending"] = False
+            self._edit(
+                int(entry.get("message_id") or 0),
+                f"⚠️ {entry.get('line') or command_id} · sin respuesta del agente",
+            )
+        return len(stale)
 
     # -- render -------------------------------------------------------------
     def render(self, event: Mapping[str, Any]) -> dict[str, Any]:
@@ -1029,6 +1079,10 @@ class TunnelRenderer:
         elif event_type == "note":
             text = str(event.get("text") or "")
             self._send(_escape_html(text), parse_mode="HTML")
+        elif event_type == "command_result":
+            self._command_result(event)
+        elif event_type == "media_out":
+            self._media_out(event)
         elif event_type == "bye":
             # El cierre real lo hace tunnel_close; bye solo se registra.
             log.info("el agente cerró el túnel: %s", event.get("reason") or "bye")
@@ -1051,6 +1105,71 @@ class TunnelRenderer:
             self._status_id = self._send(text)
         else:
             self._edit(self._status_id, text)
+
+    def _command_result(self, event: Mapping[str, Any]) -> None:
+        """Edita el mensaje del comando con el resultado del plugin."""
+        command_id = str(event.get("id") or "")
+        ok = bool(event.get("ok", True))
+        icon = "✅" if ok else "⚠️"
+        text = str(event.get("text") or "").strip()
+        if not text:
+            text = "comando ejecutado" if ok else "el comando falló"
+        text = _truncate(text, TUNNEL_COMMAND_MAX_CHARS)
+        chunks = _split_text(f"{icon} {text}", MAX_MESSAGE_LEN)
+        entry = self._commands.pop(command_id, None) if command_id else None
+        message_id = int(entry.get("message_id") or 0) if entry else 0
+        if message_id:
+            self._edit(message_id, chunks[0])
+            for chunk in chunks[1:]:
+                self._send(chunk)
+            return
+        for chunk in chunks:
+            self._send(chunk)
+
+    def _media_out(self, event: Mapping[str, Any]) -> None:
+        """Envía a Telegram un archivo producido por el agente."""
+        path = str(event.get("path") or "").strip()
+        kind = _MEDIA_KIND_ALIASES.get(
+            str(event.get("kind") or "document").strip().lower(), "document"
+        )
+        caption = str(event.get("caption") or "").strip() or None
+        filename = str(event.get("name") or "").strip() or None
+        if not path:
+            self._send("⚠️ El agente intentó enviar un adjunto sin ruta.")
+            return
+        file_path = Path(path)
+        try:
+            size = file_path.stat().st_size
+        except OSError:
+            self._send(
+                f"⚠️ No encontré el adjunto del agente: "
+                f"{_escape_html(file_path.name)}",
+                parse_mode="HTML",
+            )
+            return
+        if size > int(TUNNEL_MEDIA_SEND_MAX_MB) * 1024 * 1024:
+            self._send(
+                f"⚠️ El adjunto {_escape_html(file_path.name)} supera "
+                f"{TUNNEL_MEDIA_SEND_MAX_MB} MB y no se envía.",
+                parse_mode="HTML",
+            )
+            return
+        try:
+            self.api.send_media(
+                self.chat_id,
+                kind,
+                file_path,
+                caption=caption,
+                filename=filename,
+            )
+        except errors.TgcError as exc:
+            self._send(
+                f"⚠️ No pude enviar {_escape_html(file_path.name)}: "
+                f"{_escape_html(crypto.redact(str(exc)))}",
+                parse_mode="HTML",
+            )
+            return
+        self._mirrored += 1
 
     # -- assistant streaming ------------------------------------------------
     def _assistant_body(self, text: str) -> str:
@@ -1166,6 +1285,8 @@ class TunnelBridge:
         self._stdin_thread: threading.Thread | None = None
         self._reason: str | None = None
         self._detach_requested = False
+        self._plugin_commands = False
+        self._plugin_media = False
         self._log_handler: logging.Handler | None = None
         self._started_at = now()
 
@@ -1256,6 +1377,7 @@ class TunnelBridge:
                         "version": VERSION,
                         "started_at": self._started_at,
                     },
+                    "capabilities": ["commands", "media"],
                 },
                 timeout=40.0,
             )
@@ -1318,6 +1440,7 @@ class TunnelBridge:
                 "cwd": self.cwd,
                 "control_port": control_port,
                 "limits": dict(limits),
+                "capabilities": ["commands", "media"],
             }
         )
         self._install_signal_handlers()
@@ -1375,6 +1498,10 @@ class TunnelBridge:
                     self.title = title
                 if cwd:
                     self.cwd = cwd
+                capabilities = event.get("capabilities")
+                if isinstance(capabilities, Mapping):
+                    self._plugin_commands = bool(capabilities.get("commands"))
+                    self._plugin_media = bool(capabilities.get("media"))
                 self.control and self.control.broadcast(
                     {"type": "event", "data": event}
                 )
@@ -1432,6 +1559,18 @@ class TunnelBridge:
                 for item in items:
                     if not isinstance(item, Mapping):
                         continue
+                    kind = str(item.get("kind") or "text").strip().lower()
+                    if kind == "command":
+                        line = str(item.get("line") or "").strip()
+                        if not line:
+                            continue
+                        self._emit_command(
+                            str(item.get("id") or new_rid(6)), line
+                        )
+                        continue
+                    if kind == "media":
+                        self._emit_media(item)
+                        continue
                     text = str(item.get("text") or "").strip()
                     if not text:
                         continue
@@ -1449,6 +1588,90 @@ class TunnelBridge:
                 return
         return
 
+    # -- comandos del harness ------------------------------------------------
+    def _notify_daemon(self, event: Mapping[str, Any]) -> None:
+        """Manda un evento al daemon (y a attach) sin pasar por el plugin."""
+        payload = dict(event)
+        self.control and self.control.broadcast({"type": "event", "data": payload})
+        if self.client is None or self.tunnel_id is None:
+            return
+        try:
+            self.client.call(
+                Op.TUNNEL_EVENT,
+                {"tunnel_id": self.tunnel_id, "event": payload},
+                timeout=30.0,
+            )
+        except (transport.RemoteError, transport.TransportError) as exc:
+            self._log(
+                logging.WARNING,
+                "tunnel_event falló: %s",
+                crypto.redact(str(getattr(exc, "message", "") or exc)),
+            )
+
+    def _emit_command(self, command_id: str, line: str) -> None:
+        """Reenvía un comando al plugin o avisa si el plugin es antiguo."""
+        if not self._plugin_commands:
+            self._notify_daemon(
+                {
+                    "type": "command_result",
+                    "id": command_id,
+                    "ok": False,
+                    "text": (
+                        "El plugin del túnel no soporta comandos del harness "
+                        "(versión antigua); actualizalo con "
+                        "`tgc plug-install tunnel-dsh --force` y reiniciá el agente."
+                    ),
+                }
+            )
+            self._log(
+                logging.WARNING,
+                "comando rechazado: el plugin no anuncia la capability `commands`",
+            )
+            return
+        command = {"type": "command", "id": command_id, "line": line}
+        self.emit(command)
+        self.control and self.control.broadcast(command)
+        self._log(logging.INFO, "comando del owner -> agente (%.80s)", line)
+
+    def _emit_media(self, item: Mapping[str, Any]) -> None:
+        """Entrega al plugin los adjuntos ya descargados por el daemon."""
+        files = [
+            dict(entry)
+            for entry in (item.get("files") or [])
+            if isinstance(entry, Mapping) and str(entry.get("path") or "").strip()
+        ]
+        if not files:
+            return
+        if not self._plugin_media:
+            self._notify_daemon(
+                {
+                    "type": "note",
+                    "text": (
+                        "⚠️ El plugin del túnel no soporta adjuntos (versión "
+                        "antigua); actualizalo y reiniciá el agente."
+                    ),
+                }
+            )
+            self._log(
+                logging.WARNING,
+                "adjunto rechazado: el plugin no anuncia la capability `media`",
+            )
+            return
+        message = {
+            "type": "media",
+            "id": str(item.get("id") or new_rid(6)),
+            "files": files,
+            "caption": str(item.get("caption") or ""),
+        }
+        self.emit(message)
+        self.control and self.control.broadcast(message)
+        self._log(
+            logging.INFO,
+            "adjunto del owner -> agente (%d archivo(s), %.0f KB)",
+            len(files),
+            sum(int(entry.get("size") or 0) for entry in files) / 1024.0,
+        )
+
     # -- control local (tgc tunnel attach) ----------------------------------
     def _on_control_message(self, message: Mapping[str, Any]) -> None:
         kind = str(message.get("type") or "").strip().lower()
@@ -1458,6 +1681,10 @@ class TunnelBridge:
                 prompt = {"type": "prompt", "id": new_rid(6), "text": text}
                 self.emit(prompt)
                 self.control and self.control.broadcast(prompt)
+        elif kind == "command":
+            line = str(message.get("line") or "").strip()
+            if line:
+                self._emit_command(new_rid(6), line)
         elif kind == "cancel":
             cancel = {"type": "cancel", "id": new_rid(4)}
             self.emit(cancel)

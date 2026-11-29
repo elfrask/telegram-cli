@@ -28,6 +28,8 @@ TOOL_FAIL_PREFIX = "❌"
 STATUS_BUSY = "⏳"
 STATUS_IDLE = "💤"
 ERROR_PREFIX = "⚠️"
+COMMAND_PENDING_PREFIX = "⚡"
+COMMAND_OK_PREFIX = "✅"
 
 
 class BridgeError(RuntimeError):
@@ -160,6 +162,13 @@ class Bridge:
 
         return self.find("prompt", timeout=timeout, predicate=matches)
 
+    def wait_command(self, line_contains: str | None = None, timeout: float = 25.0) -> dict[str, Any]:
+        """Espera un ``command`` del daemon (con ``id`` y ``line``)."""
+        def matches(event: Mapping[str, Any]) -> bool:
+            return line_contains is None or line_contains in str(event.get("line") or "")
+
+        return self.find("command", timeout=timeout, predicate=matches)
+
     # -- escritura ----------------------------------------------------------
     def send(self, payload: Mapping[str, Any]) -> None:
         """Envía una línea NDJSON al stdin del bridge (como haría el plugin)."""
@@ -181,7 +190,7 @@ class Bridge:
             "session": self.session,
             "title": "sesión de prueba",
             "cwd": str(REPO_ROOT),
-            "capabilities": {"input": True, "cancel": True},
+            "capabilities": {"input": True, "cancel": True, "commands": True, "media": True},
         }
         payload.update(overrides)
         self.send(payload)
@@ -314,6 +323,26 @@ def wait_bot_message(
     raise TimeoutError(
         f"no llegó mensaje del bot con {text_contains!r}; últimos: "
         f"{[(e.get('text') or '')[:60] for e in bot_messages(fake, since)[-8:]]}"
+    )
+
+
+def wait_bot_method(
+    fake: Any,
+    method: str,
+    *,
+    since: int = 0,
+    timeout: float = 25.0,
+) -> Any:
+    """Espera una llamada del bot con un método concreto (sendPhoto, ...)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for entry in fake.sent[since:]:
+            if entry.get("method") == method:
+                return entry
+        time.sleep(0.02)
+    raise TimeoutError(
+        f"sin llamada {method!r}; métodos: "
+        f"{[entry.get('method') for entry in fake.sent[since:]][-10:]}"
     )
 
 

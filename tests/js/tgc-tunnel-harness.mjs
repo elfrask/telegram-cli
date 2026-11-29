@@ -1,0 +1,537 @@
+/**
+ * Harness Node del plugin `tgc-tunnel-dsh` (sin DSH real).
+ *
+ * Mockea Cordis (`ctx`), el agente y `child_process.spawn` para verificar:
+ *  - registro de `/tgc-tunnel` y ciclo de vida;
+ *  - NDJSON del bridge (hello/ready/prompt/detach);
+ *  - comandos del harness v1.4 (/models, /sessions, /compact, /commands, /h).
+ *
+ * Uso: node tests/js/tgc-tunnel-harness.mjs   (lo lanza tests/test_dsh_plugin.py)
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
+
+const ROOT = path.resolve(process.cwd());
+const PLUGIN_DIR = path.join(ROOT, "telegram_cli", "plugins", "tunnel-dsh");
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "tgc-dsh-harness-"));
+// Logs y estado del plugin van a un TGC_HOME temporal, nunca al real.
+process.env.TGC_HOME = path.join(TMP, "tgc-home");
+
+const results = [];
+let failures = 0;
+function check(name, condition, detail = "") {
+  const ok = Boolean(condition);
+  if (!ok) failures += 1;
+  results.push(`${ok ? "OK  " : "FAIL"} ${name}${detail ? ` :: ${detail}` : ""}`);
+}
+const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------------------
+// Renderiza el plugin sustituyendo __TGC_BIN__ por un argv de prueba.
+// ---------------------------------------------------------------------------
+const source = fs.readFileSync(path.join(PLUGIN_DIR, "index.js"), "utf8");
+if (!source.includes("__TGC_BIN__")) throw new Error("falta el placeholder __TGC_BIN__");
+const rendered = source.replaceAll(
+  "__TGC_BIN__",
+  JSON.stringify([process.execPath, "fake-bridge.mjs"]),
+);
+const modulePath = path.join(TMP, "index.rendered.mjs");
+fs.writeFileSync(modulePath, rendered, "utf8");
+const plugin = await import(`${pathToFileURL(modulePath).href}?v=${Date.now()}`);
+
+// ---------------------------------------------------------------------------
+// Mock de spawn: hijo en memoria con stdio "pipe".
+// ---------------------------------------------------------------------------
+let lastChild = null;
+function makeFakeChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.writes = [];
+  child.stdin.on("data", (buffer) => {
+    for (const line of String(buffer).split("\n")) {
+      if (line.trim()) child.writes.push(line.trim());
+    }
+  });
+  child.stdinEnded = false;
+  const originalEnd = child.stdin.end.bind(child.stdin);
+  child.stdin.end = (...args) => {
+    child.stdinEnded = true;
+    return originalEnd(...args);
+  };
+  child.killed = false;
+  child.pid = 4242;
+  child.kill = () => {
+    if (child.killed) return;
+    child.killed = true;
+    child.emit("exit", 0, null);
+  };
+  return child;
+}
+const fakeSpawn = () => {
+  lastChild = makeFakeChild();
+  return lastChild;
+};
+function parseWrites() {
+  return lastChild.writes
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+async function sendFromBridge(payload) {
+  lastChild.stdout.write(`${JSON.stringify(payload)}\n`);
+  await tick(40);
+}
+
+// ---------------------------------------------------------------------------
+// Mock de Cordis + servicios del harness.
+// ---------------------------------------------------------------------------
+const listeners = new Map();
+const registered = [];
+const effects = [];
+const selected = [];
+const executed = [];
+const followups = [];
+const agent = {
+  id: "session-aaaa1111",
+  status: "idle",
+  session: { id: "session-aaaa1111", header: { cwd: "C:\\proj\\telegram-cli" } },
+  model: {
+    current: () => ({ provider: "opencode-go", model: "deepseek-v4.1-flash" }),
+    select: (selection) => selected.push(selection),
+  },
+  followup: async (message) => {
+    followups.push(message);
+  },
+  cancel: async () => {},
+};
+const otherRunning = {
+  id: "session-bbbb2222",
+  status: "running",
+  session: { id: "session-bbbb2222", header: { cwd: "C:\\proj\\otro" } },
+};
+const otherIdle = {
+  id: "session-cccc3333",
+  status: "idle",
+  session: { id: "session-cccc3333", header: { cwd: "C:\\proj\\tercero" } },
+};
+const services = {
+  commands: {
+    register(definition) {
+      registered.push(definition);
+      return () => {
+        definition.__disposed = true;
+      };
+    },
+    list: () => [
+      { name: "goal", description: "Gestiona el objetivo de la sesión" },
+      { name: "compact", description: "Compacta el historial" },
+    ],
+    execute: async (target, line) => {
+      executed.push({ agent: target, line });
+      if (line === "/compact") {
+        return {
+          commandId: "cmd-0",
+          result: { kind: "success", text: "Compacted 3 history items (~4242 tokens)." },
+        };
+      }
+      if (line.startsWith("/goal")) {
+        return { commandId: "cmd-1", result: { kind: "success", text: "objetivo: cerrar v1.4" } };
+      }
+      if (line.startsWith("/fail")) {
+        return { commandId: "cmd-2", result: { kind: "error", text: "eso falló" } };
+      }
+      return undefined;
+    },
+  },
+  agents: {
+    list: () => [agent, otherRunning, otherIdle],
+    serializeImageAdmission: async (target, operation) => operation(),
+  },
+  llm: {
+    listProviders: () => [
+      { id: "opencode-go", name: "OpenCode Go" },
+      { id: "deepseek-official", name: "DeepSeek" },
+    ],
+    listModels: async (provider) =>
+      provider === "opencode-go"
+        ? [{ provider, id: "deepseek-v4.1-flash" }, { provider, id: "deepseek-v4.1-pro" }]
+        : [{ provider, id: "deepseek-flash" }],
+    resolveCallConfig: async (selection) => {
+      const known =
+        selection.provider === "opencode-go" ||
+        (selection.provider === "deepseek-official" &&
+          selection.model === "deepseek-flash");
+      if (selection.provider === "deepseek-official") {
+        throw new Error("falta DEEPSEEK_API_KEY");
+      }
+      if (!known) throw new Error(`modelo no disponible: ${selection.provider}/${selection.model}`);
+      return { config: selection };
+    },
+  },
+  compaction: {
+    compactNow: async () => ({ shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4242 }),
+  },
+  sessionTitle: {
+    get: (session) =>
+      session?.id === "session-bbbb2222"
+        ? { title: "Sesión de trabajo" }
+        : undefined,
+  },
+  attachments: {
+    saveImages: async (inputs) =>
+      inputs.map((input, index) => ({
+        attachmentId: `sha256:${String(index).padStart(64, "0")}`,
+        mediaType: input.mediaType,
+        width: 1,
+        height: 1,
+        bytes: input.data.byteLength,
+        ...(input.name ? { name: input.name } : {}),
+      })),
+    saveFile: async (input) => ({
+      attachmentId: `sha256:${"f".repeat(64)}`,
+      name: input.name ?? "file",
+      bytes: input.data.byteLength,
+    }),
+    readImage: async (ref) => ({ ref, data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]) }),
+    readFileStream: async function* () {
+      yield new Uint8Array([1, 2, 3]);
+    },
+    imageHostPath: () => imageHostFile,
+    fileHostPath: () => fileHostFile,
+  },
+};
+const ctx = {
+  get(name) {
+    return services[name];
+  },
+  commands: services.commands,
+  agents: services.agents,
+  llm: services.llm,
+  on(eventName, listener) {
+    const list = listeners.get(eventName) ?? [];
+    list.push(listener);
+    listeners.set(eventName, list);
+    return () => {
+      const index = list.indexOf(listener);
+      if (index >= 0) list.splice(index, 1);
+    };
+  },
+  effect(callback) {
+    const dispose = callback();
+    if (typeof dispose === "function") effects.push(dispose);
+    return dispose;
+  },
+};
+
+// ---------------------------------------------------------------------------
+// apply() / openTunnel()
+// ---------------------------------------------------------------------------
+plugin.apply(ctx);
+check("apply() registra /tgc-tunnel", registered.length === 1 && registered[0].name === "tgc-tunnel");
+check("apply() engancha ctx.effect", effects.length === 1);
+
+const handle = plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick();
+const hello = parseWrites()[0];
+check(
+  "hello anuncia el comando del harness en capabilities",
+  hello?.type === "hello" && hello?.capabilities?.commands === true,
+  JSON.stringify(hello),
+);
+
+// ---------------------------------------------------------------------------
+// Comandos del harness vía NDJSON (como los manda `tgc tunnel bridge`)
+// ---------------------------------------------------------------------------
+async function runCommand(line, id = "c1") {
+  const before = parseWrites().length;
+  await sendFromBridge({ type: "command", id, line });
+  return parseWrites().slice(before).find((event) => event.type === "command_result");
+}
+
+let result = await runCommand("/models");
+check(
+  "/models lista modelos y marca el actual",
+  result?.ok === true &&
+    result.text.includes("opencode-go/deepseek-v4.1-flash ← actual") &&
+    result.text.includes("deepseek-official/deepseek-flash"),
+  JSON.stringify(result),
+);
+check("/models conserva el id del comando", result?.id === "c1", JSON.stringify(result));
+
+result = await runCommand("/models 2", "c2");
+check(
+  "/models N selecciona por índice",
+  result?.ok === true &&
+    selected.length === 1 &&
+    selected[0].provider === "opencode-go" &&
+    selected[0].model === "deepseek-v4.1-pro",
+  JSON.stringify({ result, selected }),
+);
+
+result = await runCommand("/models 999", "c3");
+check("/models N fuera de rango avisa", result?.ok === false && /No encontré/.test(result.text));
+
+result = await runCommand("/models 3", "c3b");
+check(
+  "/models valida el modelo antes de seleccionarlo",
+  result?.ok === false && /no está disponible/.test(result.text) && selected.length === 1,
+  JSON.stringify(result),
+);
+
+result = await runCommand("/sessions", "c4");
+check(
+  "/sessions lista las sesiones vivas y marca la del túnel",
+  result?.ok === true &&
+    result.text.includes("aaaa1111") &&
+    result.text.includes("← este túnel") &&
+    result.text.includes("bbbb2222") &&
+    result.text.includes("⏳"),
+  JSON.stringify(result.text),
+);
+
+result = await runCommand("/compact", "c5");
+check(
+  "/compact usa el comando /compact del preset y resume",
+  result?.ok === true && result.text.includes("history items") && result.text.includes("4242"),
+  JSON.stringify(result),
+);
+
+result = await runCommand("/commands", "c6");
+check(
+  "/commands lista los comandos registrados",
+  result?.ok === true && result.text.includes("/goal") && result.text.includes("/compact"),
+  JSON.stringify(result),
+);
+
+result = await runCommand("/h /goal cerrar v1.4", "c7");
+check(
+  "/h ejecuta el comando del harness y devuelve su texto",
+  result?.ok === true &&
+    result.text === "objetivo: cerrar v1.4" &&
+    executed.at(-1)?.line === "/goal cerrar v1.4",
+  JSON.stringify({ result, executed: executed.at(-1) }),
+);
+
+result = await runCommand("/h /fail", "c8");
+check("/h propaga el error del comando", result?.ok === false && result.text === "eso falló");
+
+result = await runCommand("/h /nope", "c9");
+check(
+  "/h con comando desconocido explica",
+  result?.ok === false && /no conoce el comando/.test(result.text),
+  JSON.stringify(result),
+);
+
+result = await runCommand("/desconocido", "c10");
+check(
+  "comando harness desconocido → ayuda",
+  result?.ok === false && result.text.includes("/models"),
+  JSON.stringify(result),
+);
+
+result = await runCommand("/h", "c11");
+check("/h sin argumentos muestra la ayuda", result?.ok === true && result.text.includes("/sessions"));
+
+// ---------------------------------------------------------------------------
+// /compact sin comando ni servicio (perfil sin compaction)
+// ---------------------------------------------------------------------------
+const savedExecute = services.commands.execute;
+const savedCompaction = services.compaction;
+services.commands.execute = async () => undefined;
+delete services.compaction;
+result = await runCommand("/compact", "c12");
+check(
+  "/compact sin comando ni servicio avisa claro",
+  result?.ok === false && /no está habilitada/.test(result.text),
+  JSON.stringify(result),
+);
+services.commands.execute = savedExecute;
+services.compaction = savedCompaction;
+
+let imageHostFile = "";
+let fileHostFile = "";
+
+// ---------------------------------------------------------------------------
+// Adjuntos (v1.5)
+// ---------------------------------------------------------------------------
+const inboundImage = path.join(TMP, "foto.png");
+fs.writeFileSync(
+  inboundImage,
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]),
+);
+const inboundDoc = path.join(TMP, "informe.txt");
+fs.writeFileSync(inboundDoc, "hola", "utf8");
+
+followups.length = 0;
+await sendFromBridge({
+  type: "media",
+  id: "m1",
+  caption: "mirá esto",
+  files: [
+    { path: inboundImage, kind: "photo", name: "foto.png", mime: "image/png", size: 12 },
+    { path: inboundDoc, kind: "document", name: "informe.txt", mime: "text/plain", size: 4 },
+  ],
+});
+await tick(120);
+const inboundMessage = followups.at(-1);
+check(
+  "media → followup con texto, imagen y archivo",
+  inboundMessage?.content?.[0]?.type === "text" &&
+    inboundMessage.content[0].text.includes("mirá esto") &&
+    inboundMessage.content.some((block) => block.type === "image") &&
+    inboundMessage.content.some((block) => block.type === "file"),
+  JSON.stringify(inboundMessage),
+);
+check(
+  "media → acuse en Telegram (note)",
+  parseWrites().some((event) => event.type === "note" && event.text.includes("Recibí")),
+);
+
+const savedAttachments = services.attachments;
+delete services.attachments;
+followups.length = 0;
+await sendFromBridge({
+  type: "media",
+  id: "m2",
+  files: [{ path: inboundDoc, kind: "document", name: "informe.txt", size: 4 }],
+});
+await tick(120);
+check(
+  "media sin servicio attachments → fallback de texto con ruta",
+  followups.at(-1)?.content?.length === 1 &&
+    followups.at(-1).content[0].type === "text" &&
+    followups.at(-1).content[0].text.includes(inboundDoc),
+  JSON.stringify(followups.at(-1)),
+);
+services.attachments = savedAttachments;
+
+imageHostFile = path.join(TMP, "out.png");
+fs.writeFileSync(imageHostFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]));
+fileHostFile = path.join(TMP, "salida.txt");
+fs.writeFileSync(fileHostFile, "salida", "utf8");
+
+const emitSessionEvent = (payload) => {
+  for (const listener of listeners.get("session/event") ?? []) listener(agent.session, payload);
+};
+
+// Los mensajes inyectados por el túnel (source `tgc-tunnel`) no se espejan de
+// vuelta a Telegram; los escritos en la app (source `user`) sí.
+const beforeEcho = parseWrites().length;
+emitSessionEvent({
+  type: "user/message",
+  data: { content: [{ type: "text", text: "eco del túnel" }], source: { kind: "tgc-tunnel" } },
+});
+await tick(60);
+check(
+  "mensaje inyectado por el túnel no se espeja de vuelta",
+  !parseWrites().slice(beforeEcho).some(
+    (event) => event.type === "user_message" && event.text === "eco del túnel",
+  ),
+);
+emitSessionEvent({
+  type: "user/message",
+  data: { content: [{ type: "text", text: "escrito en la app" }], source: { kind: "user" } },
+});
+await tick(60);
+check(
+  "mensaje escrito en la app sí se espeja",
+  parseWrites().some(
+    (event) => event.type === "user_message" && event.text === "escrito en la app",
+  ),
+);
+
+const beforeOut = parseWrites().length;
+emitSessionEvent({
+  type: "tool/result",
+  data: {
+    message: {
+      source: { callId: "t-img" },
+      content: [
+        { type: "image", attachment: { attachmentId: `sha256:${"a".repeat(64)}` } },
+        {
+          type: "file",
+          attachment: {
+            attachmentId: `sha256:${"b".repeat(64)}`,
+            name: "salida.txt",
+            bytes: 6,
+          },
+        },
+      ],
+    },
+  },
+});
+await tick(150);
+let mediaOut = parseWrites().slice(beforeOut).filter((event) => event.type === "media_out");
+check(
+  "tool/result con imagen/archivo → media_out",
+  mediaOut.some((event) => event.kind === "image" && fs.existsSync(event.path)) &&
+    mediaOut.some((event) => event.path === fileHostFile),
+  JSON.stringify(mediaOut),
+);
+
+const beforePresent = parseWrites().length;
+emitSessionEvent({
+  type: "tool/call",
+  data: {
+    callId: "p-1",
+    name: "present",
+    arguments: JSON.stringify({ files: [{ path: inboundDoc }] }),
+  },
+});
+emitSessionEvent({
+  type: "tool/result",
+  data: { message: { source: { callId: "p-1" }, content: [{ type: "text", text: "ok" }] } },
+});
+await tick(120);
+mediaOut = parseWrites().slice(beforePresent).filter((event) => event.type === "media_out");
+check(
+  "present → media_out del archivo entregado",
+  mediaOut.some((event) => event.path === inboundDoc),
+  JSON.stringify(mediaOut),
+);
+
+// ---------------------------------------------------------------------------
+// Sigue funcionando el resto del bridge: prompt, stream y detach
+// ---------------------------------------------------------------------------
+await sendFromBridge({ type: "prompt", id: "p1", text: "revisá los tests" });
+check(
+  "prompt de Telegram sigue funcionando",
+  plugin.__internals.tunnels.get(agent.id) === handle,
+);
+
+await sendFromBridge({ type: "detach" });
+await tick(80);
+check(
+  "detach cierra el túnel",
+  plugin.__internals.tunnels.size === 0 && lastChild.stdinEnded === true,
+);
+
+for (const dispose of effects) {
+  try {
+    dispose();
+  } catch {
+    /* ignorado */
+  }
+}
+check("dispose desregistra el comando", registered[0].__disposed === true);
+
+console.log(results.join("\n"));
+console.log(`\nTOTAL=${results.length} FAIL=${failures}`);
+
+try {
+  fs.rmSync(TMP, { recursive: true, force: true });
+} catch {
+  /* limpieza best effort */
+}
+process.exit(failures === 0 ? 0 : 1);

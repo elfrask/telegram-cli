@@ -1,6 +1,6 @@
 {
   "name": "tgc-tunnel-dsh",
-  "version": "1.3.0",
+  "version": "1.5.1",
   "private": true,
   "description": "Plugin Cordis que espeja una sesión de DeepSeek Harness en Telegram (tgc tunnel).",
   "type": "module",
@@ -8,12 +8,16 @@
   "exports": {
     ".": "./index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "icon.svg",
+    "locale/*.json"
   ],
   "dsh": {
     "bundle": {

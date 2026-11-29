@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import mimetypes
 import os
 import queue
 import signal
@@ -62,6 +63,9 @@ from .protocol import (
     TUNNEL_MAX_MIRROR_CHARS,
     TUNNEL_MAX_OPEN,
     TUNNEL_SLASH_PREFIX,
+    TUNNEL_BOT_COMMANDS,
+    TUNNEL_COMMAND_TIMEOUT,
+    TUNNEL_MEDIA_MAX_MB,
     VERSION,
     ASK_INDEX_CANCEL,
     ASK_INDEX_DONE,
@@ -134,6 +138,16 @@ _TEXTS: dict[str, dict[str, str]] = {
         "tunnel_none": "No hay ningún túnel abierto.",
         "tunnel_cancel_sent": "⏹️ Pedido de cancelación enviado al agente.",
         "tunnel_unknown": "Comando de túnel desconocido. Probá /tgc-help.",
+        "tunnel_cmd_unavailable": (
+            "⚠️ El plugin del túnel no admite comandos del harness (versión antigua). "
+            "Actualizalo con `tgc plug-install tunnel-dsh --force` y reiniciá DeepSeek Harness."
+        ),
+        "tunnel_media_unavailable": (
+            "⚠️ El plugin del túnel no admite adjuntos (versión antigua). "
+            "Actualizalo con `tgc plug-install tunnel-dsh --force` y reiniciá el agente."
+        ),
+        "tunnel_media_failed": "⚠️ No pude descargar el adjunto: {reason}",
+        "tunnel_media_wait": "⏳ Recibiendo adjunto…",
         "tunnel_status": (
             "🛰️ Túnel {agent} · sesión {session}\n"
             "Estado: {state}\nEventos: {events} · espejados: {mirrored}"
@@ -141,6 +155,8 @@ _TEXTS: dict[str, dict[str, str]] = {
         "tunnel_help": (
             "🛰️ *Modo túnel*\n\n"
             "Escribí un mensaje para hablar con el agente.\n"
+            "*Harness*: /models [n] · /sessions · /compact · /commands\n"
+            "Cualquier otro comando del harness con /h <comando> (p. ej. /h /goal).\n"
             "/tgc-status — estado del túnel\n"
             "/tgc-cancel — cancelar el trabajo del agente\n"
             "/tgc-detach — cerrar el túnel\n"
@@ -188,6 +204,16 @@ _TEXTS: dict[str, dict[str, str]] = {
         "tunnel_none": "There is no open tunnel.",
         "tunnel_cancel_sent": "⏹️ Cancel request sent to the agent.",
         "tunnel_unknown": "Unknown tunnel command. Try /tgc-help.",
+        "tunnel_cmd_unavailable": (
+            "⚠️ The tunnel plugin does not support harness commands (old version). "
+            "Update it with `tgc plug-install tunnel-dsh --force` and restart DeepSeek Harness."
+        ),
+        "tunnel_media_unavailable": (
+            "⚠️ The tunnel plugin does not support attachments (old version). "
+            "Update it with `tgc plug-install tunnel-dsh --force` and restart the agent."
+        ),
+        "tunnel_media_failed": "⚠️ Could not download the attachment: {reason}",
+        "tunnel_media_wait": "⏳ Receiving attachment…",
         "tunnel_status": (
             "🛰️ Tunnel {agent} · session {session}\n"
             "State: {state}\nEvents: {events} · mirrored: {mirrored}"
@@ -195,6 +221,8 @@ _TEXTS: dict[str, dict[str, str]] = {
         "tunnel_help": (
             "🛰️ *Tunnel mode*\n\n"
             "Type a message to talk to the agent.\n"
+            "*Harness*: /models [n] · /sessions · /compact · /commands\n"
+            "Any other harness command with /h <command> (e.g. /h /goal).\n"
             "/tgc-status — tunnel status\n"
             "/tgc-cancel — cancel the agent's work\n"
             "/tgc-detach — close the tunnel\n"
@@ -202,6 +230,44 @@ _TEXTS: dict[str, dict[str, str]] = {
         ),
     },
 }
+
+
+_MEDIA_KIND_NAMES: dict[str, str] = {
+    "photo": "foto",
+    "video": "video",
+    "audio": "audio",
+    "voice": "nota-de-voz",
+    "animation": "animacion",
+    "document": "archivo",
+}
+
+_MEDIA_MIME_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+}
+
+
+def _tunnel_media_name(item: InboundFile, path: Path) -> str:
+    """Nombre legible para el agente (Telegram no da nombre a fotos/vídeos)."""
+    if item.file_name:
+        return item.file_name
+    kind = str(item.kind or "document").lower()
+    base = _MEDIA_KIND_NAMES.get(kind, "archivo")
+    mime = str(item.mime_type or "").split(";")[0].strip().lower()
+    extension = _MEDIA_MIME_EXT.get(mime)
+    if not extension and mime:
+        extension = mimetypes.guess_extension(mime) or ""
+    if not extension:
+        extension = {"photo": ".jpg", "video": ".mp4", "audio": ".mp3", "voice": ".ogg", "animation": ".mp4"}.get(kind, ".bin")
+    return f"{base}{extension}"
 
 
 def _t(locale: str | None, key: str, **fields: Any) -> str:
@@ -462,6 +528,7 @@ class _Tunnel:
     cancel_pending: bool = False
     closed: bool = False
     close_reason: str | None = None
+    capabilities: set[str] = field(default_factory=set)
     input_queue: list[dict[str, Any]] = field(default_factory=list)
     input_cv: threading.Condition = field(
         default_factory=lambda: threading.Condition(threading.RLock())
@@ -2484,12 +2551,17 @@ class Daemon:
     # ------------------------------------------------------------------
     # Inbox
     # ------------------------------------------------------------------
-    def _download_files(self, inbound: InboundMessage) -> None:
+    def _download_files(
+        self, inbound: InboundMessage, *, max_bytes: int | None = None
+    ) -> None:
         security = self.settings.security
-        try:
-            max_bytes = int(security.max_download_mb) * 1024 * 1024
-        except (TypeError, ValueError):
-            max_bytes = 20 * 1024 * 1024
+        if max_bytes is None:
+            try:
+                max_bytes = int(security.max_download_mb) * 1024 * 1024
+            except (TypeError, ValueError):
+                max_bytes = 20 * 1024 * 1024
+        else:
+            max_bytes = int(max_bytes)
         if max_bytes <= 0:
             return
         day = time.strftime("%Y%m%d", time.localtime())
@@ -2759,6 +2831,12 @@ class Daemon:
             with self._tunnels_lock:
                 tunnels = [tunnel for tunnel in self._tunnels.values() if not tunnel.closed]
             for tunnel in tunnels:
+                renderer = tunnel.renderer
+                if renderer is not None:
+                    try:
+                        renderer.expire_stale_commands(TUNNEL_COMMAND_TIMEOUT)
+                    except Exception:  # pragma: no cover - nunca debe matar el hilo
+                        log.debug("error expirando comandos del túnel", exc_info=True)
                 last_activity = max(
                     float(tunnel.created_at or 0.0),
                     float(tunnel.last_event_at or 0.0),
@@ -2785,6 +2863,12 @@ class Daemon:
         cwd = str(cwd_value).strip() if cwd_value else None
         meta = params.get("meta")
         meta = dict(meta) if isinstance(meta, Mapping) else None
+        caps_raw = params.get("capabilities")
+        capabilities = {
+            str(item).strip().lower()
+            for item in caps_raw
+            if str(item).strip()
+        } if isinstance(caps_raw, (list, tuple, set)) else set()
         chat_id = int(owner.chat_id)
         created = now()
         with self._tunnels_lock:
@@ -2816,6 +2900,7 @@ class Daemon:
                 cwd=cwd,
                 last_event_at=created,
                 last_input_at=created,
+                capabilities=capabilities,
             )
             self._tunnels[tunnel_id] = tunnel
         try:
@@ -2842,6 +2927,7 @@ class Daemon:
                     "title": title,
                     "cwd": cwd,
                     "meta": meta,
+                    "capabilities": sorted(capabilities),
                 },
             )
         )
@@ -2851,6 +2937,7 @@ class Daemon:
             "event_rate_per_min": TUNNEL_EVENT_RATE_PER_MIN,
             "edit_interval": TUNNEL_EDIT_INTERVAL,
             "max_mirror_chars": TUNNEL_MAX_MIRROR_CHARS,
+            "command_timeout": TUNNEL_COMMAND_TIMEOUT,
             "idle_close": TUNNEL_IDLE_CLOSE,
         }
         return {
@@ -3067,24 +3154,32 @@ class Daemon:
         return False
 
     def _route_tunnel_message(self, inbound: InboundMessage) -> bool:
-        """Rutea texto/slashes del owner a un tunel abierto; True si consumio."""
+        """Rutea texto/comandos del owner a un tunel abierto; True si consumio."""
         command = (inbound.command or "").lower()
         if command.startswith(TUNNEL_SLASH_PREFIX):
             self._handle_tunnel_slash(inbound)
             return True
-        if inbound.command:
-            # Los slashes normales (/help, /status, ...) siguen su flujo.
-            return False
         tunnel = self._tunnel_latest_for_chat(inbound.chat_id)
         if tunnel is None:
             return False
+        if inbound.command:
+            # Los comandos del bot siguen su flujo; el resto se ejecuta en el
+            # agente (harness): /models, /compact, /h /goal, etc.
+            if command in TUNNEL_BOT_COMMANDS:
+                return False
+            self._queue_tunnel_command(tunnel, inbound)
+            return True
         if inbound.text and self._ask_would_consume_text(inbound):
             return False
         if inbound.files:
-            self._audit_inbound(inbound, ok=True)
-            self._send_quick_text(
-                inbound.chat_id, _t(self.settings.ui.locale, "tunnel_only_text")
-            )
+            if "media" not in tunnel.capabilities:
+                self._send_quick_text(
+                    inbound.chat_id,
+                    _t(self.settings.ui.locale, "tunnel_media_unavailable"),
+                )
+                self._audit_inbound(inbound, ok=True)
+                return True
+            self._queue_tunnel_media(tunnel, inbound)
             return True
         text = (inbound.text or "").strip()
         if not text:
@@ -3107,6 +3202,119 @@ class Daemon:
             len(text),
         )
         return True
+
+    def _queue_tunnel_command(self, tunnel: "_Tunnel", inbound: InboundMessage) -> None:
+        """Encola un comando del harness para el plugin y avisa en el chat."""
+        locale = self.settings.ui.locale
+        if "commands" not in tunnel.capabilities:
+            self._send_quick_text(inbound.chat_id, _t(locale, "tunnel_cmd_unavailable"))
+            self._audit_inbound(inbound, ok=True)
+            return
+        line = (inbound.text or "").strip() or (inbound.command or "").strip()
+        line = line.splitlines()[0].strip()[:512]
+        # "/models@mi_bot" → "/models" (mención del bot en grupos).
+        head, _sep, rest = line.partition(" ")
+        head = head.split("@", 1)[0]
+        line = (head + (f" {rest}" if rest else "")).strip()
+        if not line.startswith("/"):
+            line = "/" + line.lstrip("/")
+        command_id = new_rid(6)
+        renderer = tunnel.renderer
+        if renderer is not None:
+            try:
+                renderer.command_pending(command_id, line)
+            except Exception:  # pragma: no cover - el espejo nunca debe romper
+                log.debug("no se pudo avisar del comando del harness", exc_info=True)
+        timestamp = now()
+        with tunnel.input_cv:
+            tunnel.input_queue.append(
+                {
+                    "kind": "command",
+                    "id": command_id,
+                    "line": line,
+                    "ts": timestamp,
+                    "from_username": inbound.from_username,
+                }
+            )
+            tunnel.last_input_at = timestamp
+            tunnel.input_cv.notify_all()
+        self._audit_inbound(inbound, ok=True)
+        log.info("túnel %s: comando del owner (%.80s)", tunnel.tunnel_id, line)
+
+    def _queue_tunnel_media(self, tunnel: "_Tunnel", inbound: InboundMessage) -> None:
+        """Descarga los adjuntos del owner y los entrega al plugin del túnel."""
+        locale = self.settings.ui.locale
+        try:
+            configured = int(self.settings.security.max_download_mb) * 1024 * 1024
+        except (TypeError, ValueError):
+            configured = TUNNEL_MEDIA_MAX_MB * 1024 * 1024
+        limit = (
+            min(configured, TUNNEL_MEDIA_MAX_MB * 1024 * 1024)
+            if configured > 0
+            else 0
+        )
+        if limit <= 0:
+            self._send_quick_text(
+                inbound.chat_id,
+                _t(
+                    locale,
+                    "tunnel_media_failed",
+                    reason="descargas deshabilitadas (security.max_download_mb=0)",
+                ),
+            )
+            self._audit_inbound(inbound, ok=True)
+            return
+        self._download_files(inbound, max_bytes=limit)
+        files: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for item in inbound.files:
+            path = Path(item.local_path) if item.local_path else None
+            if path is not None and path.is_file():
+                try:
+                    size = path.stat().st_size
+                except OSError:  # pragma: no cover - carrera con el disco
+                    size = int(item.file_size or 0)
+                files.append(
+                    {
+                        "path": str(path),
+                        "kind": str(item.kind or "document"),
+                        "name": _tunnel_media_name(item, path),
+                        "mime": item.mime_type,
+                        "size": int(size or 0),
+                    }
+                )
+            else:
+                errors.append(item.download_error or "descarga fallida")
+        if not files:
+            reason = "; ".join(str(error) for error in errors[:2]) or "desconocido"
+            self._send_quick_text(
+                inbound.chat_id,
+                _t(locale, "tunnel_media_failed", reason=reason[:200]),
+            )
+            self._audit_inbound(inbound, ok=False, error=reason)
+            return
+        timestamp = now()
+        with tunnel.input_cv:
+            tunnel.input_queue.append(
+                {
+                    "kind": "media",
+                    "id": new_rid(6),
+                    "files": files,
+                    "caption": (inbound.caption or "").strip(),
+                    "errors": errors[:3],
+                    "ts": timestamp,
+                    "from_username": inbound.from_username,
+                }
+            )
+            tunnel.last_input_at = timestamp
+            tunnel.input_cv.notify_all()
+        self._audit_inbound(inbound, ok=True)
+        log.info(
+            "túnel %s: %d adjunto(s) del owner (%.0f KB)",
+            tunnel.tunnel_id,
+            len(files),
+            sum(int(item["size"]) for item in files) / 1024.0,
+        )
 
     def _handle_tunnel_slash(self, inbound: InboundMessage) -> bool:
         locale = self.settings.ui.locale

@@ -327,7 +327,7 @@ Módulos nuevos (v1.3):
 | `telegram_cli/tunnel.py` | core | bridge stdio, protocolo NDJSON, registro local `~/.tgc/tunnels/`, servidor de control loopback para `tgc tunnel attach`, cliente `Client` para el daemon |
 | `telegram_cli/daemon.py` (ampliación) | core | ops `tunnel_*`, render del espejo en Telegram, ruteo de mensajes/slashes del owner, límites y cierre |
 | `telegram_cli/plug_install.py` | plugins | instalación de los plugins en DSH/opencode/pi, plantillas con `__TGC_BIN__`, backups, `--dry-run` |
-| `telegram_cli/plugins/tunnel-dsh/` | plugins | plugin Cordis (DSH): comando `/tgc-tunnel`, eventos de sesión y `agent.followup` |
+| `telegram_cli/plugins/tunnel-dsh/` | plugins | plugin Cordis (DSH): comando `/tgc-tunnel`, eventos de sesión, `agent.followup` y comandos del harness (`/models`, `/sessions`, `/compact`, `/commands`, `/h`) |
 | `telegram_cli/plugins/tunnel-opencode/tgc-tunnel.ts` | plugins | plugin opencode: `command.transform`, `event.subscribe`, `session.prompt` |
 | `telegram_cli/plugins/tunnel-pi/tgc-tunnel.ts` | plugins | extensión pi: `registerCommand`, eventos `message_*`/`tool_execution_*`, `sendUserMessage` |
 | `docs/TUNNEL.md` | plugins | guía de uso, instalación por agente, protocolo y troubleshooting |
@@ -336,9 +336,9 @@ Módulos nuevos (v1.3):
 
 | op | params | resultado |
 |---|---|---|
-| `tunnel_open` | `{agent, session, title?, cwd?, meta?}` | `{tunnel_id, chat_id, notice_message_id, limits}` — envía el aviso "🛰️ Túnel abierto…" al owner. Rechaza si ya hay `TUNNEL_MAX_OPEN` o no hay sesión (exit 4) |
+| `tunnel_open` | `{agent, session, title?, cwd?, meta?, capabilities?: [str]}` | `{tunnel_id, chat_id, notice_message_id, limits}` — envía el aviso "🛰️ Túnel abierto…" al owner. Rechaza si ya hay `TUNNEL_MAX_OPEN` o no hay sesión (exit 4). `capabilities` incluye `"commands"`/`"media"` si el bridge soporta comandos/adjuntos |
 | `tunnel_event` | `{tunnel_id, event: {type, ...}}` | `{ok, mirrored?: int, dropped?: int, error?}` — renderiza el evento (ver abajo). Nunca lanza por un evento inválido: devuelve `error` |
-| `tunnel_input` | `{tunnel_id, timeout?}` | `{items: [{text, ts, from_username?}], closed?: bool}` — long-poll de hasta `TUNNEL_INPUT_TIMEOUT` con los mensajes del owner para esa sesión |
+| `tunnel_input` | `{tunnel_id, timeout?}` | `{items: [{text, ts, from_username?}] | [{kind:"command", id, line, ts}] | [{kind:"media", id, files:[{path,kind,name,mime,size}], caption, errors?, ts}], closed?: bool}` — long-poll de hasta `TUNNEL_INPUT_TIMEOUT` con los mensajes/comandos/adjuntos del owner para esa sesión |
 | `tunnel_close` | `{tunnel_id, reason?}` | `{ok, closed: bool, mirrored: int}` — edita/envía "🔌 Túnel cerrado" |
 | `tunnel_list` | — | `{items: [{tunnel_id, agent, session, title, cwd, started_at, last_event_at, events, mirrored, chat_id}]}` |
 
@@ -352,15 +352,31 @@ owner mientras hay túnel abierto:
   duplicado). Si no hay túnel abierto, sigue el flujo normal del daemon.
 - Slashes reconocidos mientras hay túnel: `/tgc-detach` (cierra el túnel más
   reciente), `/tgc-status` (responde estado), `/tgc-cancel` (envía `cancel` al
-  agente), `/tgc-help`. El resto de slashes van a los comandos normales.
-- Adjuntos/fotos del owner: se rechazan con texto claro (v1.3 solo texto).
+  agente), `/tgc-help`. Los comandos del bot (`/start`, `/help`, `/status`,
+  `/cancel`) siguen su flujo normal.
+- **Comandos del harness (v1.4)**: cualquier otro slash del owner se encola como
+  `{kind:"command", id, line}` para el túnel más reciente y el daemon publica un
+  mensaje `⚡ <line> · ejecutando…`; el plugin responde con `command_result` y el
+  daemon edita ese mensaje. Si el bridge no anunció la capability `commands`, se
+  responde un aviso (plugin antiguo). `TUNNEL_COMMAND_TIMEOUT` (90 s) marca como
+  «sin respuesta» un comando que no vuelve. `/h <línea>` reenvía comandos
+  arbitrarios del harness.
+- **Adjuntos (v1.5)**: fotos/vídeos/audio/documentos del owner se descargan con
+  `api.download_file` a `~/.tgc/inbox/<día>/` (límite `security.max_download_mb`
+  y el máximo de la Bot API, `TUNNEL_MEDIA_MAX_MB` = 20 MB), se indexan en el
+  inbox y se encolan como `{kind:"media", files:[...]}` para el túnel más
+  reciente. El daemon no espeja el archivo (lo hace el plugin en el agente). Si
+  el bridge no anunció la capability `media`, responde un aviso. Los adjuntos no
+  consumen un `ask` pendiente.
+- Adjuntos/fotos del owner **fuera** de un túnel: comportamiento normal del
+  daemon (inbox si `security.auto_download`).
 
 ### Protocolo bridge ↔ plugin (NDJSON, UTF-8, una línea = un mensaje)
 
 Plugin → `tgc tunnel bridge` (stdin):
 
 ```
-{"type":"hello","agent":"dsh|opencode|pi","session":"<id>","title":"...","cwd":"...","capabilities":{"input":true,"cancel":true}}
+{"type":"hello","agent":"dsh|opencode|pi","session":"<id>","title":"...","cwd":"...","capabilities":{"input":true,"cancel":true,"commands":true,"media":true}}
 {"type":"user_message","text":"..."}                    # prompt escrito por el humano en el agente
 {"type":"assistant_start","id":"a1"}
 {"type":"assistant_delta","id":"a1","text":"..."}       # append incremental
@@ -368,6 +384,8 @@ Plugin → `tgc tunnel bridge` (stdin):
 {"type":"tool_start","id":"t1","name":"bash","summary":"npm test"}
 {"type":"tool_end","id":"t1","ok":true,"summary":"exit 0"}
 {"type":"status","state":"busy|idle|error"}
+{"type":"command_result","id":"c1","ok":true,"text":"..."}  # respuesta a un comando del harness
+{"type":"media_out","path":"C:\\tmp\\grafico.png","kind":"image|file|video|audio","caption":"..."}  # adjunto del agente
 {"type":"error","message":"..."}
 {"type":"note","text":"..."}
 {"type":"bye","reason":"..."}
@@ -376,8 +394,10 @@ Plugin → `tgc tunnel bridge` (stdin):
 Bridge → plugin (stdout):
 
 ```
-{"type":"ready","tunnel_id":"ab12cd34","chat_id":42,"agent":"dsh","session":"..."}
+{"type":"ready","tunnel_id":"ab12cd34","chat_id":42,"agent":"dsh","session":"...","capabilities":["commands","media"]}
 {"type":"prompt","id":"p1","text":"..."}    # mensaje del owner en Telegram
+{"type":"command","id":"c1","line":"/models"}   # comando del harness a ejecutar en el agente
+{"type":"media","id":"m1","files":[{"path":"...","kind":"photo|video|audio|voice|animation|document","name":"...","mime":"...","size":1}],"caption":"..."}  # adjuntos descargados
 {"type":"cancel","id":"c1"}                  # /tgc-cancel
 {"type":"detach"}                            # /tgc-detach, `tgc tunnel stop` o cierre del daemon
 {"type":"closed","reason":"..."}             # el bridge termina
@@ -402,9 +422,19 @@ permite a `tgc tunnel` listar/adjuntar sin pasar por Telegram.
 - `status` → mensaje de estado reutilizado por túnel: `⏳ Trabajando…` /
   `💤 Esperando tu instrucción` (solo en transiciones).
 - `error` → `⚠️ <mensaje>`; `note` → texto tal cual (HTML escapado).
+- `command_result` → edita el mensaje `⚡ <line> · ejecutando…` de ese `id` con
+  `✅`/`⚠️` + texto (partido en varios mensajes si supera `MAX_MESSAGE_LEN`). Sin
+  `id` conocido se envía como mensaje nuevo.
+- `media_out` → envía el archivo con `api.send_media` (`sendPhoto`,
+  `sendDocument`, `sendVideo`/`sendAudio` según `kind`; `image`→photo,
+  `file`→document) con caption; rechaza rutas inexistentes, archivos por encima
+  de `TUNNEL_MEDIA_SEND_MAX_MB` (48 MB) y errores de la Bot API, avisando en el
+  chat.
 - Límites: `TUNNEL_MAX_OPEN` túneles, `TUNNEL_EVENT_RATE_PER_MIN` eventos por
   minuto (el resto se descarta devolviendo `dropped`), `TUNNEL_IDLE_CLOSE` de
-  inactividad, y cierre de todos los túneles al parar el daemon.
+  inactividad, `TUNNEL_COMMAND_TIMEOUT` por comando, `TUNNEL_MEDIA_MAX_MB` de
+  descarga y `TUNNEL_MEDIA_SEND_MAX_MB` de subida, y cierre de todos los túneles
+  al parar el daemon.
 
 ### Contrato de los plugins (por agente)
 
@@ -736,9 +766,12 @@ Semántica v1.3 (`tunnel` / `plug-install`):
   stdin/stdout, registra el túnel en `~/.tgc/tunnels/` y atiende el control
   local. Es invisible para el usuario salvo por los logs.
 - `tgc plug-install tunnel-<agente>` copia el plugin empaquetado a
-  `~/.tgc/plugins/` y lo instala en el agente: DSH vía `dsh plugin --profile
-  <DSH_PROFILE|desktop> add <dir>` (solo con `--register`; sin él imprime el
-  comando exacto), opencode en `~/.config/opencode/plugins/` (o
+  `~/.tgc/plugins/` y lo instala en el agente: DSH deja el paquete en
+  `~/.tgc/plugins/tunnel-dsh` y, con `--register`, ejecuta `dsh plugin --profile
+  <DSH_PROFILE|desktop> add <dir>` y comprueba que el perfil lo seleccione en
+  `dsh.profile.bundles`; si no (caso de la app de escritorio, que gestiona el
+  perfil), sale con exit 7 e indica instalarlo como bundle desde Ajustes →
+  Plugins o con `plugin_manager`. opencode en `~/.config/opencode/plugins/` (o
   `<proyecto>/.opencode/plugins/` con `--project`), pi en
   `~/.pi/agent/extensions/tgc-tunnel/index.ts` (o `<proyecto>/.pi/extensions/`).
   Sustituye `__TGC_BIN__` por el binario real, hace backup `.bak` si pisa algo y

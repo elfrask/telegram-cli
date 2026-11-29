@@ -123,6 +123,27 @@ TUNNEL_EDIT_INTERVAL = 1.2     # segundos mínimos entre ediciones de un mensaje
 TUNNEL_IDLE_CLOSE = 4 * 3600.0  # cierre automático por inactividad (4 h)
 TUNNEL_SLASH_PREFIX = "/tgc-"  # comandos del owner dentro de un túnel
 
+# Comandos del harness (v1.4): el plugin los ejecuta contra el agente y devuelve
+# el texto. `/h <línea>` reenvía cualquier comando humano del harness.
+TUNNEL_HARNESS_COMMANDS: tuple[str, ...] = (
+    "/models", "/model", "/modelos",
+    "/sessions", "/sesiones",
+    "/compact", "/compactar",
+    "/commands", "/comandos",
+)
+TUNNEL_HARNESS_PREFIXES: tuple[str, ...] = ("/h", "/harness")
+TUNNEL_BOT_COMMANDS: tuple[str, ...] = ("/start", "/help", "/status", "/cancel")
+TUNNEL_COMMAND_MAX_CHARS = 6000  # texto máximo de un resultado de comando
+TUNNEL_COMMAND_TIMEOUT = 90.0    # espera máxima a un `command_result`
+
+# Adjuntos (v1.5): el túnel acepta fotos/vídeos/audio/documentos del owner y
+# puede espejar archivos producidos por el agente.
+TUNNEL_MEDIA_KINDS: tuple[str, ...] = (
+    "photo", "video", "audio", "voice", "animation", "document",
+)
+TUNNEL_MEDIA_MAX_MB = 20        # límite de descarga de la Bot API para bots
+TUNNEL_MEDIA_SEND_MAX_MB = 48   # margen bajo el límite de subida (50 MB)
+
 # Codigos de salida documentados (estables, el skill los usa)
 EXIT_OK = 0
 EXIT_ERROR = 1  # error generico

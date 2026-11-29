@@ -67,7 +67,47 @@ Desde el móvil, mientras hay túnel:
 | `/tgc-cancel` | cancela el trabajo en curso del agente |
 | `/tgc-status` | estado y contadores del túnel |
 | `/tgc-help` | ayuda rápida |
-| adjuntos/fotos | **rechazados** en v1.3 (solo texto) |
+| fotos, vídeos, audio y documentos | se descargan a `~/.tgc/inbox/` y el agente los recibe como adjuntos (ver abajo) |
+
+### Adjuntos en el túnel (v1.5)
+
+El owner puede mandar **fotos, vídeos, audio/voz, animaciones y documentos** al
+chat del túnel:
+
+1. El daemon descarga el archivo (límite de la Bot API: **20 MB** por archivo;
+   `security.max_download_mb` también aplica) a `~/.tgc/inbox/<día>/` y lo indexa
+   en `tgc inbox list`.
+2. El bridge entrega al plugin `{"type":"media","files":[{path,kind,name,mime,size}],
+   "caption":"..."}`; el plugin lo inyecta en la sesión con `agent.followup(...)`
+   (bloques nativos de imagen/archivo cuando el harness los soporta; si no, con
+   las rutas locales y el caption).
+3. En Telegram queda un acuse (`📎 Recibí: …`).
+
+En sentido agente → Telegram, el plugin espeja las **imágenes/archivos que
+aparezcan en resultados de herramientas o mensajes del asistente** (`media_out`
+→ `sendPhoto`/`sendDocument`/…), y el agente siempre puede mandar archivos con
+`tgc send --file …` (límite de subida: 48 MB). Si el plugin es antiguo, el chat
+avisa de que no soporta adjuntos.
+
+### Comandos del harness desde Telegram (v1.4)
+
+Con el plugin de DSH actualizado, cualquier slash que no sea del bot se ejecuta
+en el harness a través del puente:
+
+| Comando | Qué hace |
+|---|---|
+| `/models` | lista los modelos disponibles y marca el actual |
+| `/models N` / `/models provider/model` | cambia el modelo de la sesión |
+| `/sessions` | lista las sesiones vivas (estado, título/cwd y cuál espeja el túnel) |
+| `/compact` | compacta la conversación (si el perfil tiene `compaction-basic`) |
+| `/commands` | lista los comandos humanos registrados en el harness |
+| `/h <comando>` | ejecuta cualquier otro comando del harness (`/h /goal`, `/h /plan …`) |
+
+El daemon publica un mensaje `⚡ /models · ejecutando…` y lo **edita** con el
+resultado (`✅`/`⚠️`). `/start`, `/help`, `/status` y `/cancel` siguen siendo del
+bot. Si el plugin es antiguo (sin capability `commands`), el daemon avisa en vez
+de quedarse esperando; un resultado que no llega en `TUNNEL_COMMAND_TIMEOUT`
+(90 s) marca el mensaje como «sin respuesta».
 
 La conversación que ya existía en el agente se espeja en Telegram: mensajes del
 usuario, streaming del asistente (el mismo mensaje se edita en vivo), resumen de
@@ -114,7 +154,7 @@ Flags:
 | `--force` | sobrescribe y deja backup `.bak` de cada archivo pisado |
 | `--project DIR` | instala en el proyecto (opencode/pi) en vez de global |
 | `--dir DEST` | fuerza el destino exacto (no combinable con `--project`) |
-| `--register` | **solo DSH**: registra el paquete en el perfil con `dsh plugin add` |
+| `--register` | **solo DSH**: ejecuta `dsh plugin add` y verifica que el perfil seleccione el bundle (si no, exit 7 con instrucciones) |
 | `--json` | salida estable `{ok, agent, files[], registered, restart_required, warnings[], instructions[]}` |
 
 `tgc plug-list` lista lo instalado (lee
@@ -124,7 +164,7 @@ Flags:
 
 | Agente | Global | Proyecto (`--project DIR`) |
 |---|---|---|
-| **DSH** | `~/.tgc/plugins/tunnel-dsh/` (paquete: `package.json`, `index.js`, `cordis.patch.yml`, `README.md`) | — (usa `--dir` para otra ruta) |
+| **DSH** | `~/.tgc/plugins/tunnel-dsh/` (paquete: `package.json`, `index.js`, `cordis.patch.yml`, `README.md`, `icon.svg`, `locale/{en,es}.json`) | — (usa `--dir` para otra ruta) |
 | **opencode** | `~/.config/opencode/plugins/tgc-tunnel.ts` | `<proyecto>/.opencode/plugins/tgc-tunnel.ts` |
 | **pi** | `~/.pi/agent/extensions/tgc-tunnel/index.ts` | `<proyecto>/.pi/extensions/tgc-tunnel/index.ts` |
 
@@ -134,40 +174,53 @@ instalador sustituye el placeholder `__TGC_BIN__` por el argv real
 `["<python>", "-m", "telegram_cli"]`. Los logs van a
 `~/.tgc/logs/tunnel-<agente>.log`.
 
-> DSH: el paquete **siempre** queda también en `~/.tgc/plugins/tunnel-dsh`
-> (fuente que registra `dsh plugin add`). Con `--dir` se copia además al destino
-> indicado y es ese destino el que se registra.
+> DSH: el paquete **siempre** queda en `~/.tgc/plugins/tunnel-dsh` (da igual el
+> destino: es la fuente que se registra como bundle). Con `--dir` se copia además
+> al destino indicado y es ese destino el que se registra.
 
 ### Recargar el agente después de instalar
 
 | Agente | Qué hacer |
 |---|---|
-| **DSH** | Reinicia/reload del perfil (`dsh --profile <perfil>`). El plugin nuevo no aparece hasta reiniciar |
+| **DSH (app de escritorio)** | Instala el paquete como bundle en **Ajustes → Plugins**; la app lo activa en caliente. Si no aparece, reinicia DeepSeek Harness |
+| **DSH (perfil de CLI)** | Reinicia/reload del perfil (`dsh --profile <perfil>`). El plugin nuevo no aparece hasta reiniciar |
 | **opencode** | Los plugins se recargan en caliente; si no aparece el comando, `opencode service restart` |
 | **pi** | `/reload` dentro de pi |
 
 ### DSH: registro en el perfil
 
-Sin `--register` el paquete queda copiado y `tgc plug-install` imprime el
-comando exacto que debes ejecutar:
+DSH solo carga un plugin cuando el paquete está **instalado y seleccionado como
+bundle** en el perfil (`dsh.profile.bundles` de su `package.json`).
 
-```bash
-dsh plugin --profile desktop add ~/.tgc/plugins/tunnel-dsh
-```
+**App de escritorio (perfil `desktop`)** — la app es la dueña del perfil:
 
-Con `--register` se ejecuta automáticamente (perfil `DSH_PROFILE`, por defecto
-`desktop`; el instalador usa el `dsh` del runtime de DSH si existe, si no el del
-PATH). Si el registro falla, **el paquete ya está copiado**: `tgc plug-install`
-sale con exit 7 y devuelve las instrucciones manuales. El comando aparece dentro
-del agente tras reiniciar el perfil.
+1. `tgc plug-install tunnel-dsh` deja el paquete en `~/.tgc/plugins/tunnel-dsh`.
+2. En DeepSeek Harness: **Ajustes → Plugins → instalar bundle** y elige esa
+   carpeta (o pide a un agente que use la herramienta `plugin_manager` con
+   `install_bundle` y ese destino).
+3. El plugin se activa en caliente; `/tgc-tunnel` aparece en el menú de comandos.
+
+> `dsh plugin --profile desktop add ~/.tgc/plugins/tunnel-dsh` **no basta**: el
+> CLI solo añade la dependencia a `package.json`, no selecciona el bundle, así
+> que DSH no carga el plugin. Por eso `tgc plug-install --register` verifica
+> `dsh.profile.bundles` y, si no está seleccionado, sale con exit 7 e indica
+> cómo terminar la instalación en la app.
+
+**Perfil gestionado por CLI** (otro `DSH_PROFILE`): tras `dsh plugin add`, añade
+el nombre del paquete (`tgc-tunnel-dsh`) a `dsh.profile.bundles` en el
+`package.json` del perfil, o usa `plugin_manager` / la página de Plugins.
+
+El instalador usa el perfil `DSH_PROFILE` (por defecto `desktop`) y localiza el
+`dsh` del runtime de DSH si existe; si no, el del PATH. Si el registro falla,
+**el paquete ya está copiado**: `tgc plug-install` sale con exit 7 y devuelve las
+instrucciones manuales.
 
 Para desinstalar un plugin ya registrado:
 
-```bash
-dsh plugin --profile desktop remove tgc-tunnel-dsh
-rm -rf ~/.tgc/plugins/tunnel-dsh
-tgc plug-list   # ya no aparece
-```
+1. En **Ajustes → Plugins**, desinstala el bundle `tgc-tunnel-dsh` (o usa
+   `plugin_manager` con `remove_bundle`).
+2. `rm -rf ~/.tgc/plugins/tunnel-dsh`.
+3. `tgc plug-list` (ya no aparece).
 
 (opencode/pi: borra el archivo/directorio indicado en la tabla de destinos).
 
@@ -181,7 +234,7 @@ bridge es solo protocolo** (los logs van a stderr/archivo).
 Plugin → `tgc tunnel bridge` (stdin):
 
 ```json
-{"type":"hello","agent":"dsh","session":"<id>","title":"...","cwd":"...","capabilities":{"input":true,"cancel":true}}
+{"type":"hello","agent":"dsh","session":"<id>","title":"...","cwd":"...","capabilities":{"input":true,"cancel":true,"commands":true,"media":true}}
 {"type":"user_message","text":"..."}
 {"type":"assistant_start","id":"a1"}
 {"type":"assistant_delta","id":"a1","text":"..."}
@@ -189,6 +242,8 @@ Plugin → `tgc tunnel bridge` (stdin):
 {"type":"tool_start","id":"t1","name":"bash","summary":"npm test"}
 {"type":"tool_end","id":"t1","ok":true,"summary":"exit 0"}
 {"type":"status","state":"busy|idle|error"}
+{"type":"command_result","id":"c1","ok":true,"text":"resultado del comando"}
+{"type":"media_out","path":"C:\\\\tmp\\\\grafico.png","kind":"image","caption":"opcional"}
 {"type":"error","message":"..."}
 {"type":"note","text":"..."}
 {"type":"bye","reason":"..."}
@@ -197,17 +252,28 @@ Plugin → `tgc tunnel bridge` (stdin):
 Bridge → plugin (stdout):
 
 ```json
-{"type":"ready","tunnel_id":"ab12cd34","chat_id":42,"agent":"dsh","session":"..."}
+{"type":"ready","tunnel_id":"ab12cd34","chat_id":42,"agent":"dsh","session":"...","capabilities":["commands","media"]}
 {"type":"prompt","id":"p1","text":"..."}
+{"type":"command","id":"c1","line":"/models"}
+{"type":"media","id":"m1","files":[{"path":"C:\\\\...\\\\inbox\\\\x.png","kind":"photo","name":"x.png","mime":"image/png","size":1234}],"caption":"..."}
 {"type":"cancel","id":"c1"}
 {"type":"detach"}
 {"type":"closed","reason":"..."}
 ```
 
+Los comandos del harness viajan como `command` (línea completa, podada) y
+vuelven como `command_result` con el mismo `id`; el daemon edita el mensaje
+pendiente. Los adjuntos del owner llegan como `media` (con rutas locales ya
+descargadas) y los del agente como `media_out` (el daemon los envía con
+`sendPhoto`/`sendVideo`/`sendAudio`/`sendDocument`). Si el bridge no anuncia la
+capability correspondiente (`commands`/`media`), el daemon avisa en vez de
+quedarse esperando.
+
 Al recibir `detach` (o al cerrarse stdin porque el agente termina) el plugin
 cierra el túnel y el bridge sale 0. El daemon renderiza lo recibido (con límites:
 `TUNNEL_MAX_OPEN` = 3 túneles, `TUNNEL_EVENT_RATE_PER_MIN` = 180 eventos/min,
-texto truncado a `TUNNEL_MAX_MIRROR_CHARS`, cierre por inactividad a las 4 h).
+texto truncado a `TUNNEL_MAX_MIRROR_CHARS`, cierre por inactividad a las 4 h y
+`TUNNEL_COMMAND_TIMEOUT` = 90 s por comando).
 
 ---
 
@@ -223,8 +289,10 @@ texto truncado a `TUNNEL_MAX_MIRROR_CHARS`, cierre por inactividad a las 4 h).
 - **Nunca se imprime ni se registra el token**; los logs de túnel no incluyen
   secretos. Los plugins registran solo metadatos (sesión, ids de evento,
   resumen de herramientas).
-- Desde Telegram en v1.3 **solo se acepta texto**; los adjuntos se rechazan con
-  un mensaje claro (evita descargas no supervisadas).
+- **Adjuntos**: desde Telegram se aceptan fotos, vídeos, audio/voz y documentos
+  de hasta 20 MB (límite de la Bot API); se descargan a `~/.tgc/inbox/` y solo el
+  owner puede mandarlos. El agente puede devolver archivos con `media_out` o
+  `tgc send` (hasta 48 MB por archivo).
 - El plugin ejecuta `tgc` con el entorno del agente: instálalo solo desde este
   repositorio y revisa el argv sustituido (`__TGC_BIN__`) si tienes dudas.
 
@@ -246,9 +314,13 @@ también por stderr).
 
 ### El comando `/tgc-tunnel` no aparece
 
-- **DSH**: el plugin no se carga hasta reiniciar/reload del perfil. Comprueba
-  que el paquete está registrado:
-  `dsh plugin --profile desktop add ~/.tgc/plugins/tunnel-dsh` y reinicia.
+- **DSH (app de escritorio)**: el paquete debe estar **seleccionado como bundle**
+  en el perfil (`dsh.profile.bundles`). Instálalo desde **Ajustes → Plugins**
+  apuntando a `~/.tgc/plugins/tunnel-dsh` (o con `plugin_manager` →
+  `install_bundle`); `dsh plugin add` por sí solo no lo activa. Si acabas de
+  activarlo y no aparece, reinicia DeepSeek Harness.
+- **DSH (perfil de CLI)**: reinicia/reload del perfil y revisa que
+  `tgc-tunnel-dsh` esté en `dsh.profile.bundles`.
 - **opencode**: revisa que el archivo esté en `~/.config/opencode/plugins/` (o
   `<proyecto>/.opencode/plugins/`) y reinicia el servicio.
 - **pi**: revisa `~/.pi/agent/extensions/tgc-tunnel/index.ts` y ejecuta
@@ -282,8 +354,9 @@ también por stderr).
 
 ### Windows
 
-- Si `tgc` se resuelve como `.cmd`, los plugins lo lanzan a través de
-  `cmd.exe` (necesario en Windows); el resto de casos van directos.
+- Si `tgc` se resuelve como `.cmd`, los plugins lo lanzan a través de `cmd.exe`
+  (necesario en Windows); el resto de casos van directos. Las rutas/argumentos
+  se pasan como argv (Node los cita), no como una línea concatenada.
 - Rutas con espacios: el plugin pasa argv como array (sin concatenar), salvo el
   caso `.cmd`. Si ves errores raros, instala `tgc` como `.exe` (pip/uv crean un
   lanzador `.exe`) y reinstala el plugin.
@@ -296,9 +369,11 @@ pásalo en el comando).
 
 ---
 
-## Limitaciones de la v1.3
+## Limitaciones de la v1.5
 
-- **Solo texto desde Telegram**: fotos, documentos y notas de voz se rechazan.
+- **Adjuntos**: descarga máxima 20 MB por archivo (límite de la Bot API para
+  bots); la subida desde el agente admite hasta 48 MB. `tgc tunnel attach` no
+  sirve para mandar adjuntos (solo espeja eventos y prompts de texto).
 - **Una sesión por túnel**: un túnel espeja una sesión concreta del agente; para
   otra sesión, abre otro túnel (hasta `TUNNEL_MAX_OPEN` = 3 por daemon).
 - **DSH requiere reiniciar/reload** el perfil para cargar el plugin.
@@ -306,7 +381,6 @@ pásalo en el comando).
 - El render es de solo lectura por parte del agente: Telegram edita mensajes en
   vivo, pero no reproduce historial previo a la apertura. El agente ve los
   prompts de Telegram como mensajes de usuario normales.
-- `tgc tunnel attach` es una vista de terminal; no sustituye al chat de
-  Telegram para adjuntos.
 - Los límites (3 túneles, 180 eventos/min, 4 h de inactividad, 12 000 chars por
-  turno) están en `telegram_cli/protocol.py` (`TUNNEL_*`).
+  turno, 20 MB de descarga, 48 MB de subida) están en
+  `telegram_cli/protocol.py` (`TUNNEL_*`).

@@ -15,7 +15,8 @@ hablar contigo desde Telegram:
   (`tgc form --file briefing.yaml`).
 - 📥 **Recibir tus archivos** en un inbox local (`tgc inbox`).
 - 🛰️ **Modo túnel / remoto**: espeja en Telegram una sesión de **DeepSeek Harness,
-  opencode o pi** y háblale desde el móvil (`tgc tunnel`, `/tgc-tunnel`).
+  opencode o pi**, háblale desde el móvil y maneja el harness con `/models`,
+  `/sessions`, `/compact`, `/commands` o `/h` (`tgc tunnel`, `/tgc-tunnel`).
 - 📸 **Capturas de pantalla**: `tgc screenshot` guarda en `$captures` y se adjunta
   con `tgc send --file '$captures/panel.png'` (GDI en Windows, sin dependencias).
 - 🔐 **Autenticación en dos pasos** de un solo uso: `tgc set token` guarda el bot
@@ -32,6 +33,10 @@ tgc notify done "Migración completada" --details filas=1240 --duration 312
 tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
 ```
+
+**Versión actual: v1.3** — modo túnel/watch para DeepSeek Harness, opencode y pi,
+preguntas encadenadas, autenticación en dos pasos (`set token` + `login`),
+capturas de pantalla y plugins instalables con `tgc plug-install`.
 
 ---
 
@@ -140,10 +145,9 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc logout [--all]` | Borra la sesión (conservando el token salvo `--all`) |
 | `tgc link` | Atajo: set token + login en un paso |
 | `tgc status`, `tgc doctor` | Estado y diagnóstico (sesión, archivos, permisos) |
-| `tgc display list` | Monitores detectados (índices para `--display`) |
-| `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` (flags opcionales) |
-| `tgc probe token`, `tgc probe session` | Comprueba de verdad que token/sesión funcionan contra la Bot API |
-| `tgc probe token` / `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
+| `tgc probe token`, `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
+| `tgc display list` | Monitores detectados (índices/nombres para `--display`) |
+| `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` |
 | `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |
 | `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos (rutas con variables: `--file '$captures/x.png'`) |
 | `tgc ask TEXTO [--option …] [--next …]` | Preguntas y **espera** tus respuestas (varias en un comando; botones, texto libre o cancelar) |
@@ -156,9 +160,8 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc capabilities --json` | Catálogo de comandos para agentes |
 | `tgc skill --install DIR` | Instala el skill para tu agente |
 | `tgc plug-install tunnel-dsh\|tunnel-opencode\|tunnel-pi` | Instala el plugin de túnel en tu agente de código |
-| `tgc tunnel [AGENTE] [SESIÓN]` | Adjunta al túnel abierto; `list/status/stop` para gestionarlos |
 | `tgc plug-list` | Lista los plugins de túnel instalados |
-| `tgc screenshot [--display ...]` | Captura de pantalla en `$captures` (para adjuntar con `send`) |
+| `tgc tunnel [AGENTE] [SESIÓN]` | Adjunta al túnel abierto; `list/status/attach/stop` para gestionarlos |
 
 ---
 
@@ -176,11 +179,15 @@ tgc plug-install tunnel-opencode   # opencode
 tgc plug-install tunnel-pi         # pi coding agent
 ```
 
-`tgc plug-install` copia el plugin a `~/.tgc/plugins/` y lo instala en el agente
-(destinos exactos en [docs/TUNNEL.md](docs/TUNNEL.md)); con `--dry-run` solo
-muestra qué haría, con `--project .` lo instala en el proyecto y con `--register`
-registra el paquete en el perfil de DSH automáticamente. Después recarga el
-agente (DSH: reiniciar; opencode: recarga automática; pi: `/reload`).
+`tgc plug-install` copia el plugin a `~/.tgc/plugins/` (destinos exactos en
+[docs/TUNNEL.md](docs/TUNNEL.md)); con `--dry-run` solo muestra qué haría, con
+`--project .` lo instala en el proyecto y con `--register` intenta registrarlo en
+el perfil de DSH. **En la app de escritorio de DeepSeek Harness** el perfil lo
+gestiona la app: instala el paquete como bundle desde **Ajustes → Plugins**
+(ruta `~/.tgc/plugins/tunnel-dsh`) o con la herramienta `plugin_manager`
+(`install_bundle`); el plugin queda activo en caliente. `dsh plugin add` solo
+añade la dependencia y no selecciona el bundle. Después recarga el agente
+(opencode: recarga automática; pi: `/reload`).
 
 ### 2. Abre el túnel desde el agente
 
@@ -212,8 +219,18 @@ tgc tunnel stop                # cierra el túnel más reciente (el agente recib
 
 Desde Telegram: `/tgc-status`, `/tgc-cancel` (aborta el trabajo en curso),
 `/tgc-detach` (cierra el túnel), `/tgc-help`. Solo el owner puede ver/controlar
-la sesión; el puente es efímero y local (stdio + sockets loopback). En v1.3 solo
-se reenvían **texto** desde Telegram (adjuntos no).
+la sesión; el puente es efímero y local (stdio + sockets loopback). También puedes
+mandar **fotos, vídeos, audio y documentos** (el plugin los inyecta en la sesión;
+el daemon los guarda en `~/.tgc/inbox/`), y el agente puede mandarte archivos:
+el túnel espeja las imágenes/archivos de los resultados de herramientas y, desde
+el propio agente, `tgc send --file …` sigue funcionando.
+
+Además, con el plugin de DSH actualizado puedes manejar el harness desde el
+móvil: `/models` (lista y `/models N` cambia de modelo), `/sessions` (sesiones
+vivas y cuál espeja el túnel), `/compact` (compacta la conversación), `/commands`
+(comandos humanos registrados) y `/h <comando>` para cualquier otro comando del
+harness (p. ej. `/h /goal`). El daemon muestra el «ejecutando…» y lo edita con el
+resultado.
 
 ---
 
@@ -365,23 +382,29 @@ mensajes. Estado en `~/.tgc/` (`TGC_HOME`): `key.token`, `secrets.json`,
 ## Tests
 
 ```bash
-python -m pytest -q                 # suite completa contra una Bot API falsa (sin red)
-python scripts/demo_offline.py      # demo reproducible: set token → login → notify → ask → menú → form
+python -m pytest -q                 # 450 tests contra Bot API falsa (sin red): 446 passed, 4 skipped
+python scripts/demo_offline.py      # demo general: set token → login → notify → ask → menú → form
+python scripts/tunnel_demo.py       # demo del modo túnel: agente simulado + espejo + prompts
 TGC_BOT_TOKEN=123:ABC python scripts/e2e_live.py   # prueba real opcional con tu móvil
 ```
 
 La suite integra CLI + daemon + Bot API falsa en localhost: autenticación en dos
 pasos y migración, vinculación one-time, seguridad de owner, envíos, archivos,
-preguntas (callback, texto, timeout), menús, formularios, inbox y reinicios.
-Evidencia en [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
+preguntas encadenadas (botones, texto libre, cancelar, timeout), menús,
+formularios, capturas, inbox, reinicios, **modo túnel** (bridge NDJSON, espejo en
+vivo, media desde Telegram, `/tgc-*` y comandos del harness) y **plug-install**;
+los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
+[`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
 
 ---
 
 ## Documentación
 
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos y túnel.
+- [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
 - [`docs/LINKING.md`](docs/LINKING.md) — autenticación, archivos y modelo de amenaza.
+- [`docs/TUNNEL.md`](docs/TUNNEL.md) — modo túnel/watch: plugins y uso remoto.
 - [`docs/INTERACTION.md`](docs/INTERACTION.md) — esquema de menús y formularios.
 - [`docs/USAGE.md`](docs/USAGE.md) — guía de uso por casos.
 - [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — pruebas y resultados.

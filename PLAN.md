@@ -336,7 +336,7 @@ _(Cerrado por el Lead con datos reales; evidencia completa en
 
 | Comprobación | Resultado |
 |---|---|
-| Suite completa (unitaria + E2E con Bot API falsa) | **428 passed, 4 skipped (POSIX), 0 fallos**, exit 0 (432 recolectados; corridas completas verdes) |
+| Suite completa (unitaria + E2E con Bot API falsa) | **446 passed, 4 skipped (POSIX), 0 fallos**, exit 0 (450 recolectados; corridas completas verdes) |
 | Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7**: autenticación en dos pasos → notify → **ask encadenado** → menú → formulario → archivo → inbox |
 | Demo del túnel (`python scripts/tunnel_demo.py`) | **PASS**: bridge NDJSON real, stream del asistente editado, tools, status, nota, texto del owner → prompt del agente (sin duplicado), `/tgc-status`, `/tgc-detach`, registro limpio |
 | `tgc ask` encadenado (v1.2) | PASS: 3 preguntas botón/texto/botón con `responses[]`, cancelar por botón y por texto conservando respuestas, "Otra respuesta", `--no-free-text`, multi, timeout por pregunta/`--total-timeout`, `--no-wait`+`wait` |
@@ -356,8 +356,8 @@ Módulos: `protocol` (806), `config` (1121), `crypto` (278), `api` (688),
 `history` (137), `transport` (1340), `daemon` (3791), `qr` (728),
 `lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (5951),
 `errors` (143), `tunnel` (1549), `plug_install` (635), `screenshot` (460):
-**≈ 22 500 líneas de producto** + **432 tests** (≈ 10 700 líneas de suite y
-scripts) + **≈ 5 100 líneas de documentación**. Sin dependencias obligatorias
+**≈ 23 100 líneas de producto** + **450 tests** (≈ 11 400 líneas de suite y
+scripts) + **≈ 5 300 líneas de documentación**. Sin dependencias obligatorias
 fuera de stdlib.
 
 Riesgos residuales conocidos: token en claro por defecto (recomendado `--encrypt`;

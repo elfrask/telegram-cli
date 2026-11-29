@@ -53,6 +53,8 @@ AGENTS = PLUGIN_AGENTS
 PLACEHOLDER = "__TGC_BIN__"
 ENV_TGC_HOME = "TGC_HOME"
 ENV_DSH_PROFILE = "DSH_PROFILE"
+ENV_DSH_PROFILE_DIR = "DSH_PROFILE_DIR"
+ENV_DSH_HOME = "DSH_HOME"
 DEFAULT_DSH_PROFILE = "desktop"
 REGISTER_TIMEOUT = 180.0
 
@@ -78,6 +80,9 @@ _SOURCES: dict[str, tuple[tuple[str, str], ...]] = {
         ("index.js", "index.js"),
         ("cordis.patch.yml", "cordis.patch.yml"),
         ("README.md", "README.md"),
+        ("icon.svg", "icon.svg"),
+        ("locale/en.json", "locale/en.json"),
+        ("locale/es.json", "locale/es.json"),
     ),
     "tunnel-opencode": (("tgc-tunnel.ts", "tgc-tunnel.ts"),),
     "tunnel-pi": (("tgc-tunnel.ts", "index.ts"),),
@@ -85,7 +90,10 @@ _SOURCES: dict[str, tuple[tuple[str, str], ...]] = {
 
 #: Instrucciones de recarga por agente.
 _RELOAD_HINT: dict[str, str] = {
-    "tunnel-dsh": "Reinicia o recarga el perfil de DeepSeek Harness para que cargue el plugin.",
+    "tunnel-dsh": (
+        "Reinicia DeepSeek Harness (o recarga el perfil) para que cargue el plugin; "
+        "en la app de escritorio, la página Ajustes → Plugins lo activa al instante."
+    ),
     "tunnel-opencode": (
         "Recarga opencode (los plugins se recargan en caliente); si no aparece el comando, "
         "reinicia el servicio con `opencode service restart`."
@@ -326,23 +334,79 @@ def _run_register_command(argv: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _dsh_register_command(dest: Path) -> list[str]:
-    profile = (os.environ.get(ENV_DSH_PROFILE) or DEFAULT_DSH_PROFILE).strip() or DEFAULT_DSH_PROFILE
+def _dsh_register_command(dest: Path, profile: str) -> list[str]:
     dsh = _find_dsh() or "dsh"
     return [dsh, "plugin", "--profile", profile, "add", str(dest)]
 
 
-def _register_dsh(dest: Path) -> None:
-    """Registra el paquete en el perfil de DSH; falla con instrucciones manuales."""
-    command = _dsh_register_command(dest)
+def _dsh_profile_dir(profile: str) -> Path:
+    """Directorio del perfil de DSH (``DSH_PROFILE_DIR`` o ``DSH_HOME``)."""
+    raw = os.environ.get(ENV_DSH_PROFILE_DIR)
+    if raw and str(raw).strip():
+        return Path(os.path.expanduser(raw)).resolve()
+    home = os.environ.get(ENV_DSH_HOME)
+    base = Path(os.path.expanduser(home)) if home and str(home).strip() else _home_dir() / ".dsh"
+    return (base / "profiles" / profile).resolve()
+
+
+def _package_name(dest: Path) -> str:
+    """Nombre del paquete instalado (``package.json``), para verificar el bundle."""
+    manifest = config.read_json(dest / "package.json", default=None)
+    if isinstance(manifest, Mapping):
+        name = manifest.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return "tgc-tunnel-dsh"
+
+
+def _bundle_selected(profile: str, package_name: str) -> bool:
+    """¿El perfil de DSH selecciona el paquete en ``dsh.profile.bundles``?"""
+    manifest = config.read_json(_dsh_profile_dir(profile) / "package.json", default=None)
+    if not isinstance(manifest, Mapping):
+        return False
+    block = manifest.get("dsh")
+    profile_block = block.get("profile") if isinstance(block, Mapping) else None
+    bundles = profile_block.get("bundles") if isinstance(profile_block, Mapping) else None
+    if not isinstance(bundles, list):
+        return False
+    return package_name in [str(item) for item in bundles]
+
+
+def _desktop_bundle_hint(dest: Path) -> str:
+    """Aviso para perfiles de la app de escritorio (el CLI no selecciona bundles)."""
+    return (
+        "En la app de escritorio de DeepSeek Harness instala el paquete como bundle desde "
+        "Ajustes → Plugins (o con la herramienta plugin_manager, acción install_bundle con "
+        f"el destino {dest}): `dsh plugin add` solo añade la dependencia y no selecciona el bundle."
+    )
+
+
+def _current_profile() -> str:
+    """Perfil de DSH activo (``DSH_PROFILE``; por defecto ``desktop``)."""
+    raw = (os.environ.get(ENV_DSH_PROFILE) or DEFAULT_DSH_PROFILE).strip()
+    return raw or DEFAULT_DSH_PROFILE
+
+
+def _register_dsh(dest: Path) -> bool:
+    """Registra el paquete en el perfil de DSH; falla con instrucciones manuales.
+
+    Devuelve ``True`` solo si el perfil selecciona el paquete como bundle (lo
+    único que hace que DSH lo cargue). ``dsh plugin add`` únicamente añade la
+    dependencia: en perfiles gestionados por la app de escritorio hay que
+    instalar el bundle desde Ajustes → Plugins.
+    """
+    profile = _current_profile()
+    command = _dsh_register_command(dest, profile)
     manual = " ".join(_quote_command_part(part) for part in command)
+    bundle_hint = _desktop_bundle_hint(dest)
+    reload_hint = _RELOAD_HINT["tunnel-dsh"]
     dsh = _find_dsh()
     if dsh is None:
         raise PluginError(
             "El plugin está copiado, pero no encontré el CLI `dsh` para registrarlo. "
             "Regístralo a mano con el comando indicado en las instrucciones.",
             code="register_failed",
-            instructions=[manual, _RELOAD_HINT["tunnel-dsh"]],
+            instructions=[manual, bundle_hint, reload_hint],
         )
     try:
         result = _run_register_command(command)
@@ -350,7 +414,7 @@ def _register_dsh(dest: Path) -> None:
         raise PluginError(
             f"El plugin está copiado, pero `dsh plugin add` no se pudo ejecutar: {exc}",
             code="register_failed",
-            instructions=[manual, _RELOAD_HINT["tunnel-dsh"]],
+            instructions=[manual, bundle_hint, reload_hint],
         ) from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
@@ -359,8 +423,18 @@ def _register_dsh(dest: Path) -> None:
             "El plugin está copiado, pero `dsh plugin add` falló "
             f"({detail}). Regístralo a mano con el comando indicado.",
             code="register_failed",
-            instructions=[manual, _RELOAD_HINT["tunnel-dsh"]],
+            instructions=[manual, bundle_hint, reload_hint],
         )
+    if not _bundle_selected(profile, _package_name(dest)):
+        raise PluginError(
+            "`dsh plugin add` añadió la dependencia, pero el perfil "
+            f"{profile!r} no selecciona el bundle: DeepSeek Harness no cargará el "
+            "plugin. Instálalo como bundle desde Ajustes → Plugins (o con la "
+            "herramienta plugin_manager: install_bundle).",
+            code="register_failed",
+            instructions=[bundle_hint, reload_hint],
+        )
+    return True
 
 
 def _quote_command_part(part: str) -> str:
@@ -485,19 +559,21 @@ def install(
 
     planned_register: list[str] | None = None
     if canonical == "tunnel-dsh":
-        planned_register = _dsh_register_command(base)
+        planned_register = _dsh_register_command(base, _current_profile())
         if register:
             if dry_run:
                 instructions.append(
                     "Ejecuta el registro: "
                     + " ".join(_quote_command_part(part) for part in planned_register)
                 )
+            instructions.append(_desktop_bundle_hint(base))
             instructions.append(_RELOAD_HINT[canonical])
         else:
             instructions.append(
                 "Regístralo en DSH (opcional): "
                 + " ".join(_quote_command_part(part) for part in planned_register)
             )
+            instructions.append(_desktop_bundle_hint(base))
             instructions.append(_RELOAD_HINT[canonical])
     else:
         instructions.append(_RELOAD_HINT[canonical])
@@ -534,8 +610,7 @@ def install(
     files = _install_sources(canonical, pairs, bin_argv)
 
     if register and canonical == "tunnel-dsh":
-        _register_dsh(base)
-        registered = True
+        registered = _register_dsh(base)
 
     try:
         _record_install(
@@ -622,7 +697,8 @@ def list_installed() -> list[dict[str, Any]]:
                 "origin": str(record.get("origin") or ""),
                 "registered": bool(record.get("registered")),
                 "restart_required": bool(record.get("restart_required", True)),
-                "version": record.get("version") or _version_for(agent, base),
+                # La versión del paquete instalado manda sobre la de tgc que lo copió.
+                "version": _version_for(agent, base) or record.get("version"),
             }
         )
     for agent in PLUGIN_AGENTS:

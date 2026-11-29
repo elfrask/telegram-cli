@@ -101,6 +101,10 @@ def test_plug_install_dsh_temp_dir(tgc: TgcContext, tmp_path: Path) -> None:
     assert "dsh" in text and ("plugin" in text or "registr" in text)
     assert payload.get("instructions"), payload
     assert any("dsh" in str(line).lower() for line in payload["instructions"])
+    # El registro real de DSH exige seleccionar el bundle (app de escritorio /
+    # plugin_manager); las instrucciones tienen que decirlo.
+    lowered = " ".join(str(line).lower() for line in payload["instructions"])
+    assert "bundle" in lowered or "plugins" in lowered, payload["instructions"]
 
 
 def test_plug_install_dry_run_writes_nothing(tgc: TgcContext, tmp_path: Path) -> None:
@@ -215,6 +219,31 @@ def test_plug_install_unknown_agent_exits_2(tgc: TgcContext, tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # Validación de los plugins empaquetados
 # ---------------------------------------------------------------------------
+def test_bundle_selection_detects_profile_binding(tmp_path: Path, monkeypatch) -> None:
+    """DSH solo carga un plugin si el perfil lo selecciona en dsh.profile.bundles."""
+    import telegram_cli.plug_install as plug_install
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    manifest = profile / "package.json"
+    manifest.write_text(
+        json.dumps({"name": "dsh-profile-x", "dsh": {"profile": {"bundles": ["a", "b"]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_PROFILE_DIR", str(profile))
+    assert plug_install._dsh_profile_dir("x") == profile.resolve()
+    assert plug_install._bundle_selected("x", "a") is True
+    assert plug_install._bundle_selected("x", "zzz") is False
+
+    manifest.write_text(json.dumps({"name": "dsh-profile-x"}), encoding="utf-8")
+    assert plug_install._bundle_selected("x", "a") is False
+
+    # Sin DSH_PROFILE_DIR cae a $DSH_HOME/profiles/<perfil>.
+    monkeypatch.delenv("DSH_PROFILE_DIR", raising=False)
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "dsh-home"))
+    assert plug_install._dsh_profile_dir("x") == (tmp_path / "dsh-home" / "profiles" / "x").resolve()
+
+
 def test_packaged_plugins_exist_and_use_placeholder() -> None:
     for name in TUNNEL_PLUGINS:
         directory = PLUGINS_DIR / name

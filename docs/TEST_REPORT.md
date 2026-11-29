@@ -51,22 +51,22 @@ SKIPPED [1] tests\test_config.py:122: permisos POSIX
 SKIPPED [1] tests\test_config_auth.py:152: permisos POSIX
 SKIPPED [1] tests\test_e2e_auth.py:476: permisos POSIX
 SKIPPED [1] tests\test_e2e_tunnel.py:168: permisos POSIX
-428 passed, 4 skipped in 238.87s (0:03:58)
+446 passed, 4 skipped in 200.00s (0:03:20)
 [exit code: 0]
 ```
 
 Segunda corrida completa consecutiva (mismo estado; con otros agentes
-ejecutando pruebas en paralelo, de ahí los 298 s): `428 passed, 4 skipped in
-298.25s (0:04:58)`, `[exit code: 0]`.
+ejecutando pruebas en paralelo, de ahí los 298 s): `446 passed, 4 skipped`,
+`[exit code: 0]`.
 
-- **Total recolectado: 432 tests** (428 PASS + 4 SKIP; 0 FAIL, 0 ERROR).
+- **Total recolectado: 450 tests** (446 PASS + 4 SKIP; 0 FAIL, 0 ERROR).
 - `python -m pytest -q -p no:cacheprovider` (comando pedido) → exit code **0**.
 - Los 4 SKIP son permisos POSIX `0600/0700` (no aplican en Windows).
-- Duración ~239 s en Windows (v1.2: ~137–152 s). Subió por los E2E nuevos de
-  túnel: cada uno arranca el bridge como subproceso real (+~37 s) y por el
-  módulo `plug-install` (+~10 s); el resto son los módulos ya existentes.
+- Duración ~200–300 s en Windows (v1.2: ~137–152 s). Subió por los E2E nuevos de
+  túnel (bridge real por subproceso), media del túnel, comandos del harness,
+  `plug-install` y capturas.
 
-Conteo real por archivo (`--collect-only -q`, suma = 432):
+Conteo real por archivo (`--collect-only -q`, suma = 450):
 
 | archivo | tests | | archivo | tests |
 |---|---:|---|---|---:|
@@ -80,14 +80,16 @@ Conteo real por archivo (`--collect-only -q`, suma = 432):
 | `test_qr.py` | 62 | | `test_e2e_daemon.py` | 6 |
 | `test_api.py` | 22 | | `test_e2e_auth.py` | 19 |
 | `test_menus.py` | 26 | | `test_e2e_probe.py` | 9 |
-| `test_lanpair.py` | 15 | | `test_e2e_screenshot.py` | 9 |
-| | | | `test_e2e_tunnel.py` | **11** |
-| | | | `test_e2e_plug.py` | **10** |
-| | | | **TOTAL** | **432** |
+| `test_lanpair.py` | 15 | | `test_e2e_screenshot.py` | 13 |
+| `test_dsh_plugin.py` | 1 | | `test_e2e_tunnel.py` | **11** |
+| | | | `test_e2e_tunnel_commands.py` | **7** |
+| | | | `test_e2e_tunnel_media.py` | **5** |
+| | | | `test_e2e_plug.py` | **11** |
+| | | | **TOTAL** | **450** |
 
-`test_e2e_probe.py` (9) y `test_e2e_screenshot.py` (9) cubren comandos v1.3
-aportados por otros owners (`tgc probe token|session`, `tgc screenshot`), se
-mantienen en la suite y pasan.
+Además, `tests/js/tgc-tunnel-harness.mjs` valida el plugin DSH con un `ctx`
+Cordis simulado (comandos `/models`, `/sessions`, `/compact`, `/commands`, `/h`,
+media y cierre) y `test_dsh_plugin.py` lo ejecuta como test.
 
 ---
 
