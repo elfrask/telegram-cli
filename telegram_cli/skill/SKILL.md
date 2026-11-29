@@ -39,6 +39,7 @@ El resultado se decide por el **exit code** y por los campos `ok`/`status`.
 | Varias decisiones en un solo comando | `tgc ask "¿A?" --option si --option no --next "¿B?" --next "¿C?"` |
 | Preguntar sin bloquear la ejecución | `tgc ask --no-wait` + `tgc wait RID` |
 | Enviar informe/log/diff/foto/vídeo | `tgc send "texto" --file reporte.pdf` |
+| Saber cuántos monitores hay | `tgc display list --json` (índices para `--display`) |
 | Capturar la pantalla y enviarla | `tgc screenshot --output panel.png` + `tgc send --file '$captures/panel.png'` |
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
@@ -423,15 +424,19 @@ tgc stop                                           # lo para
 ### 4.10 Capturas y variables de archivos
 
 ```bash
-tgc screenshot --display 0 --offset 100,200 --size 800,600 --output panel.png --json
+tgc display list --json                 # count/displays/primary_index/virtual
+tgc screenshot --json                   # primary, offset 0,0, size = monitor completo
+tgc screenshot --display 1 --offset 100,200 --size 800,600 --output panel.png --json
 # -> {"ok":true,"variable":"$captures/panel.png","size":{"width":800,"height":600},...}
 tgc send --file '$captures/panel.png' 'Estado del panel' --json
 ```
 
 `tgc screenshot` guarda en `<home>/captures` y devuelve `variable` para usarla
 en `--file` (cita con comillas simples: si no, tu shell expande `$captures`).
-`--display` admite `primary` (defecto), `all`, un índice o el nombre del
-monitor; `--offset x,y` y `--size x,y` recortan la región. Extensiones:
+Las tres flags son opcionales: `--display` admite `primary` (defecto), `all`,
+un índice de `display list` o el nombre del monitor; `--offset x,y` (defecto
+`0,0`) y `--size x,y` (defecto: hasta la esquina inferior derecha) recortan la
+región. Extensiones:
 `.png` (defecto, sin dependencias), `.bmp` (sin dependencias) y `.jpg`
 (requiere Pillow). Sin escritorio, el comando falla con un mensaje claro.
 

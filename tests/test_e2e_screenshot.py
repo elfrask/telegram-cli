@@ -6,6 +6,7 @@ simulado. El envío con ``$captures`` sí usa la Bot API falsa de extremo a extr
 
 from __future__ import annotations
 
+import os
 import struct
 import zlib
 from pathlib import Path
@@ -125,6 +126,57 @@ def test_capture_writes_under_captures(tmp_path: Path, monkeypatch: pytest.Monke
     assert struct.unpack(">II", data[16:24]) == (2, 2)
 
 
+def test_describe_displays_payload() -> None:
+    displays = [
+        Display(0, "DISPLAY1", 0, 0, 1920, 1080, True),
+        Display(1, "DISPLAY2", 1920, 0, 1280, 1024, False),
+    ]
+    payload = screenshot.describe_displays(displays)
+    assert payload["count"] == 2
+    assert payload["primary_index"] == 0
+    assert payload["virtual"] == {
+        "index": 2, "name": "all", "left": 0, "top": 0,
+        "width": 3200, "height": 1080, "primary": False,
+    }
+    assert [item["index"] for item in payload["displays"]] == [0, 1]
+
+    with pytest.raises(screenshot.CaptureError):
+        screenshot.describe_displays([])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="GDI solo en Windows")
+def test_display_list_cli(tgc: TgcContext) -> None:
+    result = tgc.run("display", "list", "--json")
+    assert result.code == 0, f"{result.stdout}\n{result.stderr}"
+    payload = result.json()
+    assert payload["ok"] is True and payload["count"] >= 1
+    assert payload["displays"][0]["width"] > 0
+    assert payload["virtual"]["width"] > 0
+
+
+def test_screenshot_defaults_are_optional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _paths(tmp_path)
+    seen: dict[str, tuple[int, int, int, int]] = {}
+
+    def fake_grab(x: int, y: int, width: int, height: int) -> tuple[str, bytes]:
+        seen["region"] = (x, y, width, height)
+        return "rgb", bytes(width * height * 3)
+
+    monkeypatch.setattr(screenshot, "grab_region", fake_grab)
+    monkeypatch.setattr(
+        screenshot,
+        "list_displays",
+        lambda: [Display(0, "DISPLAY1", 10, 20, 40, 30, True)],
+    )
+
+    payload = screenshot.capture(paths)
+    assert payload["offset"] == {"x": 0, "y": 0}
+    assert payload["size"] == {"width": 40, "height": 30}
+    assert payload["display"]["name"] == "DISPLAY1"
+    assert seen["region"] == (10, 20, 40, 30)
+    assert payload["file"].startswith("captures/capture-")
+
+
 def test_send_with_captures_variable(tgc: TgcContext, fake_bot, linked: TgcContext) -> None:
     captures = tgc.home / "captures"
     captures.mkdir(parents=True, exist_ok=True)
@@ -143,3 +195,13 @@ def test_send_with_unknown_variable_exits_2(tgc: TgcContext, linked: TgcContext)
     payload = result.json()
     assert payload["error"]["code"] == "usage"
     assert "Variable desconocida" in payload["error"]["message"]
+
+
+def test_capabilities_exposes_display_and_screenshot(tgc: TgcContext) -> None:
+    result = tgc.run("capabilities", "--json")
+    assert result.code == 0, result.stderr
+    payload = result.json()
+    names = {item["command"] for item in payload["commands"]}
+    assert {"display", "screenshot"} <= names
+    display = next(item for item in payload["commands"] if item["command"] == "display")
+    assert [item["command"] for item in display.get("subcommands", [])] == ["display list"]

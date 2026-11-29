@@ -1347,6 +1347,30 @@ _META: dict[str, dict[str, Any]] = {
             "sent_at": "timestamp unix del envio",
         },
     },
+    "display": {
+        "summary": "Lista los monitores disponibles (para --display)",
+        "description": (
+            "Pregunta al sistema cuantos monitores hay y devuelve su indice,\n"
+            "nombre, rectangulo y cual es el principal. Tambien incluye el\n"
+            "escritorio virtual (`all`). `tgc display` sin subcomando hace lo mismo."
+        ),
+        "usage": "tgc display list",
+        "examples": ["tgc display list --json", "tgc display --json"],
+        "json_output": {
+            "ok": "siempre true",
+            "count": "numero de monitores",
+            "displays": "[{index, name, left, top, width, height, primary}]",
+            "primary_index": "indice del monitor principal",
+            "virtual": "rectangulo que cubre todos los monitores",
+        },
+    },
+    "display list": {
+        "summary": "Muestra la lista de monitores detectados",
+        "description": "Alias explicito de `tgc display`.",
+        "usage": "tgc display list",
+        "examples": ["tgc display list --json"],
+        "json_output": {"ok": "siempre true", "count": "numero de monitores"},
+    },
     "screenshot": {
         "summary": "Captura un monitor (o una region) y la guarda en $captures",
         "description": (
@@ -1354,8 +1378,10 @@ _META: dict[str, dict[str, Any]] = {
             "(escritorio virtual), un indice (0, 1...) o un nombre de dispositivo;\n"
             "--offset y --size recortan una region en pixeles.\n"
             "El archivo se guarda bajo <home>/captures y se puede usar luego con\n"
-            "--file '$captures/nombre.png'. Sin dependencias: GDI en Windows y\n"
-            "PNG/BMP con stdlib; JPEG requiere Pillow (opcional)."
+            "--file '$captures/nombre.png'. `tgc display list` muestra los\n"
+            "indices validos. Las tres flags son opcionales: primary, (0,0) y\n"
+            "el resto del monitor. Sin dependencias: GDI en Windows y PNG/BMP\n"
+            "con stdlib; JPEG requiere Pillow (opcional)."
         ),
         "usage": "tgc screenshot [--display primary|all|N] [--offset x,y] [--size x,y] [--output nombre.png]",
         "examples": [
@@ -1681,6 +1707,7 @@ _LEAF_ORDER: list[str] = [
     "stop",
     "logs",
     "send",
+    "display",
     "screenshot",
     "ask",
     "wait",
@@ -2245,6 +2272,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="nombre bajo $captures (.png/.bmp/.jpg; .png por defecto)",
     )
 
+    display = _add_sub(subparsers, "display", parents)
+    display_sub = display.add_subparsers(
+        dest="display_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser
+    )
+    _add_sub(display_sub, "display list", parents, parser_name="list")
+
     # -- preguntas ---------------------------------------------------------
     ask = _add_sub(subparsers, "ask", parents)
     ask.add_argument(
@@ -2574,6 +2607,8 @@ def _capabilities_payload() -> dict[str, Any]:
             )
         if name == "probe":
             entry["subcommands"] = _describe_subcommands(["probe token", "probe session"])
+        if name == "display":
+            entry["subcommands"] = _describe_subcommands(["display list"])
         commands.append(entry)
     exit_codes = [
         {"code": code, "name": name, "description": _EXIT_DESCRIPTIONS.get(code, "")}
@@ -4995,6 +5030,38 @@ def _resolve_user_path(ctx: _Ctx, raw: str) -> Path:
         raise UsageError(str(exc)) from exc
 
 
+def _cmd_display(ctx: _Ctx, args: argparse.Namespace) -> int:
+    subcommand = getattr(args, "display_command", None)
+    if subcommand not in (None, "list"):
+        raise UsageError("`tgc display` solo admite el subcomando list.")
+    screenshot = _require_module("screenshot")
+    errors_mod = _require_module("errors")
+    try:
+        payload = screenshot.describe_displays()
+    except errors_mod.UsageError as exc:
+        raise UsageError(str(exc)) from exc
+    except errors_mod.TgcError as exc:
+        raise CliError("display", exc.message, int(exc.exit_code)) from exc
+
+    def human() -> None:
+        _out_line(f"Monitores detectados ({payload['count']}):")
+        for item in payload["displays"]:
+            marker = " [principal]" if item.get("primary") else ""
+            _out_line(
+                f"  {item.get('index')}: {item.get('name') or '?'} — "
+                f"{item.get('width')}x{item.get('height')} @ "
+                f"({item.get('left')},{item.get('top')}){marker}"
+            )
+        virtual = payload["virtual"]
+        _out_line(
+            f"  all: escritorio virtual {virtual['width']}x{virtual['height']} "
+            f"@ ({virtual['left']},{virtual['top']})"
+        )
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
 def _cmd_screenshot(ctx: _Ctx, args: argparse.Namespace) -> int:
     screenshot = _require_module("screenshot")
     errors_mod = _require_module("errors")
@@ -5763,6 +5830,7 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "logs": _cmd_logs,
     "send": _cmd_send,
     "screenshot": _cmd_screenshot,
+    "display": _cmd_display,
     "ask": _cmd_ask,
     "wait": _cmd_wait,
     "cancel": _cmd_cancel,

@@ -36,6 +36,7 @@ __all__ = [
     "CaptureError",
     "parse_pair",
     "list_displays",
+    "describe_displays",
     "capture",
     "encode_png",
     "encode_bmp",
@@ -175,6 +176,35 @@ def list_displays() -> list[Display]:
     if os.name == "nt":
         return _windows_displays()
     return [_pillow_display()]
+
+
+def describe_displays(displays: list[Display] | None = None) -> dict[str, Any]:
+    """Payload de ``tgc display list``: cuenta, monitores y escritorio virtual."""
+    items = list(displays) if displays is not None else list_displays()
+    if not items:
+        raise CaptureError("No se detectaron monitores conectados.")
+    primary_index: int | None = next(
+        (item.index for item in items if item.primary), None
+    )
+    left = min(item.left for item in items)
+    top = min(item.top for item in items)
+    right = max(item.left + item.width for item in items)
+    bottom = max(item.top + item.height for item in items)
+    return {
+        "ok": True,
+        "count": len(items),
+        "displays": [item.to_dict() for item in items],
+        "primary_index": primary_index,
+        "virtual": {
+            "index": len(items),
+            "name": "all",
+            "left": left,
+            "top": top,
+            "width": right - left,
+            "height": bottom - top,
+            "primary": False,
+        },
+    }
 
 
 def select_display(spec: str | None, displays: list[Display]) -> Display:
@@ -394,6 +424,7 @@ def capture(
     """Captura una region, la guarda en ``captures/`` y devuelve el payload."""
     displays = list_displays()
     selected = select_display(display, displays)
+    # Flags opcionales: display=primary, offset=(0,0) y size=resto del monitor.
     ox, oy = offset or (0, 0)
     if ox < 0 or oy < 0 or ox >= selected.width or oy >= selected.height:
         raise errors.UsageError(

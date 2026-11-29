@@ -140,7 +140,8 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc logout [--all]` | Borra la sesión (conservando el token salvo `--all`) |
 | `tgc link` | Atajo: set token + login en un paso |
 | `tgc status`, `tgc doctor` | Estado y diagnóstico (sesión, archivos, permisos) |
-| `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` |
+| `tgc display list` | Monitores detectados (índices para `--display`) |
+| `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` (flags opcionales) |
 | `tgc probe token`, `tgc probe session` | Comprueba de verdad que token/sesión funcionan contra la Bot API |
 | `tgc probe token` / `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
 | `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |

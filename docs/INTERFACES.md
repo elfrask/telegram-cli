@@ -697,6 +697,7 @@ tgc send TEXT [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
              [--json]
 tgc screenshot [--display primary|all|N] [--offset x,y] [--size x,y]
               [--output nombre.png|bmp|jpg] [--json]
+tgc display list [--json]             # cuenta/rects de monitores; `tgc display` = list
 tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
         [--next TEXTO [--option ...] [--options ...] [--free-text|--no-free-text]
          [--multi] [--timeout S] [--header T]]...
@@ -805,10 +806,13 @@ Semántica v1.1 (`set`/`login`/`logout`):
   `$captures`, `$inbox`, `$home`, `$logs`, `$runtime`, `$backups` y `$pairing`
   (también `${nombre}`; `$$` produce un `$` literal). Una variable desconocida
   es exit 2 con error `usage`, nunca una ruta vacía. En la shell hay que citar
-  el valor: `--file '$captures/panel.png'`. `tgc screenshot` guarda siempre
-  dentro de `$captures` y devuelve `variable` para reutilizarla; requiere
-  Windows/GDI o Pillow opcional en otros SO (PNG/BMP sin dependencias, JPEG
-  con Pillow).
+  el valor: `--file '$captures/panel.png'`. `tgc display list` devuelve
+  `{count, displays[{index,name,left,top,width,height,primary}], primary_index,
+  virtual}` para elegir `--display`. En `tgc screenshot` las tres flags son
+  opcionales: `primary`, `(0,0)` y el resto del monitor por defecto. Guarda
+  siempre dentro de `$captures` y devuelve `variable` para reutilizarla;
+  requiere Windows/GDI o Pillow opcional en otros SO (PNG/BMP sin
+  dependencias, JPEG con Pillow).
 - Ningún comando imprime el token; `set token` solo muestra el fingerprint.
 
 `tgc link --method code` = `token` + mostrar solo el código (sin QR), útil en

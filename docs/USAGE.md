@@ -932,7 +932,34 @@ tgc send --file '$captures/panel.png' "Estado del panel"
 
 Exit 0 si guarda; 2 si `--offset`/`--size`/`--display`/`--output` son inválidos;
 1 si el sistema no puede capturar o codificar. `--output` nunca puede salir de
-`$captures` (ni con `..` ni con una ruta absoluta).
+`$captures` (ni con `..` ni con una ruta absoluta). Las tres flags son
+**opcionales**: sin `--display` se usa el monitor principal, sin `--offset` se
+empieza en `(0,0)` y sin `--size` se captura hasta la esquina inferior derecha.
+
+### 5.29 `tgc display list`
+
+Pregunta al sistema cuántos monitores hay. `tgc display` sin subcomando hace
+lo mismo.
+
+```bash
+tgc display list --json
+```
+
+```json
+{"ok": true, "count": 2,
+ "displays": [
+   {"index": 0, "name": "\\\\.\\DISPLAY1", "left": 0, "top": 0,
+    "width": 1920, "height": 1080, "primary": true},
+   {"index": 1, "name": "\\\\.\\DISPLAY2", "left": 1920, "top": 0,
+    "width": 1536, "height": 864, "primary": false}],
+ "primary_index": 0,
+ "virtual": {"index": 2, "name": "all", "left": 0, "top": 0,
+             "width": 3456, "height": 1080, "primary": false}}
+```
+
+Usa `index` con `tgc screenshot --display 1`, o `all` para el escritorio
+virtual. `--offset` es relativo al origen del monitor elegido (o al del
+virtual con `all`).
 
 ---
 
