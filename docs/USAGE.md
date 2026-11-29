@@ -469,7 +469,39 @@ Comprobaciones nuevas de v1.1 (JSON): `checks[]` incluye `token_file` y `session
 además de `token`, `daemon`, `qr`, `optional`, `api_base`, `home`, `python`,
 `crypto`.
 
-### 5.9 `tgc serve` / `tgc stop`
+### 5.9 `tgc probe token` / `tgc probe session`
+
+Pruebas activas de credenciales: **no arrancan el daemon**. `probe token` lee
+`key.token` (descifrándolo si hace falta) y valida el bot con `getMe`;
+`probe session` valida `secrets.json`, comprueba que el bot coincide con el
+token y envía un mensaje de prueba al owner.
+
+```bash
+tgc probe token --json
+tgc probe session --json
+tgc probe session --no-send --json   # solo valida, sin escribir en Telegram
+```
+
+```json
+{"ok": true, "valid": true, "kind": "token",
+ "bot": {"id": 123, "username": "mi_bot", "name": "Mi Bot"},
+ "fingerprint": "sha256:...", "encrypted": true,
+ "api_base": "https://api.telegram.org", "elapsed_ms": 42}
+```
+
+```json
+{"ok": true, "valid": true, "kind": "session", "sent": true,
+ "message_id": 17, "chat_id": 424242,
+ "owner": {"user_id": 424242, "chat_id": 424242, "username": "owner_test"},
+ "bot": {"id": 123, "username": "mi_bot", "name": "Mi Bot"},
+ "method": "code", "elapsed_ms": 61}
+```
+
+Exit codes: 0 si la prueba pasa; 4 si falta token o sesión; 7 si la Bot API
+rechaza el token o no puede enviar al owner; 1 si token y sesión no coinciden.
+Ninguna salida contiene el token, solo el fingerprint.
+
+### 5.10 `tgc serve` / `tgc stop`
 
 ```bash
 tgc serve            # arranca en segundo plano (idempotente)
@@ -484,7 +516,7 @@ tgc stop             # lo para
 
 `stop`: `{"ok": true, "stopped": true}` (`false` si no había ninguno).
 
-### 5.10 `tgc logs`
+### 5.11 `tgc logs`
 
 ```bash
 tgc logs                 # últimas 50 líneas
@@ -495,7 +527,7 @@ tgc logs --follow        # sigue el fichero (Ctrl+C para salir)
 JSON: `{"ok": true, "path": "...", "lines": ["..."], "follow": false, "exists": true}`.
 Con `--follow --json` emite NDJSON `{"ok":true,"event":"line","line":"..."}`.
 
-### 5.11 `tgc send`
+### 5.12 `tgc send`
 
 Envía texto y/o archivos al owner.
 
@@ -523,66 +555,113 @@ tgc send --video demo.mp4 --silent
 El texto largo se parte solo en trozos de 4096 caracteres; los captions
 demasiado largos se truncan.
 
-### 5.12 `tgc ask`
+### 5.13 `tgc ask`
 
-Pregunta al owner y **espera** la respuesta.
+Pregunta al owner y **espera** la respuesta. Desde v1.2 puede **encadenar varias
+preguntas en un solo comando** con `--next`; el texto libre está activo por
+defecto (siempre se puede responder escribiendo) y cada pregunta permite
+cancelar.
 
 ```bash
+# Una pregunta (compat v1.1)
 tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
-tgc ask "Elige entorno" --option prod,Producción --option staging,Staging
 tgc ask "¿Qué nombre le pongo?" --free-text --timeout 120
 tgc ask "¿Qué módulos despliego?" --multi --option api --option web --option worker
 tgc ask "¿Sigo?" --no-wait
+
+# Varias preguntas encadenadas: las flags tras cada --next aplican a esa pregunta
+tgc ask "¿Entorno?" --option prod,Producción --option staging,Staging \
+        --next "¿Nombre del release?" --no-free-text \
+        --next "¿Notas para el equipo?" --timeout 120
 ```
 
 | Flag | Efecto |
 |---|---|
-| `--option VAL` | un botón con etiqueta y valor `VAL` |
-| `--option VAL,ETIQUETA` | valor + texto mostrado distinto |
-| `--options "a,b,c"` | varias opciones simples |
-| `--free-text` | permite responder escribiendo (reply al mensaje) |
-| `--multi` | permite elegir varias (`values` en el JSON) |
-| `--timeout S` | espera máxima (defecto 300 s) |
-| `--header TEXTO` | contexto encima de la pregunta |
+| `--option VAL` / `--option VAL,ETIQUETA` | botón de la pregunta **actual** (repetible) |
+| `--options "a,b,c"` | varias opciones simples de la pregunta actual |
+| `--next TEXTO` | **añade otra pregunta**; las flags siguientes aplican a ella |
+| `--free-text` | permite responder escribiendo (ya es el **defecto**; no-op compat) |
+| `--no-free-text` | solo se puede responder con las opciones de la pregunta |
+| `--multi` | elegir varias opciones (`values`) y cerrar con «✅ Listo» |
+| `--no-cancel` | quita el botón «✖ Cancelar» de todas las preguntas |
+| `--timeout S` | timeout de la pregunta actual (defecto 300 s) |
+| `--total-timeout S` | timeout máximo de **toda la cadena** |
+| `--header TEXTO` | contexto encima de la pregunta actual |
 | `--no-wait` | no espera: imprime `request_id` y sale 0 |
 
-Salida humana:
+Salida humana de una cadena (progreso por stderr, resultado por stdout):
 
 ```text
-Pregunta enviada. Esperando respuesta...
-✅ Respuesta: si (12.4 s)
+Enviadas 3 preguntas encadenadas. Esperando respuestas...
+Pregunta 1/3: ¿Entorno? → prod
+Pregunta 2/3: ¿Nombre del release? → Atlas 2.1
+Pregunta 3/3: ¿Notas para el equipo? → desplegar el viernes
+✅ Respuestas (3/3):
+  1. ¿Entorno? → prod
+  2. ¿Nombre del release? → Atlas 2.1
+  3. ¿Notas para el equipo? → desplegar el viernes
 ```
 
-JSON (respondida):
+JSON (todas respondidas):
 
 ```json
-{"ok": true, "status": "answered", "request_id": "a1b2c3d4",
- "value": "si", "label": "si", "text": null, "values": [],
+{"ok": true, "status": "answered", "request_id": "a1b2c3d4", "total": 3,
+ "cancelled_at": null,
+ "responses": [
+   {"question": "¿Entorno?", "question_id": "q1", "index": 0,
+    "status": "answered", "value": "prod", "label": "Producción",
+    "text": null, "values": [], "elapsed": 9.1},
+   {"question": "¿Nombre del release?", "question_id": "q2", "index": 1,
+    "status": "answered", "value": "Atlas 2.1", "label": null,
+    "text": "Atlas 2.1", "values": [], "elapsed": 14.0},
+   {"question": "¿Notas para el equipo?", "question_id": "q3", "index": 2,
+    "status": "answered", "value": "desplegar el viernes", "label": null,
+    "text": "desplegar el viernes", "values": [], "elapsed": 8.2}],
+ "value": "prod", "label": "Producción", "text": null, "values": [],
  "by_user_id": 424242, "by_username": "tu_usuario", "message_id": 1005,
- "started_at": 1764000000.0, "answered_at": 1764000012.4, "elapsed": 12.4,
+ "started_at": 1764000000.0, "answered_at": 1764000031.3, "elapsed": 31.3,
  "error": null}
 ```
 
-Timeouts y cancelación **también** devuelven JSON, pero con exit **3**:
+Los campos `value`/`label`/`text`/`values` de nivel raíz son **compat v1.1**:
+replican la primera pregunta.
+
+Cancelar o no responder **también** devuelven JSON, pero con exit **3**. Se
+conservan las respuestas ya dadas:
 
 ```json
-{"ok": false, "status": "timeout", "request_id": "a1b2c3d4", "...": "..."}
-{"ok": false, "status": "cancelled", "request_id": "a1b2c3d4", "...": "..."}
+{"ok": false, "status": "cancelled", "request_id": "a1b2c3d4", "total": 3,
+ "cancelled_at": 1,
+ "responses": [{"question": "¿Entorno?", "index": 0, "status": "answered",
+                "value": "prod", "...": "..."}], "...": "..."}
+```
+
+```json
+{"ok": false, "status": "timeout", "request_id": "a1b2c3d4", "total": 2,
+ "responses": [{"index": 0, "status": "answered", "...": "..."},
+               {"index": 1, "status": "timeout", "...": "..."}], "...": "..."}
 ```
 
 `--no-wait`:
 
 ```json
-{"ok": true, "status": "pending", "request_id": "a1b2c3d4", "message_id": 1005}
+{"ok": true, "status": "pending", "request_id": "a1b2c3d4", "message_id": 1005,
+ "total": 3,
+ "questions": [{"text": "¿Entorno?", "index": 0, "id": "q1"},
+               {"text": "¿Nombre del release?", "index": 1, "id": "q2"},
+               {"text": "¿Notas para el equipo?", "index": 2, "id": "q3"}]}
 ```
 
-### 5.13 `tgc wait` / `tgc cancel` / `tgc pending`
+### 5.14 `tgc wait` / `tgc cancel` / `tgc pending`
 
 ```bash
 tgc wait a1b2c3d4 --timeout 300      # recupera la respuesta (o espera)
-tgc cancel a1b2c3d4                  # cancela la pregunta
+tgc cancel a1b2c3d4                  # cancela la pregunta (o la cadena completa)
 tgc pending                          # lista asks/menús abiertos
 ```
+
+`tgc wait` devuelve el **mismo `AskResult`** que `tgc ask` (incluye `responses[]`
+y `total` si era una cadena) e imprime todas las respuestas por stdout.
 
 ```json
 {"ok": true, "items": [{"request_id": "a1b2c3d4", "kind": "ask",
@@ -590,7 +669,7 @@ tgc pending                          # lista asks/menús abiertos
  "seconds_left": 298.0}], "count": 1}
 ```
 
-### 5.14 `tgc menu`
+### 5.15 `tgc menu`
 
 Menú encadenado con botones; edita **el mismo mensaje** al navegar. Ver
 [§7](#7-menús-encadenados-y-formularios) para el esquema del spec.
@@ -609,7 +688,7 @@ tgc menu --inline '{"name":"q","start":"main","nodes":{"main":{"text":"¿Sigo?",
 
 `status`: `completed` (exit 0), `cancelled`/`timeout` (exit 3), `error` (exit 1).
 
-### 5.15 `tgc form`
+### 5.16 `tgc form`
 
 Formulario de preguntas secuenciales con validación, resumen y corrección.
 
@@ -628,7 +707,7 @@ tgc form --file briefing.yaml --timeout 1800
 Tipos: `text`, `number`, `choice`, `confirm`, `multi`. Al final hay un resumen
 editable («✅ Confirmar» / «✏️ Corregir») y «✖ Cancelar».
 
-### 5.16 `tgc notify`
+### 5.17 `tgc notify`
 
 Notificación con plantilla (la receta «tarea terminada»):
 
@@ -648,7 +727,7 @@ tgc notify progress "Paso 3/5" --duration 45
 repetible, `--duration` va en segundos y se muestra como `5m 12s`, `--file`
 adjunta un archivo con el texto como pie.
 
-### 5.17 `tgc inbox list` / `tgc inbox get`
+### 5.18 `tgc inbox list` / `tgc inbox get`
 
 Todo lo que el owner envía al bot se descarga a `<home>/inbox/<fecha>/` y se
 indexa.
@@ -666,7 +745,7 @@ tgc inbox get 20260101-3f2a1b
  "from_id": 424242, "from_username": "tu_usuario"}], "count": 1}
 ```
 
-### 5.18 `tgc history`
+### 5.19 `tgc history`
 
 Historial redactado (sin token) de entradas y salidas del bot:
 
@@ -681,7 +760,7 @@ tgc history --limit 50
  "ok": true, "error": null, "meta": {}}], "count": 1}
 ```
 
-### 5.19 `tgc config`
+### 5.20 `tgc config`
 
 ```bash
 tgc config show
@@ -698,7 +777,7 @@ Claves punteadas: `security.*`, `ui.*`, `actions.*`, `log_level`,
 `config set` valida tipos y claves; `config get` devuelve JSON
 `{"ok": true, "key": "...", "value": ...}`.
 
-### 5.20 `tgc commands`
+### 5.21 `tgc commands`
 
 Publica en Telegram la lista de comandos del bot (`setMyCommands`):
 
@@ -714,7 +793,7 @@ tgc commands
   /cancel — Cancelar la pregunta o menu pendiente
 ```
 
-### 5.21 `tgc capabilities`
+### 5.22 `tgc capabilities`
 
 Catálogo **machine-readable** del CLI (misma fuente que el parser): comandos,
 argumentos, ejemplos, esquema JSON y exit codes. Es lo que un agente debe leer
@@ -739,7 +818,7 @@ tgc capabilities --json
  "global_options": [...], "json": {"stdout": "SOLO el objeto JSON ..."}, "...": "..."}
 ```
 
-### 5.22 `tgc skill`
+### 5.23 `tgc skill`
 
 Imprime o instala la skill para agentes IA:
 
@@ -754,7 +833,7 @@ tgc skill --install .claude/skills/telegram-cli     # copia a DIR/SKILL.md
 
 Con `--print --json` devuelve `{"ok":true,"installed":false,"path":"...","content":"..."}`.
 
-### 5.23 `tgc version`
+### 5.24 `tgc version`
 
 ```bash
 tgc version
@@ -799,7 +878,68 @@ tgc ask "Voy a borrar la tabla users (1.2M filas). ¿Continúo?" \
 - Exit 0 + `status=answered` + `value=si` → adelante.
 - Exit 3 + `status=timeout|cancelled` → **no** ejecutes; informa y para.
 
-### 6.4 Preguntar sin bloquear el agente
+### 6.4 Preguntas encadenadas (varias decisiones en un solo comando)
+
+Cuando necesitas **varias respuestas del usuario en un mismo flujo**, `tgc ask`
+puede encadenar preguntas con `--next`. Cada pregunta tiene sus propias opciones,
+su timeout y su header; el usuario puede **siempre** responder escribiendo o
+cancelar (salvo `--no-free-text` / `--no-cancel`).
+
+```bash
+# 2 preguntas: botón + texto libre
+tgc ask "¿Despliego a producción?" --option si --option no \
+        --next "¿Alguna nota para el registro?" --timeout 120 --json
+
+# 3 preguntas con opciones distintas y un límite global de 10 minutos
+tgc ask "¿Entorno?" --option prod,Producción --option staging,Staging \
+        --next "¿Nivel de riesgo?" --options "bajo,medio,alto" --no-free-text \
+        --next "¿Apruebas el despliegue? (sí/no)" \
+        --total-timeout 600 --json
+```
+
+Progreso humano (stderr):
+
+```text
+Enviadas 2 preguntas encadenadas. Esperando respuestas...
+Pregunta 1/2: ¿Despliego a producción? → si
+Pregunta 2/2: ¿Alguna nota para el registro? → desplegar tras el backup
+✅ Respuestas (2/2):
+  1. ¿Despliego a producción? → si
+  2. ¿Alguna nota para el registro? → desplegar tras el backup
+```
+
+Respuestas por JSON: `responses[i]` (0-based) con
+`question`, `question_id`, `index`, `status`, `value`, `label`, `text`,
+`values`, `elapsed`; además `total` y `cancelled_at`, y los campos
+`value`/`label`/`text` de la primera pregunta por compat v1.1 (ver [§5.13](#513-tgc-ask)).
+
+**Cancelar**: el usuario puede pulsar «✖ Cancelar» o escribir `cancelar`/`cancel`
+(o `/cancel` en el chat). La cadena termina con `status="cancelled"`,
+`cancelled_at` = índice de la pregunta cancelada, `responses[]` conserva las ya
+respondidas y el exit code es **3**. **Timeout**: `--timeout` aplica a cada
+pregunta (defecto 300 s), `--total-timeout` a la cadena completa; el JSON marca
+`status="timeout"` y las preguntas previas se conservan (exit 3).
+
+**No bloquear** (tareas largas): lanza la cadena con `--no-wait`, guarda el
+`request_id` y recógela cuando quieras con `tgc wait`:
+
+```bash
+RID=$(tgc ask "¿Sigo?" --option si --option no \
+              --next "¿Comentario?" --no-wait --json | python -c "import json,sys;print(json.load(sys.stdin)['request_id'])")
+# ... mientras tanto haces otras cosas ...
+tgc wait "$RID" --timeout 600 --json     # AskResult completo con responses[]
+```
+
+**¿ask encadenado, menu o form?** Usa:
+
+- `tgc ask --next ...` para **pocas decisiones puntuales** (2–4) donde cada
+  pregunta es independiente y quieres el resultado en un JSON plano.
+- `tgc menu` para **navegar un árbol de decisiones** con «Atrás», acciones
+  (enviar archivo/texto) y nodos terminales.
+- `tgc form` para **recoger datos tipados** (texto, número, choice, confirm,
+  multi) con validación, valores por defecto y resumen final editable.
+
+### 6.5 Preguntar sin bloquear el agente
 
 ```bash
 tgc ask "¿Reinicio el servicio?" --option si --option no --no-wait --json
@@ -809,7 +949,7 @@ tgc pending --json                        # o consulta qué está abierto
 tgc cancel "$RID" --json                  # o cancélalo
 ```
 
-### 6.5 Pedir una decisión guiada (menú encadenado)
+### 6.6 Pedir una decisión guiada (menú encadenado)
 
 ```bash
 cat > deploy.json <<'JSON'
@@ -831,7 +971,7 @@ JSON
 tgc menu --file deploy.json --json
 ```
 
-### 6.6 Recoger datos con un formulario
+### 6.7 Recoger datos con un formulario
 
 ```bash
 cat > briefing.json <<'JSON'
@@ -850,7 +990,7 @@ JSON
 tgc form --file briefing.json --json
 ```
 
-### 6.7 Enviar un reporte con adjuntos
+### 6.8 Enviar un reporte con adjuntos
 
 ```bash
 tgc send "Informe semanal adjunto" --file reporte.pdf --format markdown --json
@@ -858,7 +998,7 @@ tgc send --photo dashboard.png --caption "Métricas de hoy" --json
 tgc send "Diff del PR" --document cambios.diff --silent --json
 ```
 
-### 6.8 Leer lo que el usuario ha enviado (inbox)
+### 6.9 Leer lo que el usuario ha enviado (inbox)
 
 ```bash
 tgc inbox list --json
@@ -866,7 +1006,7 @@ tgc inbox list --json
 tgc inbox get 20260101-3f2a1b --json
 ```
 
-### 6.9 Rotar credenciales o cerrar sesión en una máquina
+### 6.10 Rotar credenciales o cerrar sesión en una máquina
 
 ```bash
 # Cambiar el token del bot conservando la sesión:
@@ -879,7 +1019,7 @@ tgc logout
 tgc logout --all --yes
 ```
 
-### 6.10 Pipeline típico de un agente
+### 6.11 Pipeline típico de un agente
 
 ```bash
 set -e
@@ -1040,6 +1180,8 @@ Empieza siempre por:
 ```bash
 tgc status --json      # logged_in / session / paths
 tgc doctor --json      # token_file / session / token / daemon
+tgc probe token --json  # getMe real: valida el token
+tgc probe session --json  # valida owner y envía al chat destino (--no-send omite el envío)
 tgc logs --lines 100
 ```
 
@@ -1059,8 +1201,9 @@ tgc logs --lines 100
 | `UnicodeEncodeError` en consola | consola cp1252 | ya se tolera (`errors=replace`); si usas `--json`, redirige stdout a un fichero UTF-8 |
 | tras actualizar desde v1.0 no veo sesión | layout antiguo | `tgc status` migra `link.json` solo; comprueba `key.token`/`secrets.json` y `link.json.migrated` |
 
-`tgc doctor` **no** arranca el daemon ni modifica nada: es seguro ejecutarlo
-siempre.
+`tgc doctor` y `tgc probe token` **no** arrancan el daemon ni modifican nada:
+son seguros de ejecutar siempre. `tgc probe session` sí envía un mensaje de
+prueba al owner salvo que se use `--no-send`.
 
 ---
 
@@ -1158,8 +1301,9 @@ tgc status | tgc doctor
 tgc serve [--foreground] | tgc stop | tgc logs [--follow] [--lines N]
 tgc send [TEXTO] [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
          [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]
-tgc ask TEXTO [--option VAL[,ETIQUETA]]... [--options "a,b,c"] [--free-text]
-         [--multi] [--timeout S] [--header TEXT] [--no-wait]
+tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
+        [--next TEXTO [flags...]]... [--free-text|--no-free-text] [--multi]
+        [--no-cancel] [--timeout S] [--total-timeout S] [--header TEXT] [--no-wait]
 tgc wait RID [--timeout S] | tgc cancel RID | tgc pending
 tgc menu [--file SPEC|--inline JSON] [--start NODE] [--timeout S]
 tgc form [--file SPEC|--inline JSON] [--timeout S]

@@ -7,10 +7,12 @@ Responsabilidades:
 * Seguridad: solo el owner (o ``security.allowed_user_ids``) puede interactuar;
   los grupos se rechazan salvo ``security.allow_groups``. Todo update aceptado o
   rechazado se audita en ``history.jsonl`` (redactado).
-* Preguntas nativas (``ask``) con inline keyboard ``tgc:<rid>:<idx>``, soporte
-  de texto libre por reply / unica pregunta pendiente, ``multi`` + boton
-  ``Listo``, timeout, cancelacion, y cola persistida para ``ask_start`` /
-  ``ask_result`` (``tgc wait``).
+* Preguntas nativas (``ask`` v1.2) en **cadenas**: cada pregunta se envia en su
+  propio mensaje con inline keyboard ``tgc:<rid>:<idx>`` (opciones + "Otra
+  respuesta" ``-2`` + "Cancelar" ``-1``; en ``multi`` tambien "Listo" ``-3``),
+  se responde por boton o por texto libre, y al responder se edita ESE mensaje y
+  se envia la siguiente. Hay ``ask_start`` / ``ask_result`` con cola persistida
+  para ``tgc wait``.
 * Callbacks de rids ajenos (menus/formularios) se reenvian a las conexiones
   suscritas y siempre se responde ``answerCallbackQuery``.
 * Cola de envio con worker (textos largos partidos, captions truncadas), inbox
@@ -53,7 +55,11 @@ from .protocol import (
     MAX_MESSAGE_LEN,
     QUEUE_MAX,
     VERSION,
+    ASK_INDEX_CANCEL,
+    ASK_INDEX_DONE,
+    ASK_INDEX_TEXT,
     AskOption,
+    AskQuestion,
     AskResult,
     CallbackEvent,
     DaemonStatus,
@@ -111,6 +117,10 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_cancelled_note": "✖ Pregunta cancelada.",
         "ask_answered_note": "✅ {label}",
         "ask_answered_text_note": "✅ Respuesta recibida.",
+        "ask_other_prompt": "✍️ Escribí tu respuesta como mensaje de texto.",
+        "ask_text_hint": "Para responder escribí tu respuesta (o tocá «✍️ Otra respuesta»).",
+        "ask_option_only": "Esta pregunta se responde con una de las opciones.",
+        "ask_cancel_unavailable": "No disponible",
     },
     "en": {
         "start": (
@@ -144,6 +154,10 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_cancelled_note": "✖ Question cancelled.",
         "ask_answered_note": "✅ {label}",
         "ask_answered_text_note": "✅ Answer received.",
+        "ask_other_prompt": "✍️ Type your answer as a text message.",
+        "ask_text_hint": "To answer, type your reply (or tap «✍️ Other answer»).",
+        "ask_option_only": "This question is answered with one of the options.",
+        "ask_cancel_unavailable": "Not available",
     },
 }
 
@@ -259,7 +273,7 @@ def _safe_filename(name: str) -> str:
 
 
 def _parse_callback(data: Any) -> tuple[str, int | None, str] | None:
-    """Parsea ``tgc:<rid>:<idx>`` (o ``tgc:<rid>:done``); ``None`` si no es nuestro."""
+    """Parsea ``tgc:<rid>:<idx>`` (incluye indices negativos de control)."""
     if not isinstance(data, str):
         return None
     parts = data.split(":")
@@ -269,53 +283,109 @@ def _parse_callback(data: Any) -> tuple[str, int | None, str] | None:
     action = parts[2].strip()
     if not request_id:
         return None
-    index = int(action) if action.isdigit() else None
+    try:
+        index: int | None = int(action)
+    except ValueError:
+        index = None
     return request_id, index, action
 
 
-def _ask_event_name(status: str) -> str:
-    return {
-        "answered": Evt.ANSWER,
-        "timeout": Evt.TIMEOUT,
-        "cancelled": Evt.CANCELLED,
-    }.get(str(status), Evt.ANSWER)
-
-
-def _result_events(result: AskResult) -> list[dict[str, Any]]:
-    data = to_dict(result)
-    return [
-        {"event": _ask_event_name(result.status), "data": data},
-        {"event": Evt.DONE, "data": data},
-    ]
-
-
 # ---------------------------------------------------------------------------
-# Estructuras internas
+# Estructuras internas (v1.2: cadenas de preguntas)
 # ---------------------------------------------------------------------------
 @dataclass
-class _PendingAsk:
-    """Pregunta en vuelo (no persistida tal cual; ver ``state["asks"]``)."""
+class _AskSlot:
+    """Una pregunta concreta dentro de una cadena ``ask``."""
+
+    question: AskQuestion
+    index: int
+    total: int
+    allow_cancel: bool = True
+    status: str = "pending"  # pending | answered | timeout | cancelled | error
+    message_id: int | None = None
+    body: str = ""
+    started_at: float = 0.0
+    deadline: float = 0.0
+    answered_at: float | None = None
+    values: list[str] = field(default_factory=list)
+    awaiting_text: bool = False
+    hint_sent: bool = False
+    result: AskResult | None = None
+    event: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def text(self) -> str:
+        return self.question.text
+
+    @property
+    def options(self) -> list[AskOption]:
+        return self.question.options
+
+
+@dataclass
+class _AskChain:
+    """Cadena de preguntas en vuelo (el resultado final va a ``state["asks"]``)."""
 
     request_id: str
     kind: str
     chat_id: int
-    text: str
-    options: list[AskOption] = field(default_factory=list)
-    allow_free_text: bool = False
-    multi: bool = False
-    timeout: float = DEFAULT_ASK_TIMEOUT
+    questions: list[_AskSlot]
     created_at: float = 0.0
-    deadline: float = 0.0
     started_at: float = 0.0
-    header: str | None = None
     parse_mode: str | None = None
-    body: str = ""
-    message_id: int | None = None
-    values: list[str] = field(default_factory=list)
-    event: threading.Event = field(default_factory=threading.Event)
+    question_timeout: float = DEFAULT_ASK_TIMEOUT
+    total_deadline: float | None = None
+    index: int = 0
+    status: str = "pending"
     result: AskResult | None = None
     done: bool = False
     start_only: bool = False
+    cancel_requested: bool = False
+    finalizing: bool = False
+    cancelled_at: int | None = None
+    error: str | None = None
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    events_cv: threading.Condition = field(
+        default_factory=lambda: threading.Condition(threading.RLock())
+    )
+    driver: threading.Thread | None = None
+
+    @property
+    def total(self) -> int:
+        return len(self.questions)
+
+    def current_slot(self) -> _AskSlot | None:
+        """Pregunta pendiente actual (o ``None`` si la cadena ya no tiene)."""
+        with self.lock:
+            if 0 <= self.index < len(self.questions):
+                return self.questions[self.index]
+            return None
+
+    def slot_by_message(self, message_id: int | None) -> _AskSlot | None:
+        if message_id is None:
+            return None
+        with self.lock:
+            for slot in self.questions:
+                if slot.message_id == message_id:
+                    return slot
+        return None
+
+    def effective_deadline(self) -> float | None:
+        """``min`` entre el timeout de la pregunta actual y el total de cadena."""
+        with self.lock:
+            if self.done or self.index >= len(self.questions):
+                return None
+            slot = self.questions[self.index]
+            deadline = slot.deadline or None
+        if self.total_deadline is not None:
+            deadline = (
+                self.total_deadline
+                if deadline is None
+                else min(deadline, self.total_deadline)
+            )
+        return deadline
 
 
 @dataclass
@@ -375,7 +445,7 @@ class Daemon:
         self._last_update_at = self._state.get("last_update_at")
 
         self._asks_lock = threading.RLock()
-        self._asks: dict[str, _PendingAsk] = {}
+        self._asks: dict[str, _AskChain] = {}
         self._results: dict[str, dict[str, Any]] = {}
 
         self._send_queue: queue.Queue[_SendJob | None] = queue.Queue(maxsize=QUEUE_MAX)
@@ -537,7 +607,11 @@ class Daemon:
         """Estado actual para ``tgc status`` / op ``status``."""
         owner = self.link.owner
         with self._asks_lock:
-            pending = sum(1 for ask in self._asks.values() if not ask.done)
+            pending = sum(
+                1
+                for ask in self._asks.values()
+                if not ask.done and not ask.finalizing
+            )
         return DaemonStatus(
             running=bool(self._started and not self._cleanup_done),
             linked=self.link.is_linked,
@@ -565,7 +639,6 @@ class Daemon:
         specs = (
             ("tgc-poll", self._poll_loop),
             ("tgc-send", self._worker_loop),
-            ("tgc-timeouts", self._timeout_loop),
         )
         for name, target in specs:
             thread = threading.Thread(target=target, name=name, daemon=True)
@@ -942,17 +1015,21 @@ class Daemon:
             self._audit_callback(event, ok=False, error=reason)
             log.info("callback rechazado (user=%s): %s", event.from_id, reason)
             return
-        ask: _PendingAsk | None = None
+        ask: _AskChain | None = None
         completed = False
         with self._asks_lock:
             if request_id:
                 ask = self._asks.get(request_id)
                 completed = request_id in self._results
         self._audit_callback(event, ok=True)
-        if ask is not None and not ask.done:
+        if ask is not None and not ask.done and not ask.finalizing:
             self._handle_ask_callback(ask, event, index, action)
             return
-        if completed or (request_id is not None and ask is not None and ask.done):
+        if completed or (
+            request_id is not None
+            and ask is not None
+            and (ask.done or ask.finalizing)
+        ):
             self._answer_callback_safe(
                 callback_id, _t(self.settings.ui.locale, "already_answered")
             )
@@ -1034,25 +1111,49 @@ class Daemon:
         )
 
     # ------------------------------------------------------------------
-    # Preguntas (ask)
+    # Preguntas (ask v1.2: cadenas)
     # ------------------------------------------------------------------
-    def _create_ask(
-        self,
-        params: Mapping[str, Any],
-        *,
-        kind: str,
-        start_only: bool = False,
-    ) -> _PendingAsk:
-        owner = self.link.owner
-        if owner is None:
-            raise errors.LinkRequired()
-        text = str(params.get("text") or "").strip()
-        if not text:
-            raise errors.UsageError("la pregunta necesita `text`")
-        header_value = params.get("header")
-        header = str(header_value).strip() if header_value else None
-        parse_mode = params.get("parse_mode") or None
-        raw_options = params.get("options") or []
+    def _ask_global_timeout(self, params: Mapping[str, Any]) -> float:
+        raw = params.get("timeout")
+        try:
+            value = (
+                float(raw)
+                if raw is not None
+                else self.settings.default("ask_timeout", DEFAULT_ASK_TIMEOUT)
+            )
+        except (TypeError, ValueError):
+            raise errors.UsageError("`timeout` inválido") from None
+        if value <= 0:
+            raise errors.UsageError("`timeout` debe ser mayor que 0")
+        return min(value, 86_400.0)
+
+    def _ask_total_timeout(self, params: Mapping[str, Any]) -> float | None:
+        raw = params.get("total_timeout")
+        if raw in (None, ""):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise errors.UsageError("`total_timeout` inválido") from None
+        if value <= 0:
+            raise errors.UsageError("`total_timeout` debe ser mayor que 0")
+        return min(value, 7 * 86_400.0)
+
+    def _ask_question_timeout(self, question: AskQuestion, fallback: float) -> float:
+        raw = question.timeout
+        if raw is None:
+            return fallback
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise errors.UsageError("el `timeout` de una pregunta es inválido") from None
+        if value <= 0:
+            raise errors.UsageError("el `timeout` de cada pregunta debe ser mayor que 0")
+        return min(value, 86_400.0)
+
+    def _parse_ask_options(self, raw_options: Any) -> list[AskOption]:
+        if raw_options in (None, ""):
+            return []
         if not isinstance(raw_options, (list, tuple)):
             raise errors.UsageError("`options` debe ser una lista")
         if len(raw_options) > 12:
@@ -1075,13 +1176,202 @@ class Daemon:
                         style=str(item.get("style") or "default"),
                     )
                 )
-        multi = bool(params.get("multi"))
-        if multi and not options:
-            raise errors.UsageError("`multi` necesita al menos una opción")
-        allow_free_text = params.get("allow_free_text")
-        if allow_free_text is None:
-            allow_free_text = not options
-        allow_free_text = bool(allow_free_text)
+        return options
+
+    def _parse_ask_slots(
+        self, params: Mapping[str, Any]
+    ) -> tuple[list[_AskSlot], str | None]:
+        """Normaliza ``questions`` (v1.2) o los campos sueltos (compat v1.1)."""
+        parse_mode = params.get("parse_mode") or None
+        raw_questions = params.get("questions")
+        slots: list[_AskSlot] = []
+        if raw_questions is None:
+            text = str(params.get("text") or "").strip()
+            if not text:
+                raise errors.UsageError("la pregunta necesita `text`")
+            options = self._parse_ask_options(params.get("options") or [])
+            multi = bool(params.get("multi"))
+            if multi and not options:
+                raise errors.UsageError("`multi` necesita al menos una opción")
+            allow_free_raw = params.get("allow_free_text")
+            allow_free_text = True if allow_free_raw is None else bool(allow_free_raw)
+            header_value = params.get("header")
+            header = str(header_value).strip() if header_value else None
+            question = AskQuestion(
+                id="",
+                text=text,
+                options=options,
+                allow_free_text=allow_free_text,
+                multi=multi,
+                timeout=None,
+                header=header,
+            )
+            allow_cancel = bool(params.get("allow_cancel", True))
+            slots.append(
+                _AskSlot(question=question, index=0, total=1, allow_cancel=allow_cancel)
+            )
+            return slots, parse_mode
+        if not isinstance(raw_questions, (list, tuple)):
+            raise errors.UsageError("`questions` debe ser una lista")
+        if not raw_questions:
+            raise errors.UsageError("`questions` no puede estar vacío")
+        if len(raw_questions) > 25:
+            raise errors.UsageError("demasiadas preguntas en la cadena (máximo 25)")
+        total = len(raw_questions)
+        for index, raw in enumerate(raw_questions):
+            allow_cancel = bool(params.get("allow_cancel", True))
+            if isinstance(raw, AskQuestion):
+                question = raw
+            elif isinstance(raw, Mapping):
+                question = AskQuestion.from_dict(raw)
+                if raw.get("allow_cancel") is not None:
+                    allow_cancel = bool(raw.get("allow_cancel"))
+            elif isinstance(raw, str):
+                question = AskQuestion(text=raw, allow_free_text=True)
+            else:
+                raise errors.UsageError(f"`questions[{index}]` inválido")
+            text = str(question.text or "").strip()
+            if not text:
+                raise errors.UsageError(
+                    f"la pregunta {index + 1} de la cadena no tiene `text`"
+                )
+            question.text = text
+            if len(question.options) > 12:
+                raise errors.UsageError(
+                    f"la pregunta {index + 1} tiene demasiadas opciones (máximo 12)"
+                )
+            if question.multi and not question.options:
+                raise errors.UsageError(
+                    f"la pregunta {index + 1} usa `multi` sin opciones"
+                )
+            if not question.id:
+                question.id = f"q{index + 1}"
+            slots.append(
+                _AskSlot(
+                    question=question,
+                    index=index,
+                    total=total,
+                    allow_cancel=allow_cancel,
+                )
+            )
+        return slots, parse_mode
+
+    def _compose_question(
+        self, chain: _AskChain, slot: _AskSlot
+    ) -> tuple[str, dict[str, Any]]:
+        question = slot.question
+        lines: list[str] = []
+        if chain.total > 1:
+            lines.append(f"📋 Pregunta {slot.index + 1}/{slot.total}")
+            lines.append("")
+        if question.header:
+            lines.extend([question.header, ""])
+        lines.append(question.text)
+        hints: list[str] = []
+        if question.options:
+            lines.append("")
+            for option_index, option in enumerate(question.options, start=1):
+                lines.append(f"{option_index}. {option.display()}")
+            lines.append("")
+            if question.multi:
+                hints.append("Elegí una o más opciones y luego tocá «✅ Listo».")
+            if question.allow_free_text:
+                hints.append("También podés responder con un mensaje de texto.")
+        else:
+            lines.append("")
+            if question.allow_free_text:
+                hints.append("Respondé con un mensaje de texto.")
+            else:
+                hints.append("Tocá «✍️ Otra respuesta» para escribirla.")
+        if hints:
+            lines.extend(hints)
+        body = "\n".join(lines).strip()
+        return body, self._question_keyboard(chain, slot)
+
+    def _question_keyboard(
+        self,
+        chain: _AskChain,
+        slot: _AskSlot,
+        *,
+        selected: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        selected_values = list(selected or [])
+        rows: list[list[dict[str, str]]] = []
+        for index, option in enumerate(slot.question.options):
+            prefix = "✅ " if option.resolved_value() in selected_values else ""
+            rows.append(
+                [
+                    {
+                        "text": prefix + option.display(),
+                        "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{index}",
+                    }
+                ]
+            )
+        rows.append(
+            [
+                {
+                    "text": "✍️ Otra respuesta",
+                    "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_TEXT}",
+                }
+            ]
+        )
+        if slot.allow_cancel:
+            rows.append(
+                [
+                    {
+                        "text": "✖ Cancelar",
+                        "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_CANCEL}",
+                    }
+                ]
+            )
+        if slot.question.multi:
+            rows.append(
+                [
+                    {
+                        "text": "✅ Listo",
+                        "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_DONE}",
+                    }
+                ]
+            )
+        return {"inline_keyboard": rows}
+
+    def _send_question(self, chain: _AskChain, slot: _AskSlot) -> None:
+        body, keyboard = self._compose_question(chain, slot)
+        started = now()
+        slot.body = body
+        slot.started_at = started
+        slot.deadline = started + self._ask_question_timeout(
+            slot.question, chain.question_timeout
+        )
+        if chain.total_deadline is not None:
+            slot.deadline = min(slot.deadline, chain.total_deadline)
+        message = self.api.send_message(
+            chain.chat_id,
+            body[:MAX_MESSAGE_LEN],
+            parse_mode=chain.parse_mode,
+            reply_markup=keyboard,
+        )
+        message_id = int(message.get("message_id") or 0)
+        with chain.lock:
+            slot.message_id = message_id
+        with self._asks_lock:
+            msg_map = self._state.setdefault("msg_map", {})
+            if isinstance(msg_map, dict):
+                msg_map[str(message_id)] = chain.request_id
+                if len(msg_map) > 500:
+                    for stale_key in list(msg_map.keys())[: len(msg_map) - 500]:
+                        msg_map.pop(stale_key, None)
+
+    def _create_ask_chain(
+        self,
+        params: Mapping[str, Any],
+        *,
+        kind: str,
+        start_only: bool = False,
+    ) -> _AskChain:
+        owner = self.link.owner
+        if owner is None:
+            raise errors.LinkRequired()
         chat_value = params.get("chat_id")
         if chat_value in (None, ""):
             chat_id = int(owner.chat_id)
@@ -1090,18 +1380,10 @@ class Daemon:
                 chat_id = int(chat_value)
             except (TypeError, ValueError):
                 raise errors.UsageError(f"chat_id inválido: {chat_value!r}") from None
-        timeout_raw = params.get("timeout")
-        try:
-            timeout = (
-                float(timeout_raw)
-                if timeout_raw is not None
-                else self.settings.default("ask_timeout", DEFAULT_ASK_TIMEOUT)
-            )
-        except (TypeError, ValueError):
-            raise errors.UsageError("`timeout` inválido") from None
-        if timeout <= 0:
-            raise errors.UsageError("`timeout` debe ser mayor que 0")
-        timeout = min(timeout, 86_400.0)
+        global_timeout = self._ask_global_timeout(params)
+        total_timeout = self._ask_total_timeout(params)
+        slots, parse_mode = self._parse_ask_slots(params)
+        created = now()
         with self._asks_lock:
             max_pending = max(1, int(self.settings.security.max_pending))
             if len(self._asks) >= max_pending:
@@ -1111,218 +1393,650 @@ class Daemon:
             request_id = new_rid(6)
             while request_id in self._asks or request_id in self._results:
                 request_id = new_rid(6)
-        body, keyboard = self._compose_ask(text, header, options, allow_free_text, multi, request_id)
-        try:
-            message = self.api.send_message(
-                chat_id,
-                body[:MAX_MESSAGE_LEN],
+            chain = _AskChain(
+                request_id=request_id,
+                kind=kind,
+                chat_id=chat_id,
+                questions=slots,
+                created_at=created,
+                started_at=created,
                 parse_mode=parse_mode,
-                reply_markup=keyboard,
+                question_timeout=global_timeout,
+                total_deadline=(created + total_timeout) if total_timeout else None,
+                start_only=bool(start_only),
             )
-        except errors.TgcError:
-            raise
-        message_id = int(message.get("message_id") or 0)
-        created = now()
-        ask = _PendingAsk(
-            request_id=request_id,
-            kind=kind,
-            chat_id=chat_id,
-            text=text,
-            options=options,
-            allow_free_text=allow_free_text,
-            multi=multi,
-            timeout=timeout,
-            created_at=created,
-            deadline=created + timeout,
-            started_at=created,
-            header=header,
-            parse_mode=parse_mode,
-            body=body,
-            message_id=message_id,
-            result=None,
-            done=False,
-        )
-        ask.start_only = bool(start_only)  # type: ignore[attr-defined]
-        with self._asks_lock:
-            self._asks[request_id] = ask
-            msg_map = self._state.setdefault("msg_map", {})
-            if isinstance(msg_map, dict):
-                msg_map[str(message_id)] = request_id
-                if len(msg_map) > 500:
-                    for stale_key in list(msg_map.keys())[: len(msg_map) - 500]:
-                        msg_map.pop(stale_key, None)
-            self._state.setdefault("asks", {})[request_id] = self._ask_record(
-                ask, status="pending", result_dict=None
+            self._asks[request_id] = chain
+            self._state.setdefault("asks", {})[request_id] = self._chain_record(
+                chain, None
             )
         self._save_state()
+        try:
+            self._send_question(chain, slots[0])
+        except BaseException:
+            with self._asks_lock:
+                self._asks.pop(request_id, None)
+                asks_state = self._state.get("asks")
+                if isinstance(asks_state, dict):
+                    asks_state.pop(request_id, None)
+            self._save_state()
+            raise
+        self._persist_chain(chain)
         self._append_history(
             HistoryRecord(
                 ts=created,
                 direction="out",
                 kind="ask",
                 chat_id=chat_id,
-                message_id=message_id,
+                message_id=slots[0].message_id,
                 request_id=request_id,
-                text=body,
+                text="\n".join(slot.question.text for slot in slots),
                 ok=True,
                 meta={
-                    "multi": multi,
-                    "options": len(options),
-                    "allow_free_text": allow_free_text,
-                    "timeout": timeout,
+                    "kind": kind,
+                    "questions": len(slots),
+                    "multi": any(slot.question.multi for slot in slots),
+                    "allow_free_text": all(
+                        slot.question.allow_free_text for slot in slots
+                    ),
+                    "timeout": global_timeout,
+                    "total_timeout": total_timeout,
                 },
             )
         )
-        return ask
+        driver = threading.Thread(
+            target=self._run_ask_chain,
+            args=(chain,),
+            name=f"tgc-ask-{request_id}",
+            daemon=True,
+        )
+        with chain.lock:
+            chain.driver = driver
+        driver.start()
+        return chain
 
-    def _compose_ask(
-        self,
-        text: str,
-        header: str | None,
-        options: Sequence[AskOption],
-        allow_free_text: bool,
-        multi: bool,
-        request_id: str,
-    ) -> tuple[str, dict[str, Any] | None]:
-        lines: list[str] = []
-        if header:
-            lines.extend([header, ""])
-        lines.append(text)
-        if options:
-            lines.append("")
-            for index, option in enumerate(options, start=1):
-                lines.append(f"{index}. {option.display()}")
-            lines.append("")
-            if multi:
-                lines.append("Elegí una o más opciones y luego tocá «Listo».")
-            elif allow_free_text:
-                lines.append("También podés responder con un mensaje de texto.")
-        elif allow_free_text:
-            lines.extend(["", "Respondé con un mensaje de texto."])
-        body = "\n".join(lines).strip()
-        keyboard: dict[str, Any] | None = None
-        if options:
-            rows: list[list[dict[str, str]]] = [
-                [
-                    {
-                        "text": option.display(),
-                        "callback_data": f"{CALLBACK_PREFIX}:{request_id}:{index}",
-                    }
-                ]
-                for index, option in enumerate(options)
-            ]
-            if multi:
-                rows.append(
-                    [
-                        {
-                            "text": "✔ Listo",
-                            "callback_data": f"{CALLBACK_PREFIX}:{request_id}:done",
-                        }
-                    ]
+    # -- motor de la cadena ---------------------------------------------
+    def _run_ask_chain(self, chain: _AskChain) -> None:
+        try:
+            while True:
+                with chain.lock:
+                    if chain.done:
+                        return
+                    if chain.finalizing:
+                        chain.done_event.wait(1.0)
+                        return
+                    cancel_requested = chain.cancel_requested
+                    cancelled_at = chain.cancelled_at
+                    slot = (
+                        chain.questions[chain.index]
+                        if 0 <= chain.index < len(chain.questions)
+                        else None
+                    )
+                if self._stop.is_set():
+                    self._finalize_chain(
+                        chain,
+                        status="cancelled",
+                        error="el daemon se está apagando",
+                        cancelled_at=(
+                            slot.index
+                            if slot is not None
+                            else max(0, len(chain.questions) - 1)
+                        ),
+                    )
+                    return
+                if cancel_requested:
+                    self._finalize_chain(
+                        chain,
+                        status="cancelled",
+                        error="cancelada por el usuario",
+                        cancelled_at=(
+                            cancelled_at
+                            if cancelled_at is not None
+                            else (slot.index if slot is not None else 0)
+                        ),
+                    )
+                    return
+                if slot is None:
+                    self._finalize_chain(chain, status="answered")
+                    return
+                deadline = chain.effective_deadline()
+                current = now()
+                if (
+                    deadline is not None
+                    and current >= deadline
+                    and slot.status == "pending"
+                ):
+                    self._ensure_slot_timeout(chain, slot)
+                    continue
+                wait_for = 0.25
+                if deadline is not None:
+                    wait_for = max(0.02, min(0.25, deadline - current))
+                slot.event.wait(wait_for)
+                with chain.lock:
+                    if chain.done:
+                        return
+                    slot_status = slot.status
+                if slot_status == "pending":
+                    continue
+                if slot_status == "answered":
+                    self._emit_answered_event(chain, slot)
+                    note = self._slot_answer_note(slot)
+                    if note:
+                        self._edit_slot_note(chain, slot, note)
+                    with chain.lock:
+                        if chain.done:
+                            return
+                        chain.index += 1
+                        next_slot = (
+                            chain.questions[chain.index]
+                            if chain.index < len(chain.questions)
+                            else None
+                        )
+                        cancel_now = chain.cancel_requested
+                        cancelled_at = chain.cancelled_at
+                    self._persist_chain(chain)
+                    if cancel_now:
+                        self._finalize_chain(
+                            chain,
+                            status="cancelled",
+                            error="cancelada por el usuario",
+                            cancelled_at=(
+                                cancelled_at
+                                if cancelled_at is not None
+                                else (next_slot.index if next_slot is not None else 0)
+                            ),
+                        )
+                        return
+                    if next_slot is None:
+                        self._finalize_chain(chain, status="answered")
+                        return
+                    try:
+                        self._send_question(chain, next_slot)
+                    except errors.TgcError as exc:
+                        self._finalize_chain(
+                            chain,
+                            status="error",
+                            error=(
+                                "no se pudo enviar la pregunta siguiente: "
+                                f"{crypto.redact(str(exc))}"
+                            ),
+                        )
+                        return
+                    with chain.lock:
+                        if chain.done:
+                            return
+                    self._persist_chain(chain)
+                    continue
+                if slot_status == "timeout":
+                    self._finalize_chain(
+                        chain,
+                        status="timeout",
+                        error=(
+                            slot.result.error
+                            if slot.result is not None
+                            else "sin respuesta dentro del tiempo límite"
+                        ),
+                    )
+                    return
+                if slot_status == "cancelled":
+                    self._finalize_chain(
+                        chain,
+                        status="cancelled",
+                        error=(
+                            slot.result.error
+                            if slot.result is not None
+                            else "cancelada por el usuario"
+                        ),
+                        cancelled_at=slot.index,
+                    )
+                    return
+                self._finalize_chain(
+                    chain,
+                    status="error",
+                    error=(
+                        slot.result.error
+                        if slot.result is not None
+                        else "error en la pregunta"
+                    ),
                 )
-            keyboard = {"inline_keyboard": rows}
-        return body, keyboard
+                return
+        except Exception:
+            log.exception("error inesperado en la cadena de preguntas %s", chain.request_id)
+            try:
+                self._finalize_chain(
+                    chain,
+                    status="error",
+                    error="error interno en la cadena de preguntas",
+                )
+            except Exception:  # pragma: no cover - cierre best effort
+                log.debug("no se pudo finalizar la cadena", exc_info=True)
 
-    def _ask_record(
+    def _ensure_slot_timeout(self, chain: _AskChain, slot: _AskSlot) -> None:
+        with chain.lock:
+            if chain.done or slot.status != "pending":
+                return
+            slot.status = "timeout"
+            slot.answered_at = None
+            slot.result = AskResult(
+                status="timeout",
+                request_id=chain.request_id,
+                question=slot.question.text,
+                question_id=slot.question.id or None,
+                index=slot.index,
+                total=chain.total,
+                message_id=slot.message_id,
+                started_at=slot.started_at,
+                elapsed=max(0.0, now() - slot.started_at),
+                error="sin respuesta dentro del tiempo límite",
+            )
+            slot.event.set()
+
+    def _slot_answered(
+        self, chain: _AskChain, slot: _AskSlot, result: AskResult
+    ) -> bool:
+        with chain.lock:
+            if chain.done or chain.finalizing or slot.status != "pending":
+                return False
+            slot.status = "answered"
+            slot.answered_at = result.answered_at or now()
+            slot.result = result
+            slot.awaiting_text = False
+            slot.event.set()
+        return True
+
+    def _request_chain_cancel(
         self,
-        ask: _PendingAsk,
+        chain: _AskChain,
+        reason: str,
+        *,
+        cancelled_at: int | None = None,
+    ) -> bool:
+        with chain.lock:
+            if chain.done or chain.finalizing:
+                return False
+            if cancelled_at is None:
+                cancelled_at = (
+                    chain.index if chain.index < len(chain.questions) else 0
+                )
+            chain.cancel_requested = True
+            if chain.cancelled_at is None:
+                chain.cancelled_at = cancelled_at
+            slot = (
+                chain.questions[chain.index]
+                if 0 <= chain.index < len(chain.questions)
+                else None
+            )
+            if slot is not None and slot.status == "pending":
+                slot.status = "cancelled"
+                slot.result = AskResult(
+                    status="cancelled",
+                    request_id=chain.request_id,
+                    question=slot.question.text,
+                    question_id=slot.question.id or None,
+                    index=slot.index,
+                    total=chain.total,
+                    message_id=slot.message_id,
+                    started_at=slot.started_at,
+                    answered_at=now(),
+                    elapsed=max(0.0, now() - slot.started_at),
+                    error=reason,
+                )
+                slot.event.set()
+        self._finalize_chain(
+            chain,
+            status="cancelled",
+            error=reason,
+            cancelled_at=cancelled_at,
+        )
+        return True
+
+    def _build_final_result(
+        self,
+        chain: _AskChain,
         *,
         status: str,
-        result_dict: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        return {
-            "request_id": ask.request_id,
-            "kind": ask.kind,
-            "chat_id": ask.chat_id,
-            "message_id": ask.message_id,
-            "text": ask.text,
-            "header": ask.header,
-            "parse_mode": ask.parse_mode,
-            "options": [to_dict(option) for option in ask.options],
-            "allow_free_text": ask.allow_free_text,
-            "multi": ask.multi,
-            "timeout": ask.timeout,
-            "created_at": ask.created_at,
-            "started_at": ask.started_at,
-            "deadline": ask.deadline,
-            "values": list(ask.values),
-            "status": status,
-            "result": result_dict,
-            "error": (result_dict or {}).get("error") if result_dict else None,
-        }
-
-    def _finish_ask(
-        self,
-        ask: _PendingAsk,
-        result: AskResult,
-        *,
-        final_note: str | None = None,
-    ) -> None:
-        with self._asks_lock:
-            if ask.done:
-                return
-            ask.done = True
-            ask.result = result
-            self._asks.pop(ask.request_id, None)
-            result_dict = to_dict(result)
-            self._results[ask.request_id] = result_dict
-            self._trim_results_locked()
-            self._state.setdefault("asks", {})[ask.request_id] = self._ask_record(
-                ask, status=result.status, result_dict=result_dict
+        error: str | None,
+        cancelled_at: int | None,
+    ) -> AskResult:
+        responses: list[AskResult] = [
+            slot.result
+            for slot in chain.questions
+            if slot.status == "answered" and slot.result is not None
+        ]
+        if status in ("timeout", "error"):
+            terminal = next(
+                (
+                    slot.result
+                    for slot in chain.questions
+                    if slot.status == status and slot.result is not None
+                ),
+                None,
             )
-            msg_map = self._state.get("msg_map")
-            if isinstance(msg_map, dict) and ask.message_id is not None:
-                msg_map.pop(str(ask.message_id), None)
-            ask.event.set()
-        self._save_state()
-        self._append_history(
-            HistoryRecord(
-                ts=now(),
-                direction="out",
-                kind="ask",
-                chat_id=ask.chat_id,
-                message_id=ask.message_id,
-                request_id=ask.request_id,
-                text=ask.text,
-                ok=result.status == "answered",
-                error=result.error,
-                meta={
-                    "status": result.status,
-                    "value": result.value,
-                    "values": list(result.values),
-                    "label": result.label,
-                },
-            )
-        )
-        if final_note is None:
-            if result.status == "timeout":
-                final_note = _t(self.settings.ui.locale, "ask_timeout_note")
-            elif result.status == "cancelled":
-                final_note = _t(self.settings.ui.locale, "ask_cancelled_note")
-            elif result.label:
-                final_note = _t(
-                    self.settings.ui.locale, "ask_answered_note", label=result.label
+            if terminal is None:
+                terminal = next(
+                    (
+                        slot.result
+                        for slot in chain.questions
+                        if slot.status in ("timeout", "error")
+                        and slot.result is not None
+                    ),
+                    None,
                 )
-            elif result.value is not None:
-                final_note = _t(self.settings.ui.locale, "ask_answered_text_note")
-        if final_note and ask.message_id:
-            self._finalize_ask_message(ask, final_note)
+            if terminal is not None and terminal not in responses:
+                responses.append(terminal)
+        responses.sort(key=lambda item: item.index if item.index is not None else 0)
+        first = responses[0] if responses else None
+        first_question = chain.questions[0].question if chain.questions else None
+        return AskResult(
+            status=status,
+            request_id=chain.request_id,
+            value=first.value if first is not None else None,
+            label=first.label if first is not None else None,
+            text=first.text if first is not None else None,
+            values=list(first.values) if first is not None else [],
+            by_user_id=first.by_user_id if first is not None else None,
+            by_username=first.by_username if first is not None else None,
+            message_id=(
+                chain.questions[0].message_id if chain.questions else None
+            ),
+            started_at=chain.started_at,
+            answered_at=first.answered_at if first is not None else None,
+            elapsed=max(0.0, now() - chain.started_at),
+            error=error,
+            question=(
+                first.question
+                if first is not None and first.question
+                else (first_question.text if first_question is not None else None)
+            ),
+            question_id=(
+                first.question_id
+                if first is not None and first.question_id
+                else (
+                    (first_question.id or None)
+                    if first_question is not None
+                    else None
+                )
+            ),
+            index=first.index if first is not None else 0,
+            total=chain.total,
+            responses=responses,
+            cancelled_at=cancelled_at if status == "cancelled" else None,
+        )
 
-    def _finalize_ask_message(self, ask: _PendingAsk, note: str) -> None:
-        if ask.message_id is None:
+    def _append_chain_event(
+        self, chain: _AskChain, event: str, data: dict[str, Any]
+    ) -> None:
+        with chain.events_cv:
+            chain.events.append((event, data))
+            chain.events_cv.notify_all()
+
+    def _answered_event_data(
+        self, chain: _AskChain, slot: _AskSlot, result: AskResult
+    ) -> dict[str, Any]:
+        payload = to_dict(result)
+        payload.update(
+            {
+                "request_id": chain.request_id,
+                "total": chain.total,
+                "status": result.status,
+                "question": slot.question.text,
+                "question_id": slot.question.id or None,
+                "index": slot.index,
+                "message_id": slot.message_id,
+            }
+        )
+        return payload
+
+    def _emit_answered_event(self, chain: _AskChain, slot: _AskSlot) -> None:
+        if slot.result is None:
             return
-        body = ask.body or ask.text
+        self._append_chain_event(
+            chain, "answered", self._answered_event_data(chain, slot, slot.result)
+        )
+
+    def _slot_answer_note(self, slot: _AskSlot) -> str | None:
+        result = slot.result
+        if result is None or result.status != "answered":
+            return None
+        locale = self.settings.ui.locale
+        if result.label:
+            return _t(locale, "ask_answered_note", label=result.label)
+        if result.values:
+            shown = ", ".join(str(value) for value in result.values)
+            return _t(locale, "ask_answered_note", label=shown)
+        if result.text:
+            return _t(locale, "ask_answered_note", label=str(result.text)[:200])
+        if result.value is not None:
+            return _t(locale, "ask_answered_note", label=str(result.value)[:200])
+        return _t(locale, "ask_answered_text_note")
+
+    def _edit_slot_note(self, chain: _AskChain, slot: _AskSlot, note: str | None) -> None:
+        if note is None or slot.message_id is None:
+            return
+        body = slot.body or slot.question.text
         text = f"{body}\n\n{note}"[:MAX_MESSAGE_LEN]
         try:
             self.api.edit_message_text(
-                ask.chat_id,
-                int(ask.message_id),
+                chain.chat_id,
+                int(slot.message_id),
                 text,
                 parse_mode=None,
                 reply_markup={"inline_keyboard": []},
             )
         except errors.TgcError as exc:
-            log.debug("no se pudo editar el mensaje de la pregunta: %s", crypto.redact(str(exc)))
+            log.debug(
+                "no se pudo editar el mensaje de la pregunta: %s",
+                crypto.redact(str(exc)),
+            )
+
+    def _finalize_chain(
+        self,
+        chain: _AskChain,
+        *,
+        status: str,
+        error: str | None = None,
+        cancelled_at: int | None = None,
+    ) -> None:
+        with chain.lock:
+            if chain.done or chain.finalizing:
+                return
+            # ``finalizing`` evita dobles finalizaciones sin publicar ``done``
+            # antes de tiempo (los consumidores de ``_op_ask`` se despiertan con
+            # ``chain.done`` y no deben ver el stream vacio).
+            chain.finalizing = True
+            chain.status = status
+            chain.error = error
+            if cancelled_at is not None:
+                chain.cancelled_at = cancelled_at
+            slot = (
+                chain.questions[chain.index]
+                if 0 <= chain.index < len(chain.questions)
+                else None
+            )
+            if slot is not None and slot.status == "pending":
+                slot_status = (
+                    status
+                    if status in ("timeout", "cancelled")
+                    else "error"
+                )
+                slot.status = slot_status
+                slot.answered_at = None
+                slot.result = AskResult(
+                    status=slot_status,
+                    request_id=chain.request_id,
+                    question=slot.question.text,
+                    question_id=slot.question.id or None,
+                    index=slot.index,
+                    total=chain.total,
+                    message_id=slot.message_id,
+                    started_at=slot.started_at,
+                    elapsed=max(0.0, now() - slot.started_at),
+                    error=error,
+                )
+                slot.event.set()
+            result = self._build_final_result(
+                chain,
+                status=status,
+                error=error,
+                cancelled_at=chain.cancelled_at,
+            )
+            chain.result = result
+            result_dict = to_dict(result)
+            terminal_slot = slot
+        # 1) Persistir el resultado ANTES de publicar ``done``: asi
+        #    ``ask_result``/``tgc wait`` lo encuentran apenas reciben el evento.
+        with self._asks_lock:
+            self._asks.pop(chain.request_id, None)
+            self._results[chain.request_id] = result_dict
+            self._trim_results_locked()
+            self._state.setdefault("asks", {})[chain.request_id] = self._chain_record(
+                chain, result_dict
+            )
+            msg_map = self._state.get("msg_map")
+            if isinstance(msg_map, dict):
+                for candidate in chain.questions:
+                    if candidate.message_id is not None:
+                        msg_map.pop(str(candidate.message_id), None)
+        self._save_state()
+        # 2) Encolar los eventos terminales ANTES del trabajo lento (editar el
+        #    mensaje por la Bot API, escribir historial).
+        if status == "timeout":
+            self._append_chain_event(
+                chain,
+                Evt.TIMEOUT,
+                {
+                    "request_id": chain.request_id,
+                    "status": "timeout",
+                    "index": (
+                        terminal_slot.index if terminal_slot is not None else 0
+                    ),
+                    "question_id": (
+                        terminal_slot.question.id or None
+                        if terminal_slot is not None
+                        else None
+                    ),
+                    "total": chain.total,
+                },
+            )
+        elif status == "cancelled":
+            self._append_chain_event(
+                chain,
+                Evt.CANCELLED,
+                {
+                    "request_id": chain.request_id,
+                    "status": "cancelled",
+                    "cancelled_at": (
+                        terminal_slot.index
+                        if terminal_slot is not None
+                        else (cancelled_at if cancelled_at is not None else 0)
+                    ),
+                    "total": chain.total,
+                },
+            )
+        self._append_chain_event(chain, Evt.DONE, result_dict)
+        # 3) Recien ahora se marca ``done`` (y se despierta a quien espera el
+        #    resultado): el stream ya tiene su evento final encolado.
+        with chain.lock:
+            chain.finalizing = False
+            chain.done = True
+            chain.done_event.set()
+        # 4) Trabajo lento / best-effort: editar el mensaje de la pregunta
+        #    cancelada o vencida y auditar la cadena.
+        if (
+            terminal_slot is not None
+            and terminal_slot.status in ("timeout", "cancelled")
+        ):
+            locale = self.settings.ui.locale
+            note = (
+                _t(locale, "ask_timeout_note")
+                if terminal_slot.status == "timeout"
+                else _t(locale, "ask_cancelled_note")
+            )
+            self._edit_slot_note(chain, terminal_slot, note)
+        self._append_history(
+            HistoryRecord(
+                ts=now(),
+                direction="out",
+                kind="ask",
+                chat_id=chain.chat_id,
+                message_id=chain.questions[0].message_id if chain.questions else None,
+                request_id=chain.request_id,
+                text="\n".join(slot.question.text for slot in chain.questions),
+                ok=status == "answered",
+                error=error,
+                meta={
+                    "status": status,
+                    "questions": chain.total,
+                    "answered": sum(
+                        1 for candidate in chain.questions
+                        if candidate.status == "answered"
+                    ),
+                    "cancelled_at": chain.cancelled_at,
+                    "values": [
+                        candidate.result.value
+                        for candidate in chain.questions
+                        if candidate.result is not None
+                    ],
+                },
+            )
+        )
+
+    def _chain_record(
+        self, chain: _AskChain, result_dict: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        with chain.lock:
+            questions: list[dict[str, Any]] = []
+            for slot in chain.questions:
+                questions.append(
+                    {
+                        "id": slot.question.id,
+                        "text": slot.question.text,
+                        "header": slot.question.header,
+                        "options": [to_dict(option) for option in slot.question.options],
+                        "allow_free_text": slot.question.allow_free_text,
+                        "multi": slot.question.multi,
+                        "timeout": slot.question.timeout,
+                        "allow_cancel": slot.allow_cancel,
+                        "message_id": slot.message_id,
+                        "status": slot.status,
+                        "values": list(slot.values),
+                        "index": slot.index,
+                    }
+                )
+            responses = [
+                to_dict(slot.result)
+                for slot in chain.questions
+                if slot.status == "answered" and slot.result is not None
+            ]
+            return {
+                "request_id": chain.request_id,
+                "kind": chain.kind,
+                "chat_id": chain.chat_id,
+                "index": chain.index,
+                "total": chain.total,
+                "status": chain.status,
+                "error": chain.error,
+                "cancelled_at": chain.cancelled_at,
+                "created_at": chain.created_at,
+                "started_at": chain.started_at,
+                "parse_mode": chain.parse_mode,
+                "question_timeout": chain.question_timeout,
+                "total_deadline": chain.total_deadline,
+                "message_id": (
+                    chain.questions[0].message_id if chain.questions else None
+                ),
+                "questions": questions,
+                "responses": responses,
+                "result": result_dict,
+            }
+
+    def _persist_chain(self, chain: _AskChain) -> None:
+        with self._asks_lock:
+            if chain.done or chain.finalizing:
+                return
+            self._state.setdefault("asks", {})[chain.request_id] = self._chain_record(
+                chain, None
+            )
+        self._save_state()
 
     @staticmethod
     def _connection_gone(conn: Any) -> bool:
@@ -1339,226 +2053,269 @@ class Daemon:
             return True
         return False
 
-    def _wait_ask(self, ask: _PendingAsk, conn: Any = None) -> AskResult:
-        while True:
-            if ask.done and ask.result is not None:
-                return ask.result
-            if not ask.done and self._connection_gone(conn):
-                # El cliente del CLI desapareció: no dejamos la pregunta colgada.
-                self._finish_ask(
-                    ask,
-                    AskResult(
-                        status="cancelled",
-                        request_id=ask.request_id,
-                        message_id=ask.message_id,
-                        started_at=ask.started_at,
-                        error="el cliente que hizo la pregunta se desconectó",
-                    ),
-                )
-                continue
-            if self._stop.is_set() and not ask.done:
-                self._finish_ask(
-                    ask,
-                    AskResult(
-                        status="cancelled",
-                        request_id=ask.request_id,
-                        message_id=ask.message_id,
-                        started_at=ask.started_at,
-                        error="el daemon se está apagando",
-                    ),
-                )
-                continue
-            remaining = ask.deadline - now()
-            if remaining <= 0:
-                self._ensure_timeout(ask)
-                continue
-            if ask.event.wait(min(0.5, max(0.05, remaining))):
-                continue
-
-    def _ensure_timeout(self, ask: _PendingAsk) -> None:
-        if ask.done:
-            return
-        elapsed = max(0.0, now() - ask.started_at)
-        self._finish_ask(
-            ask,
-            AskResult(
-                status="timeout",
-                request_id=ask.request_id,
-                message_id=ask.message_id,
-                started_at=ask.started_at,
-                elapsed=elapsed,
-                error="sin respuesta dentro del tiempo límite",
-            ),
-        )
-
+    # -- interaccion del usuario ----------------------------------------
     def _handle_ask_callback(
         self,
-        ask: _PendingAsk,
+        chain: _AskChain,
         event: CallbackEvent,
         index: int | None,
         action: str,
     ) -> None:
         locale = self.settings.ui.locale
-        if action in ("done", "send", "listo"):
-            if not ask.multi:
+        slot: _AskSlot | None = None
+        invalid = False
+        with chain.lock:
+            if chain.done:
+                invalid = True
+            else:
+                slot = (
+                    chain.slot_by_message(event.message_id)
+                    if event.message_id
+                    else None
+                )
+                if slot is None:
+                    slot = (
+                        chain.questions[chain.index]
+                        if 0 <= chain.index < len(chain.questions)
+                        else None
+                    )
+                if (
+                    slot is None
+                    or slot.status != "pending"
+                    or chain.index != slot.index
+                ):
+                    invalid = True
+        if invalid or slot is None:
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "already_answered")
+            )
+            return
+        if action in ("done", "send", "listo") or index == ASK_INDEX_DONE:
+            if not slot.question.multi:
                 self._answer_callback_safe(
-                    event.callback_query_id, _t(locale, "already_answered")
+                    event.callback_query_id, _t(locale, "invalid_option")
                 )
                 return
-            with self._asks_lock:
-                values = list(ask.values)
+            with chain.lock:
+                values = list(slot.values)
             if not values:
                 self._answer_callback_safe(
                     event.callback_query_id, _t(locale, "listo_hint")
                 )
                 return
-            self._answer_callback_safe(event.callback_query_id, "✔")
+            self._answer_callback_safe(event.callback_query_id, "✅")
             result = AskResult(
                 status="answered",
-                request_id=ask.request_id,
+                request_id=chain.request_id,
                 value=",".join(values),
                 values=values,
                 by_user_id=event.from_id,
                 by_username=event.from_username,
-                message_id=ask.message_id,
-                started_at=ask.started_at,
+                message_id=slot.message_id,
+                started_at=slot.started_at,
                 answered_at=now(),
-                elapsed=max(0.0, now() - ask.started_at),
+                elapsed=max(0.0, now() - slot.started_at),
+                question=slot.question.text,
+                question_id=slot.question.id or None,
+                index=slot.index,
+                total=chain.total,
             )
-            self._finish_ask(ask, result)
+            self._slot_answered(chain, slot, result)
             return
-        if index is None or index < 0 or index >= len(ask.options):
+        if index == ASK_INDEX_CANCEL or action in ("cancel", "cancelar"):
+            if not slot.allow_cancel:
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "ask_cancel_unavailable")
+                )
+                return
+            self._answer_callback_safe(event.callback_query_id, "✖")
+            self._request_chain_cancel(
+                chain,
+                "cancelada por el usuario",
+                cancelled_at=slot.index,
+            )
+            return
+        if index == ASK_INDEX_TEXT or action in ("text", "otra", "other"):
+            with chain.lock:
+                slot.awaiting_text = True
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "ask_other_prompt")
+            )
+            return
+        if index is None or index < 0 or index >= len(slot.question.options):
             self._answer_callback_safe(
                 event.callback_query_id, _t(locale, "invalid_option")
             )
             return
-        option = ask.options[index]
-        if ask.multi:
-            with self._asks_lock:
-                if option.resolved_value() in ask.values:
-                    ask.values.remove(option.resolved_value())
+        option = slot.question.options[index]
+        if slot.question.multi:
+            with chain.lock:
+                resolved = option.resolved_value()
+                if resolved in slot.values:
+                    slot.values.remove(resolved)
                     selected = False
                 else:
-                    ask.values.append(option.resolved_value())
+                    slot.values.append(resolved)
                     selected = True
-                values = list(ask.values)
+                current_values = list(slot.values)
             self._answer_callback_safe(
                 event.callback_query_id,
                 _t(locale, "selected" if selected else "deselected", label=option.display()),
             )
-            self._refresh_multi_keyboard(ask, values)
+            self._refresh_multi_keyboard(chain, slot, current_values)
             return
         self._answer_callback_safe(
             event.callback_query_id, _t(locale, "choose", label=option.display())
         )
         result = AskResult(
             status="answered",
-            request_id=ask.request_id,
+            request_id=chain.request_id,
             value=option.resolved_value(),
             label=option.label,
             by_user_id=event.from_id,
             by_username=event.from_username,
-            message_id=ask.message_id,
-            started_at=ask.started_at,
+            message_id=slot.message_id,
+            started_at=slot.started_at,
             answered_at=now(),
-            elapsed=max(0.0, now() - ask.started_at),
+            elapsed=max(0.0, now() - slot.started_at),
+            question=slot.question.text,
+            question_id=slot.question.id or None,
+            index=slot.index,
+            total=chain.total,
         )
-        self._finish_ask(ask, result)
+        self._slot_answered(chain, slot, result)
 
-    def _refresh_multi_keyboard(self, ask: _PendingAsk, selected: Sequence[str]) -> None:
-        if ask.message_id is None:
+    def _refresh_multi_keyboard(
+        self, chain: _AskChain, slot: _AskSlot, selected: Sequence[str]
+    ) -> None:
+        if slot.message_id is None:
             return
-        rows: list[list[dict[str, str]]] = []
-        for index, option in enumerate(ask.options):
-            prefix = "✅ " if option.resolved_value() in selected else ""
-            rows.append(
-                [
-                    {
-                        "text": prefix + option.display(),
-                        "callback_data": f"{CALLBACK_PREFIX}:{ask.request_id}:{index}",
-                    }
-                ]
-            )
-        rows.append(
-            [
-                {
-                    "text": "✔ Listo",
-                    "callback_data": f"{CALLBACK_PREFIX}:{ask.request_id}:done",
-                }
-            ]
-        )
         self._edit_reply_markup_safe(
-            ask.chat_id, int(ask.message_id), {"inline_keyboard": rows}
+            chain.chat_id,
+            int(slot.message_id),
+            self._question_keyboard(chain, slot, selected=selected),
         )
 
     def _resolve_ask_by_text(self, inbound: InboundMessage) -> bool:
-        text = (inbound.text or "").strip()
-        if not text:
+        raw_text = (inbound.text or "").strip()
+        if not raw_text:
             return False
+        normalized = raw_text.lower()
         with self._asks_lock:
-            pending = [
-                ask
-                for ask in self._asks.values()
-                if not ask.done and int(ask.chat_id) == int(inbound.chat_id)
+            chains = [
+                chain
+                for chain in self._asks.values()
+                if not chain.done
+                and not chain.finalizing
+                and int(chain.chat_id) == int(inbound.chat_id)
             ]
-        target: _PendingAsk | None = None
-        if inbound.reply_to_message_id:
-            for ask in pending:
-                if ask.message_id == inbound.reply_to_message_id:
-                    target = ask
-                    break
-        if target is None and len(pending) == 1 and pending[0].allow_free_text:
-            target = pending[0]
-        if target is None:
+        if not chains:
             return False
+        if normalized in ("cancelar", "cancel", "/cancel"):
+            targets: list[_AskChain] = []
+            if inbound.reply_to_message_id:
+                for chain in chains:
+                    if chain.slot_by_message(inbound.reply_to_message_id) is not None:
+                        targets = [chain]
+                        break
+            if not targets:
+                targets = chains
+            for chain in targets:
+                current = chain.current_slot()
+                self._request_chain_cancel(
+                    chain,
+                    "cancelada por el usuario",
+                    cancelled_at=current.index if current is not None else chain.index,
+                )
+            return True
+        target_chain: _AskChain | None = None
+        target_slot: _AskSlot | None = None
+        if inbound.reply_to_message_id:
+            for chain in chains:
+                slot = chain.slot_by_message(inbound.reply_to_message_id)
+                if (
+                    slot is not None
+                    and slot.status == "pending"
+                    and slot.index == chain.index
+                ):
+                    target_chain, target_slot = chain, slot
+                    break
+            if target_chain is None:
+                return False
+        elif len(chains) == 1:
+            chain = chains[0]
+            slot = chain.current_slot()
+            if slot is None:
+                return False
+            target_chain, target_slot = chain, slot
+        else:
+            return False
+        if target_chain is None or target_slot is None:
+            return False
+        allowed = target_slot.question.allow_free_text or target_slot.awaiting_text
+        if not allowed:
+            with target_chain.lock:
+                first_hint = not target_slot.hint_sent
+                target_slot.hint_sent = True
+            if first_hint:
+                self._send_quick_text(
+                    inbound.chat_id, _t(self.settings.ui.locale, "ask_text_hint")
+                )
+            return True
+        values = [raw_text] if target_slot.question.multi else []
         result = AskResult(
             status="answered",
-            request_id=target.request_id,
-            value=text,
-            text=text,
+            request_id=target_chain.request_id,
+            value=raw_text,
+            text=raw_text,
+            values=values,
             by_user_id=inbound.from_id,
             by_username=inbound.from_username,
-            message_id=target.message_id,
-            started_at=target.started_at,
+            message_id=target_slot.message_id,
+            started_at=target_slot.started_at,
             answered_at=now(),
-            elapsed=max(0.0, now() - target.started_at),
+            elapsed=max(0.0, now() - target_slot.started_at),
+            question=target_slot.question.text,
+            question_id=target_slot.question.id or None,
+            index=target_slot.index,
+            total=target_chain.total,
         )
-        self._finish_ask(target, result)
-        return True
+        return self._slot_answered(target_chain, target_slot, result)
 
     def _cancel_chat_asks(self, chat_id: int) -> int:
         with self._asks_lock:
-            candidates = [
-                ask
-                for ask in self._asks.values()
-                if not ask.done and int(ask.chat_id) == int(chat_id)
+            chains = [
+                chain
+                for chain in self._asks.values()
+                if not chain.done
+                and not chain.finalizing
+                and int(chain.chat_id) == int(chat_id)
             ]
-        for ask in candidates:
-            self._finish_ask(
-                ask,
-                AskResult(
-                    status="cancelled",
-                    request_id=ask.request_id,
-                    message_id=ask.message_id,
-                    started_at=ask.started_at,
-                    error="cancelada por el usuario",
-                ),
-            )
-        return len(candidates)
+        cancelled = 0
+        for chain in chains:
+            current = chain.current_slot()
+            if self._request_chain_cancel(
+                chain,
+                "cancelada por el usuario",
+                cancelled_at=current.index if current is not None else chain.index,
+            ):
+                cancelled += 1
+        return cancelled
 
     def _cancel_all_pending(self, reason: str) -> None:
         with self._asks_lock:
-            candidates = [ask for ask in self._asks.values() if not ask.done]
-        for ask in candidates:
-            self._finish_ask(
-                ask,
-                AskResult(
-                    status="cancelled",
-                    request_id=ask.request_id,
-                    message_id=ask.message_id,
-                    started_at=ask.started_at,
-                    error=reason,
-                ),
+            chains = [
+                chain
+                for chain in self._asks.values()
+                if not chain.done and not chain.finalizing
+            ]
+        for chain in chains:
+            current = chain.current_slot()
+            self._finalize_chain(
+                chain,
+                status="cancelled",
+                error=reason,
+                cancelled_at=current.index if current is not None else chain.index,
             )
 
     def _trim_results_locked(self) -> None:
@@ -1582,16 +2339,47 @@ class Daemon:
                     continue
                 status = str(record.get("status") or "pending")
                 if status == "pending":
+                    previous_responses = [
+                        AskResult.from_dict(raw)
+                        for raw in record.get("responses") or []
+                        if isinstance(raw, Mapping)
+                    ]
+                    index = int(record.get("index") or 0)
+                    first = previous_responses[0] if previous_responses else None
+                    question_text: str | None = None
+                    questions_raw = record.get("questions")
+                    if (
+                        isinstance(questions_raw, list)
+                        and questions_raw
+                        and isinstance(questions_raw[0], Mapping)
+                    ):
+                        raw_text = questions_raw[0].get("text")
+                        if raw_text:
+                            question_text = str(raw_text)
                     error = "el daemon se reinició antes de recibir la respuesta"
                     result = AskResult(
                         status="cancelled",
                         request_id=str(request_id),
+                        value=first.value if first is not None else None,
+                        label=first.label if first is not None else None,
+                        text=first.text if first is not None else None,
+                        values=list(first.values) if first is not None else [],
                         message_id=record.get("message_id"),
                         started_at=float(record.get("started_at") or 0.0),
+                        elapsed=None,
                         error=error,
+                        question=(
+                            first.question if first is not None else question_text
+                        ),
+                        question_id=first.question_id if first is not None else None,
+                        index=index,
+                        total=record.get("total"),
+                        responses=previous_responses,
+                        cancelled_at=index,
                     )
                     record["status"] = "cancelled"
                     record["error"] = error
+                    record["cancelled_at"] = index
                     record["result"] = to_dict(result)
                     self._results[str(request_id)] = to_dict(result)
                     recovered += 1
@@ -1695,22 +2483,6 @@ class Daemon:
                 log.warning("envío falló: %s", crypto.redact(str(exc)))
             finally:
                 job.done.set()
-
-    def _timeout_loop(self) -> None:
-        """Resuelve por timeout las preguntas cuyo plazo venció."""
-        while not self._stop.wait(0.5):
-            current = now()
-            with self._asks_lock:
-                candidates = [
-                    ask
-                    for ask in self._asks.values()
-                    if not ask.done and current >= ask.deadline
-                ]
-            for ask in candidates:
-                try:
-                    self._ensure_timeout(ask)
-                except Exception:  # pragma: no cover - nunca debe matar el hilo
-                    log.debug("error resolviendo timeout de ask %s", ask.request_id, exc_info=True)
 
     def _send_timeout(self, params: Mapping[str, Any]) -> float:
         files = params.get("files")
@@ -1992,32 +2764,136 @@ class Daemon:
         self.api.send_chat_action(chat_id, action)
         return {"ok": True}
 
-    def _op_ask(self, params: Mapping[str, Any], conn: Any) -> Iterator[dict]:  # noqa: ARG002
-        ask = self._create_ask(params, kind="ask")
+    def _op_ask(self, params: Mapping[str, Any], conn: Any) -> Iterator[dict]:
+        chain = self._create_ask_chain(params, kind="ask")
         yield {
             "event": Evt.ACCEPTED,
             "data": {
-                "request_id": ask.request_id,
-                "message_id": ask.message_id,
-                "chat_id": ask.chat_id,
-                "timeout": ask.timeout,
+                "request_id": chain.request_id,
+                "message_id": (
+                    chain.questions[0].message_id if chain.questions else None
+                ),
+                "index": 0,
+                "total": chain.total,
+                "chat_id": chain.chat_id,
+                "started_at": chain.started_at,
+                "timeout": chain.question_timeout,
             },
         }
-        result = self._wait_ask(ask, conn)
-        for event in _result_events(result):
-            yield event
+        cursor = 0
+        try:
+            while True:
+                with chain.events_cv:
+                    while len(chain.events) <= cursor and not chain.done:
+                        chain.events_cv.wait(0.2)
+                    events = list(chain.events)
+                    done = chain.done
+                if self._connection_gone(conn) and not done:
+                    current = chain.current_slot()
+                    self._request_chain_cancel(
+                        chain,
+                        "el cliente que hizo la pregunta se desconectó",
+                        cancelled_at=(
+                            current.index if current is not None else chain.index
+                        ),
+                    )
+                    continue
+                while cursor < len(events):
+                    kind, data = events[cursor]
+                    cursor += 1
+                    if kind == Evt.DONE:
+                        yield {"event": Evt.DONE, "data": data}
+                        return
+                    yield {"event": kind, "data": data}
+                if done:
+                    # Salvaguarda anti-carrera: si la cadena termino pero el
+                    # evento ``done`` aun no estaba en la foto, se emite el
+                    # resultado canonico en vez de cerrar el stream sin ``done``.
+                    if chain.result is not None:
+                        yield {"event": Evt.DONE, "data": to_dict(chain.result)}
+                    return
+        finally:
+            if not chain.done:
+                current = chain.current_slot()
+                self._request_chain_cancel(
+                    chain,
+                    "el cliente que hizo la pregunta se desconectó",
+                    cancelled_at=current.index if current is not None else chain.index,
+                )
 
     def _op_ask_start(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
-        ask = self._create_ask(params, kind="ask_start", start_only=True)
+        chain = self._create_ask_chain(params, kind="ask_start", start_only=True)
+        deadline = chain.effective_deadline()
         return {
-            "request_id": ask.request_id,
-            "message_id": ask.message_id,
-            "chat_id": ask.chat_id,
-            "timeout": ask.timeout,
-            "seconds_left": max(0.0, ask.deadline - now()),
+            "request_id": chain.request_id,
+            "message_id": (
+                chain.questions[0].message_id if chain.questions else None
+            ),
+            "index": 0,
+            "total": chain.total,
+            "chat_id": chain.chat_id,
+            "timeout": chain.question_timeout,
+            "seconds_left": (
+                max(0.0, deadline - now()) if deadline is not None else 0.0
+            ),
         }
 
-    def _op_ask_result(self, params: Mapping[str, Any], conn: Any) -> Iterator[dict]:  # noqa: ARG002
+    def _response_event_data(
+        self, result: AskResult, *, total: int | None
+    ) -> dict[str, Any]:
+        data = to_dict(result)
+        data.update(
+            {
+                "request_id": result.request_id,
+                "total": total,
+                "status": result.status,
+            }
+        )
+        return data
+
+    def _replay_result_events(self, result: AskResult) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        total = result.total
+        for response in result.responses:
+            if response.status == "answered":
+                events.append(
+                    {
+                        "event": "answered",
+                        "data": self._response_event_data(response, total=total),
+                    }
+                )
+        if result.status == "timeout":
+            events.append(
+                {
+                    "event": Evt.TIMEOUT,
+                    "data": {
+                        "request_id": result.request_id,
+                        "status": "timeout",
+                        "index": result.index if result.index is not None else 0,
+                        "total": total,
+                    },
+                }
+            )
+        elif result.status == "cancelled":
+            events.append(
+                {
+                    "event": Evt.CANCELLED,
+                    "data": {
+                        "request_id": result.request_id,
+                        "status": "cancelled",
+                        "cancelled_at": (
+                            result.cancelled_at
+                            if result.cancelled_at is not None
+                            else 0
+                        ),
+                        "total": total,
+                    },
+                }
+            )
+        events.append({"event": Evt.DONE, "data": to_dict(result)})
+        return events
+
+    def _op_ask_result(self, params: Mapping[str, Any], conn: Any) -> Iterator[dict]:
         request_id = str(params.get("request_id") or "").strip()
         if not request_id:
             raise errors.UsageError("falta `request_id`")
@@ -2032,46 +2908,62 @@ class Daemon:
                 raise errors.UsageError("`timeout` inválido") from None
         with self._asks_lock:
             stored = self._results.get(request_id)
-            ask = self._asks.get(request_id)
+            chain = self._asks.get(request_id)
         if stored is not None:
-            result = from_dict(AskResult, stored)
-            for event in _result_events(result):
+            result = AskResult.from_dict(stored)
+            for event in self._replay_result_events(result):
                 yield event
             return
-        if ask is None:
+        if chain is None:
             raise errors.UsageError(f"no hay ninguna pregunta con request_id {request_id}")
-        while not ask.done:
+        while not chain.done:
             if self._stop.is_set():
                 break
             if self._connection_gone(conn):
                 return
             current = now()
-            if current >= ask.deadline:
-                self._ensure_timeout(ask)
-                break
             if local_deadline is not None and current >= local_deadline:
+                previous = [
+                    slot.result
+                    for slot in chain.questions
+                    if slot.status == "answered" and slot.result is not None
+                ]
+                first = previous[0] if previous else None
                 result = AskResult(
                     status="timeout",
                     request_id=request_id,
-                    message_id=ask.message_id,
-                    started_at=ask.started_at,
-                    elapsed=max(0.0, current - ask.started_at),
+                    value=first.value if first is not None else None,
+                    label=first.label if first is not None else None,
+                    text=first.text if first is not None else None,
+                    values=list(first.values) if first is not None else [],
+                    question=first.question if first is not None else None,
+                    question_id=first.question_id if first is not None else None,
+                    index=(first.index if first is not None else 0),
+                    total=chain.total,
+                    responses=previous,
+                    started_at=chain.started_at,
+                    elapsed=max(0.0, current - chain.started_at),
                     error="timeout de espera local",
                 )
-                for event in _result_events(result):
+                for event in self._replay_result_events(result):
                     yield event
                 return
-            wait_until = ask.deadline
-            if local_deadline is not None:
-                wait_until = min(wait_until, local_deadline)
-            ask.event.wait(min(0.25, max(0.05, wait_until - current)))
-        result = ask.result
+            chain.done_event.wait(0.2)
+        result = chain.result
         if result is None:
-            self._ensure_timeout(ask)
-            result = ask.result
-        if result is None:  # pragma: no cover - defensivo
-            result = AskResult(status="timeout", request_id=request_id)
-        for event in _result_events(result):
+            previous = [
+                slot.result
+                for slot in chain.questions
+                if slot.status == "answered" and slot.result is not None
+            ]
+            result = AskResult(
+                status="timeout",
+                request_id=request_id,
+                responses=previous,
+                total=chain.total,
+                error="la cadena terminó sin resultado",
+            )
+        for event in self._replay_result_events(result):
             yield event
 
     def _op_cancel(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
@@ -2079,39 +2971,63 @@ class Daemon:
         if not request_id:
             raise errors.UsageError("falta `request_id`")
         with self._asks_lock:
-            ask = self._asks.get(request_id)
-        if ask is None or ask.done:
-            return {"ok": True, "cancelled": False, "request_id": request_id}
-        self._finish_ask(
-            ask,
-            AskResult(
-                status="cancelled",
-                request_id=request_id,
-                message_id=ask.message_id,
-                started_at=ask.started_at,
-                elapsed=max(0.0, now() - ask.started_at),
-                error="cancelada por el usuario",
-            ),
+            chain = self._asks.get(request_id)
+        if chain is None or chain.done:
+            return {
+                "ok": True,
+                "cancelled": False,
+                "request_id": request_id,
+                "cancelled_at": None,
+            }
+        current = chain.current_slot()
+        cancelled_at = current.index if current is not None else chain.index
+        cancelled = self._request_chain_cancel(
+            chain,
+            "cancelada por el usuario",
+            cancelled_at=cancelled_at,
         )
-        return {"ok": True, "cancelled": True, "request_id": request_id}
+        return {
+            "ok": True,
+            "cancelled": cancelled,
+            "request_id": request_id,
+            "cancelled_at": cancelled_at if cancelled else None,
+        }
 
     def _op_pending(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        current_time = now()
         with self._asks_lock:
-            items = [
-                {
-                    "request_id": ask.request_id,
-                    "kind": ask.kind,
-                    "chat_id": ask.chat_id,
-                    "message_id": ask.message_id,
-                    "text": ask.text,
-                    "created_at": ask.created_at,
-                    "seconds_left": max(0.0, ask.deadline - now()),
-                    "multi": ask.multi,
-                    "options": len(ask.options),
-                }
-                for ask in self._asks.values()
-                if not ask.done
+            chains = [
+                chain
+                for chain in self._asks.values()
+                if not chain.done and not chain.finalizing
             ]
+        items: list[dict[str, Any]] = []
+        for chain in chains:
+            slot = chain.current_slot()
+            if slot is None:
+                continue
+            deadline = chain.effective_deadline()
+            items.append(
+                {
+                    "request_id": chain.request_id,
+                    "kind": chain.kind,
+                    "chat_id": chain.chat_id,
+                    "message_id": slot.message_id,
+                    "text": slot.question.text,
+                    "created_at": chain.created_at,
+                    "seconds_left": (
+                        max(0.0, deadline - current_time)
+                        if deadline is not None
+                        else 0.0
+                    ),
+                    "index": slot.index,
+                    "total": chain.total,
+                    "question_id": slot.question.id or None,
+                    "multi": slot.question.multi,
+                    "options": len(slot.question.options),
+                    "values": list(slot.values),
+                }
+            )
         items.sort(key=lambda item: item["created_at"])
         return {"items": items}
 

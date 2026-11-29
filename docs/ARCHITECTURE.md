@@ -90,6 +90,29 @@ getUpdates → ¿chat privado? ──no──► ignorar (o grupos si allow_grou
 Siempre se responde `answerCallbackQuery` (aunque sea vacío) para que el botón
 del móvil deje de girar, incluso si el emisor ya no está escuchando.
 
+### Preguntas encadenadas (v1.2)
+
+`tgc ask` puede llevar una **secuencia** de preguntas (`--next …`) en una sola
+operación del daemon. El registro de asks guarda la cadena completa (preguntas,
+índice actual, respuestas y buffers de multi), de modo que:
+
+- el daemon envía la pregunta `i/n` como mensaje propio con teclado (opciones +
+  "✍️ Otra respuesta" + "✖ Cancelar"; en multi también "✅ Listo");
+- al responderse, **edita ese mensaje** (sin teclado, mostrando la elección) y
+  envía la siguiente; no hay carrera entre preguntas porque todo ocurre en el
+  hilo del poller y con un único registro por `request_id`;
+- **siempre** se admite texto libre: cualquier mensaje del owner (sin `/`)
+  mientras hay una pregunta pendiente es su respuesta; `cancelar`/`cancel` o
+  `/cancel` abortan la cadena conservando lo ya respondido;
+- timeout por pregunta (`AskQuestion.timeout` > global) y `total_timeout` de
+  cadena; `ask_start`/`ask_result` guardan el resultado final completo en
+  `state.json` para `tgc wait`.
+
+El resultado (`AskResult`) incluye `responses[]` con una entrada por pregunta y
+mantiene los campos `value/label/text` de la primera para compatibilidad con
+scripts de una sola pregunta.
+
+
 ## 4. Protocolo IPC
 
 - NDJSON UTF-8, una línea = un mensaje, máximo 1 MiB.

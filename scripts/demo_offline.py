@@ -271,23 +271,39 @@ class Demo:
         return code == 0 and bool(data.get("ok"))
 
     def flow_ask(self) -> bool:
-        _banner("3/7 - Pregunta con opciones y ESPERA de la respuesta")
-        _step('El agente ejecuta: tgc ask "¿Despliego a produccion?" --option si --option no')
+        _banner("3/7 - Varias preguntas encadenadas en UN solo comando")
+        _step('El agente ejecuta: tgc ask "¿Despliego?" --option si --option no '
+              '--next "¿A que entorno?" --option staging --option production '
+              '--next "¿Alguna nota para el equipo?"')
         proc = self.start_cli(
-            "--json", "ask", "¿Despliego a produccion a las 18:00?",
+            "--json", "ask",
+            "¿Despliego a produccion a las 18:00?",
             "--option", "si,Sí, adelante", "--option", "no,Mejor esperar",
-            "--free-text", "--timeout", "120",
+            "--next", "¿A que entorno?",
+            "--option", "staging,Staging", "--option", "production,Produccion",
+            "--next", "¿Alguna nota para el equipo?",
+            "--timeout", "120",
         )
         out_lines: list[str] = []
         self.pump(proc.stdout, out_lines)
-        if not self.wait_message_containing("Despliego a produccion", timeout=30):
-            proc.kill()
-            return False
-        self.pause()
-        self.phone_show_new()
-        self.phone_click("Sí")
+        steps: list[tuple[str, str, str]] = [
+            ("Despliego a produccion", "click", "Sí"),
+            ("A que entorno", "click", "Staging"),
+            ("Alguna nota para el equipo", "text", "avisa a soporte"),
+        ]
+        for marker, kind, value in steps:
+            if not self.wait_message_containing(marker, timeout=30):
+                print(f"  ! no llego la pregunta que contiene {marker!r}")
+                proc.kill()
+                return False
+            self.pause()
+            self.phone_show_new()
+            if kind == "click":
+                self.phone_click(value)
+            else:
+                self.phone_type(value)
         try:
-            proc.wait(timeout=45)
+            proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()
             return False
@@ -296,8 +312,19 @@ class Demo:
             data = json.loads(out)
         except Exception:
             data = {}
-        _agent("tgc ask --json", out[:300])
-        return proc.returncode == 0 and data.get("value") == "si"
+        responses = data.get("responses") or []
+        _agent("tgc ask --json", json.dumps(
+            {"status": data.get("status"), "total": data.get("total"),
+             "responses": [{k: r.get(k) for k in ("index", "value", "text")} for r in responses]},
+            ensure_ascii=False)[:400])
+        return (
+            proc.returncode == 0
+            and data.get("status") == "answered"
+            and len(responses) == 3
+            and responses[0].get("value") == "si"
+            and responses[1].get("value") == "staging"
+            and responses[2].get("text") == "avisa a soporte"
+        )
 
     def flow_menu(self) -> bool:
         _banner("4/7 - Menu encadenado (mismo mensaje editado, con Atras/Cancelar)")

@@ -700,6 +700,7 @@ def _ipc_stream_events(
 def _result_from_events(events: Iterable[Mapping[str, Any]], result_cls: type) -> Any:
     """Extrae el resultado final (AskResult) de los eventos de un stream."""
     accepted: dict[str, Any] = {}
+    answered: list[dict[str, Any]] = []
     last: dict[str, Any] = {}
     final: dict[str, Any] | None = None
     for event in events:
@@ -710,6 +711,8 @@ def _result_from_events(events: Iterable[Mapping[str, Any]], result_cls: type) -
         data = dict(data) if isinstance(data, Mapping) else {}
         if name == "accepted":
             accepted = data
+        elif name == "answered":
+            answered.append(data)
         elif name in ("answer", "timeout", "cancelled", "progress"):
             if name != "progress":
                 last = data
@@ -726,12 +729,55 @@ def _result_from_events(events: Iterable[Mapping[str, Any]], result_cls: type) -
     if "result" in data and isinstance(data["result"], Mapping) and "status" not in data:
         data = dict(data["result"])
     result = from_dict(result_cls, data)
+    # Normaliza responses[] a instancias del dataclass (from_dict generico deja
+    # los dicts tal cual; necesitamos atributos para el compat de la primera).
+    raw_responses = getattr(result, "responses", None)
+    if raw_responses:
+        normalized: list[Any] = []
+        for item in raw_responses:
+            if isinstance(item, Mapping):
+                try:
+                    normalized.append(result_cls.from_dict(dict(item)))
+                except Exception:
+                    continue
+            else:
+                normalized.append(item)
+        result.responses = normalized
     if not getattr(result, "request_id", "") and accepted.get("request_id"):
         result.request_id = str(accepted["request_id"])
     if getattr(result, "message_id", None) is None and accepted.get("message_id") is not None:
         result.message_id = accepted["message_id"]
     if not getattr(result, "started_at", 0.0) and accepted.get("started_at"):
         result.started_at = float(accepted["started_at"])
+    # Fallback v1.2: si el `done` no trae `responses[]`, reconstruirlas desde los
+    # eventos `answered` (una por pregunta).
+    if not getattr(result, "responses", None) and answered:
+        responses: list[Any] = []
+        for index, item in enumerate(answered):
+            payload = dict(item)
+            payload.setdefault("status", "answered")
+            payload.setdefault("index", index)
+            try:
+                responses.append(result_cls.from_dict(payload))
+            except Exception:
+                continue
+        result.responses = responses
+        if getattr(result, "total", None) is None:
+            total_hint = answered[-1].get("total") or len(responses)
+            try:
+                result.total = int(total_hint)
+            except (TypeError, ValueError):
+                result.total = len(responses)
+    responses = getattr(result, "responses", None) or []
+    if responses:
+        first = responses[0]
+        if getattr(result, "total", None) is None:
+            result.total = len(responses)
+        for attr in ("value", "label", "text"):
+            if getattr(result, attr, None) is None and getattr(first, attr, None) is not None:
+                setattr(result, attr, getattr(first, attr))
+        if not getattr(result, "values", None) and getattr(first, "values", None):
+            result.values = list(first.values)
     try:
         if (
             getattr(result, "elapsed", None) is None
@@ -744,30 +790,120 @@ def _result_from_events(events: Iterable[Mapping[str, Any]], result_cls: type) -
     return result
 
 
+def _ask_response_lines(payload: Mapping[str, Any]) -> list[str]:
+    """Líneas humanas de ``responses[]`` (una por pregunta respondida)."""
+    responses = payload.get("responses") or []
+    lines: list[str] = []
+    for index, response in enumerate(responses):
+        if not isinstance(response, Mapping):
+            continue
+        question = str(response.get("question") or response.get("question_id") or "")
+        question = question or f"Pregunta {index + 1}"
+        status = str(response.get("status") or "answered")
+        if status == "answered":
+            shown = _ask_display(response)
+        elif status == "timeout":
+            shown = "⌛ sin respuesta"
+        elif status == "cancelled":
+            shown = "✖ cancelada"
+        else:
+            shown = status
+        lines.append(f"  {index + 1}. {question} → {shown}")
+    return lines
+
+
 def _emit_ask_result(ctx: _Ctx, result: Any) -> int:
     payload = _obj_dict(result)
     status = str(payload.get("status") or "error")
     payload["ok"] = status == "answered"
+    # Esquema estable de responses[]: solo las claves documentadas en el contrato.
+    responses: list[dict[str, Any]] = []
+    for item in payload.get("responses") or []:
+        if not isinstance(item, Mapping):
+            continue
+        values = item.get("values")
+        responses.append(
+            {
+                "question": item.get("question"),
+                "question_id": item.get("question_id"),
+                "index": item.get("index"),
+                "status": item.get("status") or "answered",
+                "value": item.get("value"),
+                "label": item.get("label"),
+                "text": item.get("text"),
+                "values": list(values) if isinstance(values, (list, tuple)) else [],
+                "elapsed": item.get("elapsed"),
+            }
+        )
+    payload["responses"] = responses
+    total = payload.get("total")
+    try:
+        total_int = int(total) if total is not None else len(responses)
+    except (TypeError, ValueError):
+        total_int = len(responses)
+    if total_int:
+        payload["total"] = total_int
+    chained = total_int > 1 or len(responses) > 1
+    response_lines = _ask_response_lines(payload)
 
     def human() -> None:
         elapsed = payload.get("elapsed")
         suffix = f" ({float(elapsed):.1f} s)" if elapsed else ""
         if status == "answered":
-            values = payload.get("values") or []
-            if values:
-                shown = ", ".join(str(item) for item in values)
+            if chained:
+                shown_total = total_int or len(responses)
+                _out_line(
+                    f"{_paint(ctx, '✅', 'green')} Respuestas "
+                    f"({len(responses)}/{shown_total}){suffix}:"
+                )
+                for line in response_lines:
+                    _out_line(line)
             else:
-                label = payload.get("label")
-                text = payload.get("text")
-                value = payload.get("value")
-                shown = str(label or text or value or "")
-                if label and text and str(text) != str(label):
-                    shown = f"{label} — {text}"
-            _out_line(f"{_paint(ctx, '✅', 'green')} Respuesta: {shown}{suffix}")
-        elif status == "timeout":
-            _out_line(f"{_paint(ctx, '⌛', 'yellow')} Sin respuesta (timeout).")
+                _out_line(
+                    f"{_paint(ctx, '✅', 'green')} Respuesta: {_ask_display(payload)}{suffix}"
+                )
         elif status == "cancelled":
-            _out_line(f"{_paint(ctx, '✖', 'yellow')} Pregunta cancelada por el usuario.")
+            if chained:
+                if response_lines:
+                    _out_line(
+                        f"{_paint(ctx, '✖', 'yellow')} Respuestas hasta cancelar "
+                        f"({len(response_lines)}/{total_int or '?'}):"
+                    )
+                    for line in response_lines:
+                        _out_line(line)
+                cancelled_at = payload.get("cancelled_at")
+                try:
+                    where = int(cancelled_at) + 1 if cancelled_at is not None else None
+                except (TypeError, ValueError):
+                    where = None
+                if where is not None:
+                    _out_line(
+                        f"{_paint(ctx, '✖', 'yellow')} Cadena cancelada en la pregunta {where}."
+                    )
+                else:
+                    _out_line(f"{_paint(ctx, '✖', 'yellow')} Cadena cancelada por el usuario.")
+            else:
+                _out_line(f"{_paint(ctx, '✖', 'yellow')} Pregunta cancelada por el usuario.")
+        elif status == "timeout":
+            if chained:
+                if response_lines:
+                    _out_line(
+                        f"{_paint(ctx, '⌛', 'yellow')} Respuestas hasta el timeout "
+                        f"({len(response_lines)}/{total_int or '?'}):"
+                    )
+                    for line in response_lines:
+                        _out_line(line)
+                index = payload.get("index")
+                try:
+                    where = int(index) + 1 if index is not None else None
+                except (TypeError, ValueError):
+                    where = None
+                if where is not None:
+                    _out_line(f"{_paint(ctx, '⌛', 'yellow')} Sin respuesta en la pregunta {where} (timeout).")
+                else:
+                    _out_line(f"{_paint(ctx, '⌛', 'yellow')} Sin respuesta (timeout).")
+            else:
+                _out_line(f"{_paint(ctx, '⌛', 'yellow')} Sin respuesta (timeout).")
         else:
             _out_line(f"{_paint(ctx, '✖', 'red')} Error: {payload.get('error') or 'desconocido'}")
 
@@ -1098,6 +1234,66 @@ _META: dict[str, dict[str, Any]] = {
             "version": "version de tgc",
         },
     },
+    "probe": {
+        "summary": "Pruebas de autenticacion: token del bot y sesion del owner",
+        "description": (
+            "Comprueba que las credenciales funcionan de verdad contra la Bot API.\n"
+            "`probe token` valida key.token con getMe; `probe session` valida\n"
+            "secrets.json y envia un mensaje de prueba al owner (salvo --no-send)."
+        ),
+        "usage": "tgc probe token | tgc probe session [--no-send]",
+        "examples": [
+            "tgc probe token --json",
+            "tgc probe session --json",
+            "tgc probe session --no-send --json",
+        ],
+        "json_output": {"ok": "siempre true", "subcommands": "token | session"},
+    },
+    "probe token": {
+        "summary": "Valida el token guardado con getMe (nunca imprime el token)",
+        "description": (
+            "Lee <home>/key.token (descifrandolo si hace falta) y llama a getMe\n"
+            "en la api_base guardada. Devuelve el bot, el fingerprint y la latencia.\n"
+            "Sale 4 sin token y 7 si la Bot API lo rechaza. No arranca el daemon."
+        ),
+        "usage": "tgc probe token",
+        "examples": ["tgc probe token", "tgc probe token --json"],
+        "json_output": {
+            "ok": "true si el token es valido",
+            "valid": "true",
+            "bot": "{id, username, name} devuelto por getMe",
+            "fingerprint": "sha256:... (nunca el token)",
+            "encrypted": "si key.token esta cifrado",
+            "api_base": "Bot API usada",
+            "elapsed_ms": "latencia de getMe",
+        },
+    },
+    "probe session": {
+        "summary": "Valida la sesion (owner) y prueba el envio al chat destino",
+        "description": (
+            "Comprueba secrets.json (owner + bot), valida el token con getMe y\n"
+            "comprueba que el bot de la sesion coincide con el token. Por defecto\n"
+            "envia un mensaje de prueba al owner; --no-send omite ese envio.\n"
+            "Sale 4 sin sesion, 7 si la Bot API falla y 1 si token y sesion no coinciden."
+        ),
+        "usage": "tgc probe session [--no-send]",
+        "examples": [
+            "tgc probe session",
+            "tgc probe session --json",
+            "tgc probe session --no-send --json",
+        ],
+        "json_output": {
+            "ok": "true si la sesion es valida",
+            "valid": "true",
+            "sent": "si se envio el mensaje de prueba",
+            "message_id": "id del mensaje (null con --no-send)",
+            "chat_id": "chat destino del owner",
+            "owner": "{user_id, chat_id, username}",
+            "bot": "{id, username, name}",
+            "method": "metodo de login",
+            "elapsed_ms": "latencia total de la prueba",
+        },
+    },
     "serve": {
         "summary": "Arranca el daemon (en segundo plano o --foreground)",
         "description": "Arranca el daemon que centraliza el polling del bot. Idempotente si ya corre.",
@@ -1150,36 +1346,64 @@ _META: dict[str, dict[str, Any]] = {
         },
     },
     "ask": {
-        "summary": "Pregunta al owner y espera la respuesta",
+        "summary": "Pregunta al owner (una o varias encadenadas) y espera respuesta",
         "description": (
-            "Envia una pregunta con botones inline y espera la respuesta. Devuelve\n"
-            "status answered|timeout|cancelled y el valor elegido. Con --no-wait\n"
-            "devuelve request_id y sale inmediatamente (recuperable con `tgc wait`)."
+            "Envia una o varias preguntas con botones inline y espera las respuestas.\n"
+            "Cada --next TEXTO encadena otra pregunta; las flags siguientes\n"
+            "(--option/--options/--free-text/--no-free-text/--multi/--timeout/\n"
+            "--header) aplican a esa pregunta. El texto libre esta ACTIVO por defecto\n"
+            "y cada pregunta tiene 'Otra respuesta' y 'Cancelar' (--no-cancel los quita).\n"
+            "Devuelve status answered|timeout|cancelled y responses[] con una entrada\n"
+            "por pregunta. Con --no-wait devuelve request_id (recuperable con `tgc wait`)."
         ),
-        "usage": "tgc ask TEXTO [--option VAL[,ETIQUETA]]... [--options 'a,b,c'] [--free-text] [--multi] [--timeout S] [--header T] [--no-wait]",
+        "usage": (
+            "tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options 'a,b,c'] "
+            "[--next TEXTO [flags...]]... [--free-text|--no-free-text] [--multi] "
+            "[--no-cancel] [--timeout S] [--total-timeout S] [--header T] [--no-wait]"
+        ),
         "examples": [
             "tgc ask '¿Despliego a produccion?' --option si --option no --timeout 600",
-            "tgc ask 'Elige entorno' --option prod,Produccion --option staging,Staging --free-text",
-            "tgc ask '¿Como lo llamo?' --free-text --timeout 120",
+            "tgc ask '¿Entorno?' --option prod,Produccion --option staging,Staging --next '¿Nombre del release?' --no-free-text",
+            "tgc ask '¿Despliego?' --option si --option no --next '¿Aviso al equipo?' --options 'si,no' --next '¿Notas?'",
+            "tgc ask '¿Sigo?' --option si --option no --next '¿Comentario? (texto libre)' --total-timeout 300",
             "tgc ask --json '¿Sigo?' --option si --option no --no-wait",
         ],
         "json_output": {
-            "ok": "true solo si status=answered",
+            "ok": "true solo si status=answered (todas respondidas)",
             "status": "answered|timeout|cancelled|error|pending",
-            "request_id": "id de la pregunta",
-            "value": "valor elegido",
-            "label": "etiqueta mostrada",
-            "text": "texto libre respondido",
-            "values": "valores (--multi)",
-            "elapsed": "segundos hasta la respuesta",
+            "request_id": "id de la cadena",
+            "total": "numero de preguntas",
+            "responses": "[] una por pregunta {question,question_id,index,status,value,label,text,values,elapsed}",
+            "cancelled_at": "indice (0-based) de la pregunta cancelada, o null",
+            "value": "compat v1.1: valor de la primera pregunta",
+            "label": "compat v1.1: etiqueta de la primera pregunta",
+            "text": "compat v1.1: texto libre de la primera pregunta",
+            "values": "valores multi de la primera pregunta",
+            "elapsed": "segundos hasta terminar la cadena",
+            "questions": "solo con --no-wait: [{text,index,id}]",
         },
     },
     "wait": {
-        "summary": "Espera el resultado de una pregunta lanzada con --no-wait",
-        "description": "Recupera la respuesta de un request_id, esperando si hace falta.",
+        "summary": "Espera el resultado de un ask (simple o cadena) lanzado con --no-wait",
+        "description": (
+            "Recupera el AskResult completo de un request_id, esperando si hace\n"
+            "falta. Para cadenas imprime todas las respuestas y devuelve el mismo\n"
+            "JSON que `tgc ask` (con responses[])."
+        ),
         "usage": "tgc wait RID [--timeout S]",
         "examples": ["tgc wait a1b2c3d4", "tgc wait a1b2c3d4 --timeout 120 --json"],
-        "json_output": {"ok": "true solo si status=answered", "status": "answered|timeout|cancelled|error", "request_id": "id", "value": "valor", "label": "etiqueta", "text": "texto", "elapsed": "segundos"},
+        "json_output": {
+            "ok": "true solo si status=answered",
+            "status": "answered|timeout|cancelled|error",
+            "request_id": "id",
+            "total": "numero de preguntas",
+            "responses": "[] una por pregunta",
+            "cancelled_at": "indice cancelado o null",
+            "value": "compat: primera pregunta",
+            "label": "compat: primera pregunta",
+            "text": "compat: primera pregunta",
+            "elapsed": "segundos",
+        },
     },
     "cancel": {
         "summary": "Cancela una pregunta pendiente",
@@ -1300,6 +1524,7 @@ _LEAF_ORDER: list[str] = [
     "unlink",
     "status",
     "doctor",
+    "probe",
     "serve",
     "stop",
     "logs",
@@ -1438,6 +1663,268 @@ def _examples_epilog(name: str) -> str | None:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Parser de preguntas encadenadas (v1.2): --next agrupa flags por pregunta
+# ---------------------------------------------------------------------------
+def _new_ask_question(text: str = "") -> dict[str, Any]:
+    return {
+        "text": text,
+        "options": [],
+        "allow_free_text": True,
+        "multi": False,
+        "timeout": None,
+        "header": None,
+    }
+
+
+def _ask_state(namespace: argparse.Namespace) -> dict[str, Any]:
+    state = getattr(namespace, "_ask_state", None)
+    if not isinstance(state, dict):
+        state = {"questions": []}
+        setattr(namespace, "_ask_state", state)
+    return state
+
+
+def _ask_questions(namespace: argparse.Namespace) -> list[dict[str, Any]]:
+    return _ask_state(namespace)["questions"]
+
+
+def _ask_current_question(namespace: argparse.Namespace) -> dict[str, Any]:
+    questions = _ask_questions(namespace)
+    if not questions:
+        questions.append(_new_ask_question())
+    return questions[-1]
+
+
+class _AskTextAction(argparse.Action):
+    """Posicional ``TEXTO``: texto de la primera pregunta."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        if values is None:
+            return
+        text = str(values).strip()
+        if not text:
+            raise argparse.ArgumentError(self, "el texto de la pregunta no puede estar vacio")
+        questions = _ask_questions(namespace)
+        if not questions:
+            questions.append(_new_ask_question(text))
+            return
+        if not questions[0].get("text"):
+            questions[0]["text"] = text
+            return
+        raise argparse.ArgumentError(self, "has indicado dos veces el texto de la primera pregunta")
+
+
+class _AskNextAction(argparse.Action):
+    """``--next TEXTO``: añade otra pregunta a la cadena."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        text = str(values or "").strip()
+        if not text:
+            raise argparse.ArgumentError(
+                self, "--next requiere el texto de la siguiente pregunta"
+            )
+        questions = _ask_questions(namespace)
+        if not questions or not questions[-1].get("text"):
+            raise argparse.ArgumentError(
+                self,
+                "--next necesita una pregunta anterior con texto (tgc ask TEXTO --next TEXTO)",
+            )
+        questions.append(_new_ask_question(text))
+
+
+class _AskOptionAction(argparse.Action):
+    """``--option VAL[,ETIQUETA]``: opción de la pregunta actual."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        raw = str(values or "").strip()
+        if not raw:
+            raise argparse.ArgumentError(self, "--option requiere un valor")
+        if "," in raw:
+            value, label = raw.split(",", 1)
+            value = value.strip()
+            label = label.strip() or value
+        else:
+            value = label = raw
+        if not value:
+            raise argparse.ArgumentError(self, "--option tiene un valor vacio")
+        question = _ask_current_question(namespace)
+        question["options"].append({"label": label, "value": value})
+
+
+class _AskOptionsAction(argparse.Action):
+    """``--options "a,b,c"``: opciones simples de la pregunta actual."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        pieces = [piece.strip() for piece in str(values or "").split(",") if piece.strip()]
+        if not pieces:
+            raise argparse.ArgumentError(self, "--options requiere al menos una opcion")
+        question = _ask_current_question(namespace)
+        for piece in pieces:
+            question["options"].append({"label": piece, "value": piece})
+
+
+class _AskFlagAction(argparse.Action):
+    """Flag booleano que se aplica a la pregunta actual (--free-text, --multi)."""
+
+    def __init__(self, option_strings, dest, *, field: str = "", value: bool = True, **kwargs):
+        self._ask_field = field
+        self._ask_value = value
+        kwargs.setdefault("nargs", 0)
+        kwargs.setdefault("default", argparse.SUPPRESS)
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        question = _ask_current_question(namespace)
+        question[self._ask_field] = self._ask_value
+
+
+class _AskTimeoutAction(argparse.Action):
+    """``--timeout S`` por pregunta."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        try:
+            timeout = float(values)
+        except (TypeError, ValueError) as exc:
+            raise argparse.ArgumentError(self, "timeout invalido") from exc
+        if timeout <= 0:
+            raise argparse.ArgumentError(self, "el timeout debe ser mayor que 0")
+        question = _ask_current_question(namespace)
+        question["timeout"] = timeout
+
+
+class _AskHeaderAction(argparse.Action):
+    """``--header TEXTO`` por pregunta."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        question = _ask_current_question(namespace)
+        text = str(values or "").strip()
+        question["header"] = text or None
+
+
+def _asked_questions_payload(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Valida el estado del parser y devuelve los dicts ``AskQuestion``."""
+    questions = _ask_questions(args)
+    if not questions:
+        raise UsageError("Falta la pregunta: usa `tgc ask TEXTO` (o encadena con --next).")
+    no_cancel = bool(getattr(args, "no_cancel", False))
+    payload: list[dict[str, Any]] = []
+    for index, question in enumerate(questions):
+        text = str(question.get("text") or "").strip()
+        if not text:
+            raise UsageError(f"La pregunta {index + 1} no tiene texto.")
+        options = [dict(option) for option in question.get("options") or []]
+        if question.get("multi") and not options:
+            raise UsageError(
+                f"--multi requiere al menos una opcion en la pregunta {index + 1}."
+            )
+        item: dict[str, Any] = {
+            "id": str(question.get("id") or f"q{index + 1}"),
+            "text": text,
+            "options": options,
+            "allow_free_text": bool(question.get("allow_free_text", True)),
+            "multi": bool(question.get("multi", False)),
+            "allow_cancel": not no_cancel,
+        }
+        if question.get("timeout") is not None:
+            item["timeout"] = float(question["timeout"])
+        if question.get("header"):
+            item["header"] = str(question["header"])
+        payload.append(item)
+    return payload
+
+
+def _ask_display(data: Mapping[str, Any]) -> str:
+    """Texto legible de una respuesta (label/text/values)."""
+    values = data.get("values")
+    if isinstance(values, (list, tuple)) and values:
+        return ", ".join(str(item) for item in values)
+    label = data.get("label")
+    text = data.get("text")
+    if label and text and str(label) != str(text):
+        return f"{label} — {text}"
+    return str(label or text or data.get("value") or "")
+
+
+def _ask_progress(ctx: _Ctx, event: Mapping[str, Any], questions: list[dict[str, Any]] | None) -> None:
+    """Progreso humano de una cadena (una línea por respuesta a stderr)."""
+    name = str(event.get("event") or "")
+    data = event.get("data")
+    if not isinstance(data, Mapping):
+        return
+    total = data.get("total")
+    index = data.get("index")
+    try:
+        total_int = int(total) if total is not None else (len(questions) if questions else 0)
+    except (TypeError, ValueError):
+        total_int = 0
+    if total_int <= 1:
+        return
+    try:
+        index_int = int(index) if index is not None else 0
+    except (TypeError, ValueError):
+        index_int = 0
+    if name == "answered":
+        question_text = ""
+        if questions and 0 <= index_int < len(questions):
+            question_text = str(questions[index_int].get("text") or "")
+        question_text = question_text or str(data.get("question") or "")
+        ctx.progress(
+            f"Pregunta {index_int + 1}/{total_int}: {question_text} → {_ask_display(data)}"
+        )
+    elif name == "timeout":
+        ctx.progress(f"⌛ Sin respuesta en la pregunta {index_int + 1}/{total_int}.")
+    elif name == "cancelled":
+        cancelled_at = data.get("cancelled_at")
+        try:
+            cancelled_index = int(cancelled_at) if cancelled_at is not None else index_int
+        except (TypeError, ValueError):
+            cancelled_index = index_int
+        ctx.progress(f"✖ Cadena cancelada en la pregunta {cancelled_index + 1}/{total_int}.")
+
+
+def _ask_stream_events(
+    ctx: _Ctx,
+    op: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    timeout: float | None = None,
+    questions: list[dict[str, Any]] | None = None,
+    progress: bool = True,
+    retries: int = 1,
+) -> list[dict[str, Any]]:
+    """Consume el stream de un ask mostrando el progreso de cada pregunta."""
+    transport = _require_module("transport")
+    attempt = 0
+    while True:
+        client = None
+        events: list[dict[str, Any]] = []
+        try:
+            client = transport.Client(ctx.paths, auto_start=ctx.auto_start)
+            stream = client.stream(op, dict(params or {}), timeout=timeout)
+            for event in stream:
+                if not isinstance(event, Mapping):
+                    continue
+                item = dict(event)
+                events.append(item)
+                if progress:
+                    _ask_progress(ctx, item, questions)
+            return events
+        except Exception as exc:
+            if attempt < retries and not events and _is_transport_failure(exc):
+                attempt += 1
+                ctx.progress("Reconectando con el daemon...")
+                time.sleep(0.4)
+                continue
+            raise
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construye el parser argparse completo (sin efectos colaterales)."""
     global _COMMON_PARSER
@@ -1557,6 +2044,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_sub(subparsers, "status", parents)
     _add_sub(subparsers, "doctor", parents)
+    probe = _add_sub(subparsers, "probe", parents)
+    probe_sub = probe.add_subparsers(
+        dest="probe_command", title="subcomandos", metavar="SUBCOMANDO", parser_class=_Parser
+    )
+    _add_sub(probe_sub, "probe token", parents, parser_name="token")
+    probe_session = _add_sub(probe_sub, "probe session", parents, parser_name="session")
+    probe_session.add_argument(
+        "--no-send",
+        action="store_true",
+        help="validar la sesion sin enviar el mensaje de prueba al owner",
+    )
+
     serve = _add_sub(subparsers, "serve", parents)
     serve.add_argument("--foreground", action="store_true", help="ejecutar en primer plano (logs en la terminal)")
     _add_sub(subparsers, "stop", parents)
@@ -1579,13 +2078,84 @@ def build_parser() -> argparse.ArgumentParser:
 
     # -- preguntas ---------------------------------------------------------
     ask = _add_sub(subparsers, "ask", parents)
-    ask.add_argument("text", help="texto de la pregunta")
-    ask.add_argument("--option", action="append", default=[], metavar="VAL[,ETIQUETA]", help="opcion del boton (repetible)")
-    ask.add_argument("--options", action="append", default=[], metavar="a,b,c", help="lista de opciones separadas por comas")
-    ask.add_argument("--free-text", action="store_true", help="permitir respuesta de texto libre")
-    ask.add_argument("--multi", action="store_true", help="permitir elegir varias opciones")
-    ask.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera (por defecto {int(DEFAULT_ASK_TIMEOUT)})")
-    ask.add_argument("--header", metavar="T", help="texto de cabecera antes de la pregunta")
+    ask.add_argument(
+        "text",
+        nargs="?",
+        action=_AskTextAction,
+        metavar="TEXTO",
+        help="texto de la pregunta (la primera; usa --next para encadenar mas)",
+    )
+    ask.add_argument(
+        "--option",
+        action=_AskOptionAction,
+        dest="ask_option",
+        metavar="VAL[,ETIQUETA]",
+        help="opcion del boton de la pregunta actual (repetible)",
+    )
+    ask.add_argument(
+        "--options",
+        action=_AskOptionsAction,
+        dest="ask_options",
+        metavar="a,b,c",
+        help="lista de opciones de la pregunta actual separadas por comas",
+    )
+    ask.add_argument(
+        "--next",
+        action=_AskNextAction,
+        dest="ask_next",
+        metavar="TEXTO",
+        help="encadena otra pregunta; las flags siguientes aplican a ella",
+    )
+    ask.add_argument(
+        "--free-text",
+        action=_AskFlagAction,
+        field="allow_free_text",
+        value=True,
+        dest="ask_free_text",
+        help="permitir respuesta escrita (ya es el comportamiento por defecto)",
+    )
+    ask.add_argument(
+        "--no-free-text",
+        action=_AskFlagAction,
+        field="allow_free_text",
+        value=False,
+        dest="ask_no_free_text",
+        help="solo permitir responder con las opciones",
+    )
+    ask.add_argument(
+        "--multi",
+        action=_AskFlagAction,
+        field="multi",
+        value=True,
+        dest="ask_multi",
+        help="permitir elegir varias opciones (boton Listo)",
+    )
+    ask.add_argument(
+        "--timeout",
+        action=_AskTimeoutAction,
+        dest="ask_timeout",
+        type=float,
+        metavar="S",
+        help=f"timeout de la pregunta actual (por defecto {int(DEFAULT_ASK_TIMEOUT)} s)",
+    )
+    ask.add_argument(
+        "--header",
+        action=_AskHeaderAction,
+        dest="ask_header",
+        metavar="T",
+        help="texto de cabecera de la pregunta actual",
+    )
+    ask.add_argument(
+        "--no-cancel",
+        action="store_true",
+        help="no mostrar el boton Cancelar en ninguna pregunta",
+    )
+    ask.add_argument(
+        "--total-timeout",
+        type=float,
+        metavar="S",
+        help="timeout maximo de toda la cadena de preguntas",
+    )
     ask.add_argument("--no-wait", action="store_true", help="no esperar: imprime request_id y sale")
 
     wait = _add_sub(subparsers, "wait", parents)
@@ -1753,6 +2323,8 @@ def _capabilities_payload() -> dict[str, Any]:
         }
         if name == "set":
             entry["subcommands"] = _describe_subcommands(["set token", "set api-base"])
+        if name == "probe":
+            entry["subcommands"] = _describe_subcommands(["probe token", "probe session"])
         commands.append(entry)
     exit_codes = [
         {"code": code, "name": name, "description": _EXIT_DESCRIPTIONS.get(code, "")}
@@ -3101,6 +3673,207 @@ def _cmd_doctor(ctx: _Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# Comandos: pruebas de credenciales (probe)
+# ---------------------------------------------------------------------------
+def _probe_api_base(ctx: _Ctx, session: Mapping[str, Any]) -> str:
+    """api_base efectiva para probe: entorno > secrets.json > link > default."""
+    link = None
+    config = _optional_module("config")
+    if config is not None:
+        try:
+            link = config.load_link(ctx.paths)
+        except Exception:
+            link = None
+    return (
+        str(os.environ.get(ENV_API_BASE) or "").strip()
+        or str(session.get("api_base") or "").strip()
+        or str(getattr(link, "api_base", None) or "").strip()
+        or API_BASE_DEFAULT
+    )
+
+
+def _probe_client(ctx: _Ctx, token: str, api_base: str) -> Any:
+    api = _require_module("api")
+    return api.TelegramAPI(token, base_url=api_base, timeout=10.0, retries=1)
+
+
+def _probe_bot(me: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": me.get("id"),
+        "username": me.get("username"),
+        "name": me.get("first_name"),
+    }
+
+
+def _cmd_probe(ctx: _Ctx, args: argparse.Namespace) -> int:
+    subcommand = getattr(args, "probe_command", None)
+    if subcommand == "token":
+        return _cmd_probe_token(ctx, args)
+    if subcommand == "session":
+        return _cmd_probe_session(ctx, args)
+    raise UsageError("`tgc probe` requiere un subcomando: token o session.")
+
+
+def _cmd_probe_token(ctx: _Ctx, args: argparse.Namespace) -> int:
+    session = _session_summary(ctx)
+    token = _load_saved_token(ctx)
+    if not token:
+        raise CliError(
+            "not_linked",
+            "No hay token del bot guardado. Ejecuta `tgc set token` antes de probarlo.",
+            EXIT_NOT_LINKED,
+        )
+    api_base = _probe_api_base(ctx, session)
+    started = time.monotonic()
+    try:
+        me = _probe_client(ctx, token, api_base).get_me() or {}
+    except Exception as exc:
+        raise CliError(
+            "telegram",
+            f"getMe fallo con {api_base}: {_redact(exc)}",
+            EXIT_TELEGRAM,
+        ) from exc
+    elapsed_ms = int(round((time.monotonic() - started) * 1000))
+    if not isinstance(me, Mapping) or not me.get("id"):
+        raise CliError("telegram", "getMe no devolvio un bot valido.", EXIT_TELEGRAM)
+
+    fingerprint = session.get("token_fingerprint")
+    if not fingerprint:
+        config = _optional_module("config")
+        fn = getattr(config, "token_fingerprint", None) if config is not None else None
+        if callable(fn):
+            try:
+                fingerprint = fn(token)
+            except Exception:
+                fingerprint = None
+    info = _paths_info(ctx)
+    payload = {
+        "ok": True,
+        "valid": True,
+        "kind": "token",
+        "bot": _probe_bot(me),
+        "fingerprint": fingerprint,
+        "encrypted": bool(session.get("token_encrypted")),
+        "api_base": api_base,
+        "token_file": info["token_file"],
+        "elapsed_ms": elapsed_ms,
+    }
+
+    def human() -> None:
+        bot = payload["bot"]
+        username = bot.get("username") or "?"
+        _out_line(f"{_paint(ctx, '✅', 'green')} Token valido: @{username} (id {bot.get('id') or '?'})")
+        _out_line(f"  Fingerprint: {fingerprint or '?'}")
+        _out_line(f"  Bot API: {api_base} · getMe {elapsed_ms} ms")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
+def _cmd_probe_session(ctx: _Ctx, args: argparse.Namespace) -> int:
+    session = _session_summary(ctx)
+    owner = session.get("owner")
+    if not session.get("logged_in") or not isinstance(owner, Mapping) or not owner.get("chat_id"):
+        raise CliError(
+            "not_linked",
+            "No hay sesion iniciada con owner. Ejecuta `tgc login` (o `tgc link`).",
+            EXIT_NOT_LINKED,
+        )
+    token = _load_saved_token(ctx)
+    if not token or not session.get("token_present"):
+        raise CliError(
+            "not_linked",
+            "Falta el token del bot guardado. Ejecuta `tgc set token`.",
+            EXIT_NOT_LINKED,
+        )
+    try:
+        chat_id = int(owner["chat_id"])
+    except (TypeError, ValueError) as exc:
+        raise CliError(
+            "not_linked",
+            "La sesion no tiene un chat_id de owner valido; ejecuta `tgc login --force`.",
+            EXIT_NOT_LINKED,
+        ) from exc
+
+    api_base = _probe_api_base(ctx, session)
+    client = _probe_client(ctx, token, api_base)
+    started = time.monotonic()
+    try:
+        me = client.get_me() or {}
+    except Exception as exc:
+        raise CliError(
+            "telegram",
+            f"getMe fallo con {api_base}: {_redact(exc)}",
+            EXIT_TELEGRAM,
+        ) from exc
+    if not isinstance(me, Mapping) or not me.get("id"):
+        raise CliError("telegram", "getMe no devolvio un bot valido.", EXIT_TELEGRAM)
+
+    bot = _probe_bot(me)
+    saved_bot = session.get("bot") if isinstance(session.get("bot"), Mapping) else {}
+    saved_id = saved_bot.get("id")
+    saved_username = saved_bot.get("username")
+    same_id = not saved_id or str(saved_id) == str(me.get("id"))
+    same_username = not saved_username or str(saved_username).lower() == str(me.get("username") or "").lower()
+    if not (same_id and same_username):
+        raise CliError(
+            "session",
+            "El bot de la sesion no coincide con el token guardado; ejecuta `tgc login --force`.",
+            EXIT_ERROR,
+        )
+
+    sent = False
+    message_id = None
+    if not getattr(args, "no_send", False):
+        try:
+            message = client.send_message(
+                chat_id, "tgc probe session: prueba de sesion"
+            )
+        except Exception as exc:
+            raise CliError(
+                "telegram",
+                f"La sesion no pudo enviar al owner (chat {chat_id}): {_redact(exc)}",
+                EXIT_TELEGRAM,
+            ) from exc
+        sent = True
+        message_id = message.get("message_id") if isinstance(message, Mapping) else None
+    elapsed_ms = int(round((time.monotonic() - started) * 1000))
+    payload: dict[str, Any] = {
+        "ok": True,
+        "valid": True,
+        "kind": "session",
+        "sent": sent,
+        "message_id": message_id,
+        "chat_id": chat_id,
+        "owner": {
+            "user_id": owner.get("user_id"),
+            "chat_id": chat_id,
+            "username": owner.get("username"),
+        },
+        "bot": bot,
+        "method": session.get("method"),
+        "logged_in_at": session.get("logged_in_at"),
+        "token_fingerprint": session.get("token_fingerprint"),
+        "api_base": api_base,
+        "elapsed_ms": elapsed_ms,
+    }
+
+    def human() -> None:
+        target = f"@{owner.get('username')}" if owner.get("username") else f"chat {chat_id}"
+        _out_line(
+            f"{_paint(ctx, '✅', 'green')} Sesion valida: @{bot.get('username') or '?'} → {target}"
+        )
+        _out_line(f"  Metodo: {payload['method'] or '?'} · api_base {api_base}")
+        if sent:
+            _out_line(f"  Mensaje de prueba enviado (id {message_id}).")
+        else:
+            _out_line("  Sin envio (--no-send): token y sesion coinciden.")
+
+    _emit(ctx, payload, human)
+    return EXIT_OK
+
+
 def _cmd_serve(ctx: _Ctx, args: argparse.Namespace) -> int:
     paths = ctx.paths
     daemon_module = _optional_module("daemon")
@@ -3319,85 +4092,110 @@ def _cmd_send(ctx: _Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _build_ask_options(args: argparse.Namespace) -> list[dict[str, Any]]:
-    raw_values: list[str] = []
-    for raw in getattr(args, "option", []) or []:
-        raw_values.append(str(raw))
-    for chunk in getattr(args, "options", []) or []:
-        for piece in str(chunk).split(","):
-            if piece.strip():
-                raw_values.append(piece.strip())
-    options: list[AskOption] = []
-    for raw in raw_values:
-        value = raw.strip()
-        if not value:
-            continue
-        if "," in value:
-            raw_value, raw_label = value.split(",", 1)
-            raw_value = raw_value.strip()
-            label = raw_label.strip() or raw_value
-            options.append(AskOption(label=label, value=raw_value))
-        else:
-            options.append(AskOption(label=value, value=value))
-    if getattr(args, "multi", False) and not options:
-        raise UsageError("--multi requiere al menos una opcion (--option o --options).")
-    return [dataclasses.asdict(option) for option in options]
-
-
 def _cmd_ask(ctx: _Ctx, args: argparse.Namespace) -> int:
-    options = _build_ask_options(args)
-    timeout = (
-        float(args.timeout)
-        if getattr(args, "timeout", None) is not None
-        else float(ctx.settings.default("ask_timeout", DEFAULT_ASK_TIMEOUT))
-    )
-    if timeout <= 0:
-        raise UsageError("--timeout debe ser mayor que 0.")
+    questions = _asked_questions_payload(args)
+    default_timeout = float(ctx.settings.default("ask_timeout", DEFAULT_ASK_TIMEOUT))
+    if default_timeout <= 0:
+        default_timeout = float(DEFAULT_ASK_TIMEOUT)
+    total_timeout = getattr(args, "total_timeout", None)
+    if total_timeout is not None:
+        total_timeout = float(total_timeout)
+        if total_timeout <= 0:
+            raise UsageError("--total-timeout debe ser mayor que 0.")
     _require_linked(ctx)
-    params: dict[str, Any] = {"text": args.text, "options": options, "timeout": timeout}
-    params["allow_free_text"] = bool(getattr(args, "free_text", False)) or not options
-    if getattr(args, "multi", False):
-        params["multi"] = True
-    if getattr(args, "header", None):
-        params["header"] = args.header
+    total = len(questions)
+    allow_cancel = not bool(getattr(args, "no_cancel", False))
+    first = questions[0]
+    params: dict[str, Any] = {
+        "questions": questions,
+        "timeout": default_timeout,
+        "allow_cancel": allow_cancel,
+        # Compat: primera pregunta tambien en campos sueltos (daemons v1.1).
+        "text": first["text"],
+        "options": first["options"],
+        "allow_free_text": first["allow_free_text"],
+        "multi": first["multi"],
+    }
+    if first.get("header"):
+        params["header"] = first["header"]
+    if total_timeout is not None:
+        params["total_timeout"] = total_timeout
 
     if getattr(args, "no_wait", False):
         data = _ipc_call(ctx, Op.ASK_START, params, timeout=30.0)
+        try:
+            reported_total = int(data.get("total") or total)
+        except (TypeError, ValueError):
+            reported_total = total
         payload = {
             "ok": True,
             "status": "pending",
             "request_id": data.get("request_id"),
             "message_id": data.get("message_id"),
+            "total": reported_total,
+            "questions": [
+                {"text": question["text"], "index": index, "id": question["id"]}
+                for index, question in enumerate(questions)
+            ],
         }
 
         def human() -> None:
-            _out_line(f"{_paint(ctx, '✅', 'green')} Pregunta enviada: {payload['request_id']}")
-            _out_line(f"  Recoge la respuesta con: tgc wait {payload['request_id']}")
-            _out_line("  (tambien puedes verla con `tgc pending`)")
+            if reported_total > 1:
+                _out_line(
+                    f"{_paint(ctx, '✅', 'green')} {reported_total} preguntas enviadas: "
+                    f"{payload['request_id']}"
+                )
+            else:
+                _out_line(
+                    f"{_paint(ctx, '✅', 'green')} Pregunta enviada: {payload['request_id']}"
+                )
+            _out_line(f"  Recoge las respuestas con: tgc wait {payload['request_id']}")
+            _out_line("  (tambien puedes verlas con `tgc pending`)")
 
         _emit(ctx, payload, human)
         return EXIT_OK
 
-    ctx.progress("Pregunta enviada. Esperando respuesta...")
-    events = _ipc_stream_events(ctx, Op.ASK, params, timeout=timeout + 30.0)
+    if total > 1:
+        ctx.progress(f"Enviadas {total} preguntas encadenadas. Esperando respuestas...")
+    else:
+        ctx.progress("Pregunta enviada. Esperando respuesta...")
+    if total_timeout is not None:
+        stream_timeout: float | None = total_timeout + 30.0
+    elif total == 1:
+        stream_timeout = default_timeout + 30.0
+    else:
+        stream_timeout = None
+    events = _ask_stream_events(
+        ctx,
+        Op.ASK,
+        params,
+        timeout=stream_timeout,
+        questions=questions,
+        progress=total > 1,
+    )
     result = _result_from_events(events, AskResult)
+    if getattr(result, "total", None) is None:
+        result.total = total
     return _emit_ask_result(ctx, result)
 
 
 def _cmd_wait(ctx: _Ctx, args: argparse.Namespace) -> int:
     _require_linked(ctx)
     params: dict[str, Any] = {"request_id": args.rid}
+    wait_timeout: float | None = None
     if getattr(args, "timeout", None) is not None:
-        timeout = float(args.timeout)
-        if timeout <= 0:
+        wait_timeout = float(args.timeout)
+        if wait_timeout <= 0:
             raise UsageError("--timeout debe ser mayor que 0.")
-        params["timeout"] = timeout
+        params["timeout"] = wait_timeout
     ctx.progress(f"Esperando la respuesta de {args.rid}...")
-    events = _ipc_stream_events(
+    events = _ask_stream_events(
         ctx,
         Op.ASK_RESULT,
         params,
-        timeout=(params.get("timeout", 0) + 30.0) if params.get("timeout") else None,
+        timeout=(wait_timeout + 30.0) if wait_timeout else None,
+        questions=None,
+        progress=True,
     )
     result = _result_from_events(events, AskResult)
     return _emit_ask_result(ctx, result)
@@ -3950,6 +4748,7 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "unlink": _cmd_unlink,
     "status": _cmd_status,
     "doctor": _cmd_doctor,
+    "probe": _cmd_probe,
     "serve": _cmd_serve,
     "stop": _cmd_stop,
     "logs": _cmd_logs,
@@ -3981,6 +4780,8 @@ def _resolve_handler(args: argparse.Namespace) -> Callable[[_Ctx, argparse.Names
         raise UsageError("`tgc set` requiere un subcomando: token o api-base.")
     if command == "config" and not getattr(args, "config_command", None):
         raise UsageError("`tgc config` requiere un subcomando: show, get o set.")
+    if command == "probe" and not getattr(args, "probe_command", None):
+        raise UsageError("`tgc probe` requiere un subcomando: token o session.")
     handler = _HANDLERS.get(str(command))
     if handler is None:
         raise UsageError(f"Comando desconocido: {command}")

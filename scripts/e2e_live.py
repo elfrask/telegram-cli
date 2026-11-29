@@ -160,17 +160,21 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"  OK: message_ids={data.get('message_ids')}")
 
-    # 4) ask real (requiere que el humano pulse un botón)
-    _banner("4/6 · Pregunta real: PULSA un botón en tu móvil ahora")
+    # 4) ask real encadenado (requiere que el humano pulse botones)
+    _banner("4/6 · Preguntas encadenadas: responde las 2 en tu móvil")
     proc = _cli(env, "ask", "¿Funciona telegram-cli?",
                 "--option", "si,Sí, funciona", "--option", "no,No funciona",
+                "--next", "¿Te gusta el formato de preguntas encadenadas?",
+                "--option", "si,Sí", "--option", "no,No",
                 "--timeout", str(int(args.timeout)))
     data = _json(proc)
-    if proc.returncode != 0 or data.get("status") != "answered":
+    responses = data.get("responses") or []
+    if proc.returncode != 0 or data.get("status") != "answered" or len(responses) < 2:
         failures.append("ask")
         print(f"  ERROR/tiempo agotado: {proc.returncode}: {data}")
     else:
-        print(f"  OK: respuesta={data.get('value')} en {data.get('elapsed'):.1f}s")
+        print("  OK: respuestas -> " + ", ".join(
+            f"{r.get('question')}: {r.get('value') or r.get('text')}" for r in responses))
 
     # 5) status/doctor y 6) notify + limpieza
     _banner("5/6 · Diagnóstico (status/doctor)")

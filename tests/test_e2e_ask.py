@@ -47,7 +47,9 @@ def test_ask_options_click_answered(linked_ctx: TgcContext, shared_fake) -> None
     try:
         sent = _ask_message(shared_fake, mark, since)
         labels = [button["text"] for row in sent["markup"]["inline_keyboard"] for button in row]
-        assert labels == ["Sí", "No"]
+        # v1.1: solo opciones. v1.2 añade "✍️ Otra respuesta" y "✖ Cancelar"
+        # (texto libre por defecto), así que se comprueban las opciones al inicio.
+        assert labels[:2] == ["Sí", "No"], labels
         click(shared_fake, sent, index=1)  # valor "no"
         result = process.wait(timeout=CMD_TIMEOUT)
     except BaseException:

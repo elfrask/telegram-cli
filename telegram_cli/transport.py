@@ -707,7 +707,7 @@ class Connection:
         self._send_lock = threading.Lock()
         self._conn_lock = threading.RLock()
         self._subscriptions: set[int] = set()
-        self.all_updates = True
+        self.all_updates = False  # solo ``subscribe`` (set_subscriptions) lo activa
         self.last_sent = time.monotonic()
         self._writer = threading.Thread(
             target=self._writer_loop, name=f"ipc-writer-{address[1]}", daemon=True
@@ -1037,13 +1037,12 @@ class IPCServer:
         for connection in connections:
             if connection.closed:
                 continue
-            if targets is not None:
-                subscriptions = connection.subscriptions
-                if (
-                    not connection.all_updates
-                    and subscriptions
-                    and not (subscriptions & targets)
-                ):
+            subscriptions = connection.subscriptions
+            if not connection.all_updates:
+                # Solo las conexiones suscritas reciben broadcasts.
+                if not subscriptions:
+                    continue
+                if targets is not None and not (subscriptions & targets):
                     continue
             connection.push(event, data)
             pushed += 1

@@ -6,8 +6,9 @@ hablar contigo desde Telegram:
 
 - 📨 **Enviar mensajes, reportes, archivos, fotos y vídeos** con un comando.
 - ✅ **Avisar de que ha terminado** una tarea (`tgc notify done …`).
-- ❓ **Preguntar y esperar tu respuesta** con botones (`tgc ask …`), incluso
-  durante horas, sin bloquear su propia terminal.
+- ❓ **Preguntar y esperar tu respuesta** con botones, **encadenando varias
+  preguntas en un solo comando** (`tgc ask … --next …`), pudiendo siempre
+  responder escribiendo o cancelar el proceso.
 - 🧭 **Menús encadenados** con navegación, "Atrás" y "Cancelar" editando el mismo
   mensaje (`tgc menu --file panel.yaml`).
 - 📋 **Formularios** de varias preguntas con opciones, validación y resumen
@@ -135,9 +136,11 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc logout [--all]` | Borra la sesión (conservando el token salvo `--all`) |
 | `tgc link` | Atajo: set token + login en un paso |
 | `tgc status`, `tgc doctor` | Estado y diagnóstico (sesión, archivos, permisos) |
+| `tgc probe token`, `tgc probe session` | Comprueba de verdad que token/sesión funcionan contra la Bot API |
+| `tgc probe token` / `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
 | `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |
 | `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos |
-| `tgc ask TEXTO [--option …] [--free-text]` | Pregunta y **espera** la respuesta |
+| `tgc ask TEXTO [--option …] [--next …]` | Preguntas y **espera** tus respuestas (varias en un comando; botones, texto libre o cancelar) |
 | `tgc wait RID` / `tgc cancel RID` / `tgc pending` | Recuperar/cancelar preguntas |
 | `tgc menu --file panel.yaml` | Menú encadenado con botones |
 | `tgc form --file briefing.yaml` | Formulario multi-pregunta |
@@ -149,11 +152,12 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 
 ### Preguntar y esperar (lo importante)
 
+Una pregunta suelta:
+
 ```bash
 tgc ask "¿Despliego a producción?" \
   --option "si,Sí, adelante" \
   --option "no,Mejor no" \
-  --free-text \
   --timeout 900 --json
 ```
 
@@ -161,9 +165,33 @@ tgc ask "¿Despliego a producción?" \
 {"ok":true,"status":"answered","request_id":"ab12cd34","value":"si","label":"Sí, adelante","elapsed":42.1}
 ```
 
-Si no respondes a tiempo: `{"status":"timeout"}` y exit code `3`. Si el agente
-no puede quedarse esperando: `--no-wait` devuelve un `request_id` y luego
-`tgc wait <id>` recupera la respuesta (sobrevive a reinicios del proceso).
+**Varias preguntas en un solo comando** (como un agente normal): cada `--next`
+añade una pregunta con sus propias opciones; si no respondes con un botón, **escribe
+la respuesta** (siempre habilitado, `--no-free-text` para desactivarlo) y **cancela**
+cuando quieras (botón ✖, `/cancel` o escribiendo `cancelar`):
+
+```bash
+tgc ask "¿Despliego a producción?" --option si --option no \
+        --next "¿A qué entorno?" --option staging --option production \
+        --next "¿Alguna nota para el equipo?" --timeout 900 --json
+```
+
+```json
+{"ok":true,"status":"answered","request_id":"a1b2c3d4","total":3,
+ "responses":[
+   {"index":0,"question":"¿Despliego a producción?","status":"answered","value":"si","label":"si"},
+   {"index":1,"question":"¿A qué entorno?","status":"answered","value":"production","label":"production"},
+   {"index":2,"question":"¿Alguna nota para el equipo?","status":"answered","text":"avisa a soporte"}],
+ "value":"si","label":"si"}
+```
+
+Cada pregunta se envía como mensaje propio con botones; al responderla se edita ese
+mensaje (sin ensuciar el chat) y aparece la siguiente. `--timeout` es por pregunta
+y `--total-timeout` acota la cadena entera. Si cancelas a mitad, el JSON devuelve
+`status:"cancelled"`, `cancelled_at` y las respuestas ya dadas (exit 3).
+
+Si el agente no puede quedarse esperando: `--no-wait` devuelve un `request_id` y
+luego `tgc wait <id>` recupera la respuesta (sobrevive a reinicios del proceso).
 
 ### Menús encadenados
 

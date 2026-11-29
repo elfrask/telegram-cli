@@ -61,7 +61,11 @@ __all__ = [
     "ActionsSettings",
     "Settings",
     "AskOption",
+    "AskQuestion",
     "AskResult",
+    "ASK_INDEX_CANCEL",
+    "ASK_INDEX_TEXT",
+    "ASK_INDEX_DONE",
     "MenuOption",
     "MenuNode",
     "MenuSpec",
@@ -83,7 +87,7 @@ __all__ = [
     "now",
 ]
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Configuracion por entorno
@@ -395,6 +399,13 @@ class Settings:
 # ---------------------------------------------------------------------------
 # Preguntas (ask)
 # ---------------------------------------------------------------------------
+# Indices reservados en el ``callback_data`` de las preguntas ("tgc:<rid>:<idx>"):
+# los opciones usan 0..N-1; estos son los botones de control de cada pregunta.
+ASK_INDEX_CANCEL = -1   # "✖ Cancelar": aborta la cadena y devuelve lo respondido
+ASK_INDEX_TEXT = -2     # "✍️ Otra respuesta": el siguiente texto libre es la respuesta
+ASK_INDEX_DONE = -3     # "✅ Listo": cierra una pregunta multi-seleccion
+
+
 @dataclass
 class AskOption:
     label: str
@@ -412,6 +423,51 @@ class AskOption:
 
 
 @dataclass
+class AskQuestion:
+    """Una pregunta de una cadena de ``tgc ask`` (v1.2).
+
+    ``allow_free_text`` es ``True`` por defecto: el usuario SIEMPRE puede
+    responder escribiendo (además de pulsar una opción) y siempre hay un botón
+    "✖ Cancelar" salvo que el llamante lo desactive explícitamente.
+    """
+
+    id: str = ""
+    text: str = ""
+    options: list[AskOption] = field(default_factory=list)
+    allow_free_text: bool = True
+    multi: bool = False
+    timeout: float | None = None   # override del timeout global de la cadena
+    header: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "AskQuestion":
+        if not data:
+            return cls()
+        options: list[AskOption] = []
+        for raw in data.get("options") or []:
+            if isinstance(raw, str):
+                options.append(AskOption(label=raw, value=raw))
+            elif isinstance(raw, Mapping):
+                options.append(
+                    AskOption(
+                        label=str(raw.get("label", raw.get("value", ""))),
+                        value=_yaml_scalar(raw.get("value")),
+                        emoji=raw.get("emoji"),
+                        style=str(raw.get("style", "default")),
+                    )
+                )
+        return cls(
+            id=str(data.get("id") or ""),
+            text=str(data.get("text") or ""),
+            options=options,
+            allow_free_text=bool(data.get("allow_free_text", True)),
+            multi=bool(data.get("multi", False)),
+            timeout=float(data["timeout"]) if data.get("timeout") is not None else None,
+            header=(str(data["header"]) if data.get("header") else None),
+        )
+
+
+@dataclass
 class AskResult:
     status: Literal["answered", "timeout", "cancelled", "error", "pending"] = "pending"
     request_id: str = ""
@@ -426,10 +482,31 @@ class AskResult:
     answered_at: float | None = None
     elapsed: float | None = None
     error: str | None = None
+    # v1.2: cadena de preguntas
+    question: str | None = None        # texto de la pregunta
+    question_id: str | None = None
+    index: int | None = None           # 0-based dentro de la cadena
+    total: int | None = None           # número total de preguntas
+    responses: list["AskResult"] = field(default_factory=list)
+    cancelled_at: int | None = None    # índice de la pregunta cancelada
 
     @property
     def ok(self) -> bool:
         return self.status == "answered"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "AskResult":
+        if not data:
+            return cls()
+        responses = [cls.from_dict(raw) for raw in (data.get("responses") or [])]
+        base = {
+            k: v
+            for k, v in dict(data).items()
+            if k in {f.name for f in dataclasses.fields(cls)} and k != "responses"
+        }
+        result = cls(**base)
+        result.responses = responses
+        return result
 
 
 # ---------------------------------------------------------------------------

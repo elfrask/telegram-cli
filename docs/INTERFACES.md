@@ -263,10 +263,10 @@ def run_daemon(paths: Paths) -> int  # entrada usada por cli `tgc serve` / `__da
 | `delete` | `{message_id, chat_id?}` | `{ok: true}` |
 | `answer_callback` | `{callback_query_id, text?, show_alert?}` | `{ok: true}` |
 | `typing` | `{chat_id?, action?}` | `{ok: true}` |
-| `ask` | `{text, options?: [{label, value?, emoji?, style?}], allow_free_text?, multi?, timeout?, parse_mode?, header?}` | stream: `accepted{request_id,message_id}` → `answer{...}` / `timeout` / `cancelled` → `done` con `AskResult` |
-| `ask_start` | `{...igual que ask...}` | `{request_id, message_id}` (no espera) |
+| `ask` | `{text?, options?, allow_free_text?, multi?, timeout?, parse_mode?, header?, questions?: [AskQuestion], total_timeout?}` — v1.2: `questions` es la cadena (1..N); si falta, equivale a una única `AskQuestion` con los campos sueltos | stream: `accepted{request_id,message_id,index,total}` → `answered{index,question_id,value,label,text}` por cada pregunta / `timeout` / `cancelled{cancelled_at}` → `done` con `AskResult` (incluye `responses[]` por pregunta) |
+| `ask_start` | `{...igual que ask...}` | `{request_id, message_id, total}` (no espera; el resultado de la cadena se recupera con `ask_result`/`tgc wait`) |
 | `ask_result` | `{request_id, timeout?}` | stream igual que `ask` (respuesta ya en cola o espera) |
-| `cancel` | `{request_id}` | `{ok: true}` |
+| `cancel` | `{request_id}` | `{ok: true}` cancela la cadena completa |
 | `pending` | — | `{items: [{request_id, kind, chat_id, text, created_at, seconds_left}]}` |
 | `subscribe` | `{chat_ids?: [int]}` | evento `subscribed` y luego `update` con `InboundMessage`/`CallbackEvent` (`data["kind"] = "message"|"callback"`) |
 | `inbox_list` | `{limit?}` | `{items: [...]}` |
@@ -280,11 +280,18 @@ Reglas del daemon:
   al arrancar `delete_webhook(drop_pending_updates=True)` si hay webhook.
 - **Solo el owner** puede interactuar (o `security.allowed_user_ids`). Grupos
   rechazados salvo `security.allow_groups`. Cada update se filtra y audita.
-- `ask` nativo: mensaje con inline keyboard; `callback_data = "tgc:<rid>:<idx>"`;
-  respuestas de texto libre por *reply* al mensaje del ask, o como único ask
-  pendiente con `allow_free_text`; timeout/cancel resolviendo el futuro; `multi`
-  acumula valores y espera `done`/`send`. `ASK_START` guarda la respuesta en
-  cola (persistida) para recuperarla con `ask_result`/`tgc wait`.
+- `ask` nativo (v1.2, **cadenas**): recorre `questions` en orden. Para cada una
+  envía un mensaje con inline keyboard `tgc:<rid>:<idx>` (opciones 0..N-1) y los
+  controles `ASK_INDEX_TEXT=-2` ("✍️ Otra respuesta") y `ASK_INDEX_CANCEL=-1`
+  ("✖ Cancelar"); en `multi`, `ASK_INDEX_DONE=-3` ("✅ Listo"). Al responder una
+  pregunta se **edita** su mensaje (quitando teclado) y se envía la siguiente.
+  `allow_free_text` es **True por defecto**: mientras una pregunta está pendiente,
+  un mensaje de texto del owner (sin `/`) es su respuesta libre; con varias
+  peticiones abiertas, el *reply* al mensaje de la pregunta desambigua.
+  `cancelar`/`cancel`/`/cancel` abortan la cadena. El timeout es por pregunta
+  (`AskQuestion.timeout` > `timeout` global > `settings.defaults["ask_timeout"]`);
+  `total_timeout` acota la cadena completa. `ask_start` guarda el resultado final
+  en cola persistida para `ask_result`/`tgc wait`.
 - Callbacks cuyo rid **no** es de un ask propio se reenvían a las conexiones
   suscritas (`conn.push("update", ...)`) y se responde siempre
   `answer_callback_query` para que el cliente de Telegram no gire.
@@ -550,12 +557,16 @@ tgc link lan --serve [--yes] [--code X]   |   tgc link lan --join [--code X] [--
 tgc unlink [--keep-token] [--yes] [--json]   # = logout --all / logout
 
 tgc status [--json]          tgc doctor [--json]
+tgc probe token [--json]     tgc probe session [--no-send] [--json]
 tgc serve [--foreground]     tgc stop [--json]     tgc logs [--follow] [--lines N]
 tgc send TEXT [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
              [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]
              [--json]
-tgc ask TEXT [--option VAL[,LABEL]]... [--options "a,b,c"] [--free-text] [--multi]
-            [--timeout S] [--no-wait] [--header TEXT] [--json]
+tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
+        [--next TEXTO [--option ...] [--options ...] [--free-text|--no-free-text]
+         [--multi] [--timeout S] [--header T]]...
+        [--free-text|--no-free-text] [--multi] [--no-cancel]
+        [--timeout S] [--total-timeout S] [--header TEXT] [--no-wait] [--json]
 tgc wait RID [--timeout S] [--json]
 tgc cancel RID [--json]      tgc pending [--json]
 tgc menu [--file SPEC|--inline JSON] [--start NODE] [--timeout S] [--json]
@@ -567,6 +578,30 @@ tgc history [--limit N] [--json]       tgc config show|get KEY|set KEY VALUE [--
 tgc commands [--json]  # setMyCommands
 tgc capabilities [--json]   tgc skill [--print|--install DIR]   tgc version [--json]
 ```
+
+Semántica v1.2 (`ask` encadenado):
+- **Cadena en un solo comando**: cada `--next TEXTO` añade otra pregunta; las
+  opciones (`--option/--options`), `--free-text/--no-free-text`, `--multi`,
+  `--timeout` y `--header` que siguen a un `--next` aplican a esa pregunta (los
+  que van antes del primer `--next` aplican a la primera). Sin `--next` el
+  comportamiento es el `ask` de una sola pregunta de siempre.
+- **Siempre se puede escribir o cancelar**: `allow_free_text` es **True por
+  defecto** (el usuario puede responder con texto en cualquier pregunta, además
+  de con los botones) y cada pregunta incluye "✍️ Otra respuesta" y "✖ Cancelar"
+  (`--no-cancel` los quita explícitamente). `cancelar`/`cancel`/`/cancel`
+  también cancelan la cadena. `--no-free-text` restringe a las opciones.
+- Cada pregunta se envía en su propio mensaje; al responderse se **edita** ese
+  mensaje (quitando el teclado) y se envía la siguiente. `--multi` acumula
+  opciones y cierra con "✅ Listo". El timeout es **por pregunta** (`--timeout`,
+  por defecto 300 s) y `--total-timeout` acota la cadena completa.
+- **JSON** (`AskResult` v1.2): `responses[]` con una entrada por pregunta
+  (`question`, `question_id`, `index`, `status`, `value`, `label`, `text`,
+  `values`, `elapsed`); campos de compatibilidad con la primera pregunta
+  (`value`/`label`/`text`/`elapsed`) para scripts v1.1. `status` global:
+  `answered` (todas), `cancelled`, `timeout`, `error`; `cancelled_at` = índice
+  de la pregunta cancelada. `--no-wait` + `tgc wait` devuelven el mismo objeto.
+- **Exit codes**: 0 si se respondieron todas; **3** si se canceló o venció alguna
+  (el JSON distingue); 1 error; 4 sin sesión.
 
 Semántica v1.1 (`set`/`login`/`logout`):
 - `tgc set token` escribe **solo** el token en `~/.tgc/key.token` (0600) y, si se
@@ -588,6 +623,13 @@ Semántica v1.1 (`set`/`login`/`logout`):
 - `status --json` añade `logged_in` y `session` (resumen de `secrets.json`) y
   `paths` (`home`, `token_file`, `secrets_file`). `doctor` comprueba `key.token`
   (existe, permisos, cifrado) y `secrets.json` (sesión válida).
+- `probe token` lee `key.token`, llama a `getMe` y devuelve `{valid, bot,
+  fingerprint, encrypted, api_base, elapsed_ms}`: 0 si el token sirve, 4 si no
+  hay token y 7 si la Bot API lo rechaza. `probe session` valida `secrets.json`,
+  comprueba que el bot coincide con el token y envía un mensaje de prueba al
+  owner (omitido con `--no-send`): 0 si funciona, 4 si falta token/sesión,
+  7 si la Bot API falla y 1 si token y sesión no coinciden. Ninguno arranca el
+  daemon ni imprime el token (solo el fingerprint).
 - Ningún comando imprime el token; `set token` solo muestra el fingerprint.
 
 `tgc link --method code` = `token` + mostrar solo el código (sin QR), útil en

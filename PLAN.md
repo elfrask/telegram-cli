@@ -1,4 +1,4 @@
-# Plan de desarrollo — `telegram-cli` (v1.1)
+# Plan de desarrollo — `telegram-cli` (v1.2)
 
 > **Qué es**: un CLI en Python (`tgc`) que convierte a un agente de IA en un bot de
 > Telegram capaz de hablar contigo de forma **segura, rápida y privada**: enviar
@@ -277,10 +277,29 @@ guardarlos en archivos distintos.
 - `status`/`doctor` exponen `logged_in`, `session`, `paths` y avisan si el token
   está en claro.
 
-- **v1.2**: Bot API local (2 GB), `progress` editable con barra en el mismo
+### v1.2 — Preguntas encadenadas (implementada en esta entrega)
+
+Petición explícita del usuario: un agente casi nunca hace una sola pregunta; debe
+poder **encadenar varias en un solo comando**, cada una con sus opciones, y
+**siempre** dejar la puerta abierta a responder escribiendo o cancelar.
+
+- `tgc ask "Q1" --option a --option b --next "Q2" --option c --next "Q3"`
+  recorre la cadena en una única operación del daemon (sin carreras ni preguntas
+  perdidas entre comandos).
+- Cada pregunta: mensaje propio con botones + "✍️ Otra respuesta" + "✖ Cancelar";
+  **texto libre habilitado por defecto** (`--no-free-text` lo desactiva), botón
+  de cancelar siempre salvo `--no-cancel`, y `cancelar`/`cancel`/`/cancel` desde
+  el chat. En `--multi`, "✅ Listo" cierra la selección.
+- Al responderse, el mensaje de esa pregunta se edita (sin teclado) y aparece la
+  siguiente. `--timeout` por pregunta, `--total-timeout` para la cadena.
+- Resultado JSON con `responses[]` (una por pregunta) y campos de compatibilidad
+  con la primera; `cancelled_at` y respuestas parciales si se cancela.
+- Exit codes: 0 todas respondidas; 3 cancelada/timeout; 1 error; 4 sin sesión.
+
+- **v1.3**: Bot API local (2 GB), `progress` editable con barra en el mismo
   mensaje, `tgc notify --progress-id`, plantillas personalizables por proyecto,
   `--quiet-hours`, comandos propios declarados por el agente (`tgc commands`).
-- **v1.3**: múltiples sesiones/owners autorizados, grupos con menciones, reenvío
+- **v1.4**: múltiples sesiones/owners autorizados, grupos con menciones, reenvío
   de archivos grandes por trozos, cifrado E2E opcional de adjuntos.
 - **v2.0**: modo webhook (servidor público TLS), transporte multiplataforma P2P
   (sin depender de LAN), panel TUI, integración como *tool* MCP/nativa para
@@ -293,26 +312,27 @@ guardarlos en archivos distintos.
 _(Cerrado por el Lead con datos reales; evidencia completa en
 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).)_
 
-**Estado: v1.1 entregada y verificada en este entorno (Windows, Python 3.13).**
+**Estado: v1.2 entregada y verificada en este entorno (Windows, Python 3.13).**
 
 | Comprobación | Resultado |
 |---|---|
-| Suite completa (unitaria + E2E con Bot API falsa) | **364 passed, 3 skipped (POSIX), 0 fallos**, exit 0 (367 recolectados) |
-| Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7**: autenticación en dos pasos → notify → ask → menú → formulario → archivo → inbox |
+| Suite completa (unitaria + E2E con Bot API falsa) | **399 passed, 3 skipped (POSIX), 0 fallos**, exit 0 (402 recolectados; 4 corridas completas seguidas verdes) |
+| Demo reproducible (`python scripts/demo_offline.py`) | **PASS 7/7**: autenticación en dos pasos → notify → **ask encadenado** → menú → formulario → archivo → inbox |
+| `tgc ask` encadenado (v1.2) | PASS: 3 preguntas botón/texto/botón con `responses[]`, cancelar por botón y por texto conservando respuestas, "✍️ Otra respuesta", `--no-free-text`, multi, timeout por pregunta/`--total-timeout`, `--no-wait`+`wait` |
 | Autenticación en dos pasos (`set token` + `login`) | PASS: `key.token` 0600 (plano o `--encrypt` AES-GCM), `secrets.json` con owner/bot **sin token**, `--force` con backup, `logout`/`logout --all`, `login` ya logueado → exit 9, sin token → exit 4, token inválido → exit 7 |
 | Migración v1.0 → v1.1 | PASS: `link.json` → `key.token`+`secrets.json` + `link.json.migrated`, idempotente, cifrado preservado |
 | Vinculación por código/QR/LAN (ahora login) | PASS: código one-time, QR del deep link, LAN p2p serve/join loopback (X25519+AES-GCM) |
 | QR propio vs decodificador independiente + 73 referencias externas | 1788 comprobaciones, 0 fallos |
-| `--json` + exit codes + `capabilities` (28 comandos) + `skill` | PASS (`version` 1.1.0) |
+| `--json` + exit codes + `capabilities` (29 comandos) + `skill` | PASS (`version` 1.2.0) |
 | Consola Windows cp1252 sin `PYTHONIOENCODING`; stdin DEVNULL sin TTY | Sin crashes; `set token` sin token → exit 2 en <1 s (bug de `getpass` corregido) |
 | Token en claro en los archivos del home | **No** con `--encrypt` (test explícito); por defecto plano 0600 y `doctor` avisa |
 | Prueba real contra `api.telegram.org` | Opcional (`scripts/e2e_live.py`); no ejecutada aquí por no haber token, sin red externa en la suite |
 
-Módulos: `protocol` (714), `config` (1069), `crypto` (278), `api` (688),
-`history` (137), `transport` (1341), `daemon` (2346), `qr` (728),
-`lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (4096),
-`errors` (143): **≈ 16 400 líneas de producto** + **367 tests** (≈ 8 500 líneas de
-suite y scripts) + **≈ 4 100 líneas de documentación**. Sin dependencias
+Módulos: `protocol` (764), `config` (1069), `crypto` (278), `api` (688),
+`history` (137), `transport` (1345), `daemon` (3230), `qr` (728),
+`lanpair` (724), `linker` (1948), `formats` (993), `menus` (1215), `cli` (4897),
+`errors` (143): **≈ 18 200 líneas de producto** + **402 tests** (≈ 9 500 líneas de
+suite y scripts) + **≈ 4 400 líneas de documentación**. Sin dependencias
 obligatorias fuera de stdlib.
 
 Riesgos residuales conocidos: token en claro por defecto (recomendado `--encrypt`;
@@ -322,4 +342,8 @@ HTTP (mitigada y documentada), descubrimiento LAN dependiente de UDP broadcast
 (409), sin prueba real de Telegram en este entorno (hay script para hacerla con
 token propio). Bugs abiertos de baja severidad: carrera `denied`/`protocol` en
 lanpair y `menus` con spec de tipo inválido (documentados en el informe de
-pruebas).
+pruebas). `ask` encadenado: máximo 25 preguntas y 12 opciones por pregunta;
+`--no-cancel` solo oculta el botón (texto `cancelar`/`/cancel` siguen
+cancelando); sin `--total-timeout` una cadena puede durar N×`--timeout`; si el
+CLI se desconecta se cancela la cadena (las de `--no-wait` siguen para
+`tgc wait`).

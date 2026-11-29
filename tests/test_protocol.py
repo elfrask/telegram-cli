@@ -226,6 +226,91 @@ def test_ask_result_ok_flag() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Ask v1.2: cadenas de preguntas y texto libre por defecto
+# ---------------------------------------------------------------------------
+def test_ask_index_constants() -> None:
+    assert p.ASK_INDEX_CANCEL == -1
+    assert p.ASK_INDEX_TEXT == -2
+    assert p.ASK_INDEX_DONE == -3
+
+
+def test_ask_question_defaults() -> None:
+    question = p.AskQuestion()
+    assert question.id == "" and question.text == ""
+    assert question.options == []
+    # v1.2: texto libre ACTIVO por defecto en todas las preguntas.
+    assert question.allow_free_text is True
+    assert question.multi is False
+    assert question.timeout is None
+    assert p.AskQuestion.from_dict(None).allow_free_text is True
+    assert p.AskQuestion.from_dict({}).allow_free_text is True
+
+
+def test_ask_question_from_dict() -> None:
+    question = p.AskQuestion.from_dict(
+        {
+            "id": "entorno",
+            "text": "¿Entorno?",
+            "options": [
+                "Staging",
+                {"label": "Producción", "value": "prod", "emoji": "🚀"},
+            ],
+            "allow_free_text": False,
+            "multi": True,
+            "timeout": "7.5",
+            "header": "Deploy",
+        }
+    )
+    assert question.id == "entorno"
+    assert question.text == "¿Entorno?"
+    assert [option.resolved_value() for option in question.options] == ["Staging", "prod"]
+    assert question.options[1].display() == "🚀 Producción"
+    assert question.allow_free_text is False
+    assert question.multi is True
+    assert question.timeout == 7.5
+    assert question.header == "Deploy"
+
+
+def test_ask_result_v12_roundtrip() -> None:
+    first = p.AskResult(
+        status="answered",
+        question="Q1",
+        question_id="q1",
+        index=0,
+        total=2,
+        value="a",
+        label="A",
+        elapsed=0.5,
+    )
+    second = p.AskResult(
+        status="timeout", question="Q2", question_id="q2", index=1, total=2
+    )
+    outer = p.AskResult(
+        status="answered",
+        request_id="rid",
+        total=2,
+        responses=[first, second],
+        cancelled_at=None,
+    )
+    payload = p.to_dict(outer)
+    assert payload["responses"][0]["value"] == "a"
+    assert payload["responses"][1]["status"] == "timeout"
+    restored = p.AskResult.from_dict(payload)
+    assert restored.total == 2
+    assert len(restored.responses) == 2
+    assert restored.responses[0].question_id == "q1"
+    assert restored.responses[1].index == 1
+    assert restored.cancelled_at is None
+    # Defaults y tolerancia a datos vacíos/desconocidos.
+    empty = p.AskResult.from_dict(None)
+    assert empty.status == "pending" and empty.responses == []
+    tolerant = p.AskResult.from_dict({"status": "cancelled", "cancelled_at": 1,
+                                      "basura": True})
+    assert tolerant.status == "cancelled"
+    assert tolerant.cancelled_at == 1
+
+
+# ---------------------------------------------------------------------------
 # Menús y formularios
 # ---------------------------------------------------------------------------
 def test_menu_spec_from_dict_full() -> None:

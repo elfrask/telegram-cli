@@ -2,7 +2,8 @@
 name: telegram-cli
 description: >
   Convierte al agente en un bot de Telegram usando el CLI `tgc`: envía mensajes,
-  archivos, fotos y vídeos; pregunta al usuario y ESPERA su respuesta; ejecuta
+  archivos, fotos y vídeos; pregunta al usuario (una o **varias preguntas
+  encadenadas** en un solo comando) y ESPERA su respuesta; ejecuta
   menús encadenados y formularios; envía notificaciones de "tarea terminada";
   lee los archivos que el usuario deja en el inbox; y autentica en dos pasos
   (token del bot en ~/.tgc/key.token → login de la cuenta destino en
@@ -11,9 +12,10 @@ description: >
   preguntar antes de una acción destructiva, enviar reportes/logs/diffs/adjuntos,
   pedir datos con menús o formularios, configurar el token del bot o iniciar
   sesión. Triggers: telegram, bot, tgc, set token, login, logout, notifícame,
-  avísame, aviso al móvil, pregunta al usuario, espera respuesta, menú de
-  opciones, formulario, envía archivo/reporte/foto, inbox, bandeja de entrada,
-  vincular bot, BotFather, chat id, aprobación remota.
+  avísame, aviso al móvil, pregunta al usuario, varias preguntas, preguntas
+  encadenadas, espera respuesta, menú de opciones, formulario, envía
+  archivo/reporte/foto, inbox, bandeja de entrada, vincular bot, BotFather,
+  chat id, aprobación remota.
 ---
 
 # telegram-cli (`tgc`) — canal humano para agentes
@@ -31,12 +33,14 @@ El resultado se decide por el **exit code** y por los campos `ok`/`status`.
 |---|---|
 | Avisar de que una tarea terminó (o falló) | `tgc notify done\|error "texto"` |
 | Preguntar una decisión y esperar la respuesta | `tgc ask "¿...?" --option si --option no` |
+| Varias decisiones en un solo comando | `tgc ask "¿A?" --option si --option no --next "¿B?" --next "¿C?"` |
 | Preguntar sin bloquear la ejecución | `tgc ask --no-wait` + `tgc wait RID` |
 | Enviar informe/log/diff/foto/vídeo | `tgc send "texto" --file reporte.pdf` |
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
 | Leer archivos que el usuario envía al bot | `tgc inbox list` / `tgc inbox get ID` |
 | Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` |
+| Probar que token y sesión funcionan de verdad | `tgc probe token --json` / `tgc probe session --json` |
 | Guardar el token del bot (paso 1) | `tgc set token` (lo hace el humano con TTY) |
 | Iniciar sesión / vincular la cuenta (paso 2) | `tgc login` (lo hace el humano con TTY) |
 | Cerrar sesión / borrar credenciales | `tgc logout` / `tgc logout --all` |
@@ -102,7 +106,12 @@ tgc version --json
 tgc status --json    # {"ok":true,"running":true,"linked":true,"logged_in":true,
                      #  "session":{...},"paths":{"home","token_file","secrets_file"}}
 tgc doctor --json    # {"ok":true,"healthy":true,"checks":[token_file, session, token, ...]}
+tgc probe token --json     # {"valid":true,"bot":{...},"fingerprint":"sha256:..."} · 7 si el token falla
+tgc probe session --json   # valida owner + envía mensaje de prueba; --no-send lo omite
 ```
+
+`probe session` **sí escribe en Telegram**: envía un mensaje de prueba al owner.
+Usa `--no-send` si solo quieres comprobar la sesión sin molestar al usuario.
 
 ## 3. Contrato JSON y exit codes
 
@@ -149,9 +158,31 @@ Resultado de la autenticación (JSON):
 `{"ok":true,"bot":{"id","username","name"},"token_file":...,"encrypted":bool,"fingerprint":"sha256:...","warnings":[]}`
 (el token **nunca** aparece: solo el fingerprint).
 
+Resultado de `tgc ask` (v1.2, simple o cadena) / `tgc wait`:
+
+```json
+{"ok": true, "status": "answered", "request_id": "a1b2c3d4", "total": 2,
+ "cancelled_at": null,
+ "responses": [
+   {"question": "¿Despliego?", "question_id": "q1", "index": 0,
+    "status": "answered", "value": "si", "label": "si", "text": null,
+    "values": [], "elapsed": 9.1},
+   {"question": "¿Notas?", "question_id": "q2", "index": 1,
+    "status": "answered", "value": "ok", "label": null, "text": "ok",
+    "values": [], "elapsed": 12.0}],
+ "value": "si", "label": "si", "text": null, "values": [],
+ "elapsed": 21.1}
+```
+
+`status` global: `answered` (todas), `cancelled`, `timeout`, `error`. `responses[]`
+es 0-based (`responses[i].index == i`); `cancelled_at` = índice de la pregunta
+cancelada. Los campos raíz `value`/`label`/`text`/`values` son un **compat v1.1**
+de la primera pregunta.
+
 Reglas de parseo: **stdout es JSON puro**; nunca mezcles stdout y stderr. Si
 `ok` es `false`, lee `error.code` antes que el mensaje. `ask`/`wait` con `status`
-`timeout` o `cancelled` salen con **3** pero el JSON es válido y lo distingue.
+`timeout` o `cancelled` salen con **3** pero el JSON es válido y lo distingue
+(las respuestas ya dadas vienen en `responses[]`).
 
 ## 4. Recetas copy-paste
 
@@ -192,17 +223,63 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600 --jso
 - `--option VAL` crea un botón etiqueta=valor=`VAL`.
 - `--option VAL,Etiqueta` separa valor y texto mostrado (p. ej. `prod,Producción`).
 - `--options "a,b,c"` atajo para varias opciones simples.
-- `--free-text` permite responder escribiendo (reply al mensaje del bot).
+- **El texto libre está ACTIVO por defecto**: el usuario puede responder
+  escribiendo aunque haya botones (`--free-text` se acepta por compat pero es
+  no-op; `--no-free-text` lo desactiva).
 - `--multi` permite elegir varias (llegará `values`).
+- `--no-cancel` quita el botón «✖ Cancelar» (el texto `cancelar`/`/cancel` sigue
+  cancelando por seguridad).
 - `--header "TEXTO"` añade contexto encima de la pregunta.
 - `--timeout S` (por defecto 300 s). Sin opciones, la pregunta es de texto libre.
+- `--next TEXTO` encadena otra pregunta (ver [4.3](#43-varias-decisiones-en-un-solo-comando-ask-encadenado)).
+- `--total-timeout S` acota toda la cadena.
 
 Interpretación: exit **0** + `status=answered` → usar `value` (o `text` si es
 texto libre). Exit **3** con `status=timeout` → el usuario no contestó; con
-`status=cancelled` → el usuario pulsó Cancelar. No reintentes en bucle: informa
-y sigue con un valor por defecto o pregunta más tarde.
+`status=cancelled` → el usuario pulsó Cancelar/escribió `cancelar`. No reintentes
+en bucle: informa y sigue con un valor por defecto o pregunta más tarde.
 
-### 4.3 Preguntar sin bloquear (tareas largas)
+### 4.3 Varias decisiones en un solo comando (ask encadenado)
+
+Cada `--next TEXTO` añade una pregunta; las flags que van **después** de cada
+`--next` aplican a esa pregunta (las de antes del primer `--next` a la primera).
+El usuario puede **responder escribiendo o cancelar** en cualquier pregunta.
+
+```bash
+tgc ask "¿Despliego a producción?" --option si --option no \
+        --next "¿Aviso al equipo?" --options "si,no" --no-free-text \
+        --next "¿Notas para el registro?" --timeout 120 \
+        --total-timeout 600 --json
+```
+
+```json
+{"ok": true, "status": "answered", "request_id": "a1b2c3d4", "total": 3,
+ "responses": [
+   {"question": "¿Despliego a producción?", "index": 0, "status": "answered",
+    "value": "si", "label": "si", "text": null, "values": []},
+   {"question": "¿Aviso al equipo?", "index": 1, "status": "answered",
+    "value": "si", "label": "si", "text": null, "values": []},
+   {"question": "¿Notas para el registro?", "index": 2, "status": "answered",
+    "value": "desplegar el viernes", "label": null,
+    "text": "desplegar el viernes", "values": []}],
+ "cancelled_at": null, "value": "si", "label": "si", "text": null,
+ "elapsed": 33.2}
+```
+
+- `responses[i]` (0-based) trae `question`, `question_id`, `index`, `status`,
+  `value`, `label`, `text`, `values`, `elapsed`; el orden es el de la cadena.
+- **Cancelar** (botón «✖ Cancelar» o escribir `cancelar`/`cancel`/`/cancel`):
+  exit **3**, `status="cancelled"`, `cancelled_at` = índice cancelado y
+  `responses[]` conserva las preguntas ya respondidas.
+- **Timeout**: `--timeout` por pregunta y `--total-timeout` global → exit **3**,
+  `status="timeout"`; las respuestas previas se conservan.
+- Sin bloquear: `--no-wait` devuelve `request_id` y `total`; luego
+  `tgc wait RID --json` devuelve el mismo `AskResult` completo.
+- ¿ask encadenado o menu/form? ask `--next` para 2–4 decisiones puntuales;
+  `tgc menu` para navegar un árbol con «Atrás»/acciones; `tgc form` para datos
+  tipados con validación y resumen.
+
+### 4.4 Preguntar sin bloquear (tareas largas)
 
 ```bash
 tgc ask "¿Sigo con el borrado?" --option si --option no --no-wait --json
@@ -215,7 +292,7 @@ tgc wait a1b2c3d4 --timeout 300 --json
 El daemon guarda la respuesta aunque el proceso del agente muera. `tgc pending`
 lista los `request_id` abiertos y `tgc cancel a1b2c3d4` los cancela.
 
-### 4.4 Menú encadenado (decisión guiada)
+### 4.5 Menú encadenado (decisión guiada)
 
 Crea un spec JSON (o YAML si PyYAML está instalado) y ejecútalo:
 
@@ -258,7 +335,7 @@ tgc menu --file deploy.json --start main --timeout 900 --json
 El bot edita **el mismo mensaje** al navegar (no spamea el chat), con botones
 *« Atrás* y *✖ Cancelar*. Exit 0 = completado; 3 = timeout/cancelado.
 
-### 4.5 Formulario (recoger datos)
+### 4.6 Formulario (recoger datos)
 
 ```json
 {
@@ -292,7 +369,7 @@ Tipos: `text`, `number`, `choice`, `confirm`, `multi`. Cada pregunta admite
 `required`, `validate` (regex), `default`, `help`, `placeholder`. Hay resumen
 final editable, « Atrás y Cancelar.
 
-### 4.6 Enviar reporte + archivo
+### 4.7 Enviar reporte + archivo
 
 ```bash
 tgc send "Informe semanal" --file reporte.pdf --format markdown --json
@@ -310,7 +387,7 @@ tgc send "Log del fallo" --document error.log --reply-to 42 --json
 `html` (tu texto ya es HTML válido). `--silent` evita el aviso push;
 `--reply-to ID` responde a un mensaje concreto.
 
-### 4.7 Leer el inbox (archivos que manda el usuario)
+### 4.8 Leer el inbox (archivos que manda el usuario)
 
 ```bash
 tgc inbox list --limit 20 --json
@@ -324,12 +401,14 @@ tgc inbox get 20260101-3f2a1b --json
 El daemon descarga automáticamente los archivos entrantes del owner a
 `<home>/inbox/<fecha>/` y los indexa. Usa `item.path` para leerlos.
 
-### 4.8 Historial y diagnóstico
+### 4.9 Historial y diagnóstico
 
 ```bash
 tgc history --limit 20 --json                      # historial redactado (sin token)
 tgc status --json                                  # daemon + autenticación
 tgc doctor --json                                  # {"healthy":true|false,"checks":[...]}
+tgc probe token --json                             # getMe real (sin imprimir el token)
+tgc probe session --json                          # sesión + envío al owner (--no-send omite el envío)
 tgc logs --lines 100                               # log del daemon (a stdout)
 tgc serve                                          # arranca el daemon (idempotente)
 tgc stop                                           # lo para
@@ -344,16 +423,21 @@ tgc stop                                           # lo para
    agente con presupuesto de tiempo (`--timeout`).
 4. **No spamees:** como máximo una notificación `done`/`error` por tarea y agrupa
    detalles en `--details` o en un `--file`.
-5. **Una pregunta = una decisión.** No encadenes 5 `ask` seguidos: usa `menu` o
-   `form`.
-6. **Silencio cuando corresponda:** `--silent` para envíos de baja prioridad.
-7. **Autenticación = paso humano.** El agente no ejecuta `set token`/`login`
+5. **Encadena con criterio.** Para 2–4 decisiones puntuales usa
+   `tgc ask "Q1" --next "Q2" ...` (un solo comando y un solo JSON con
+   `responses[]`); para árboles con «Atrás»/acciones usa `menu`; para datos
+   tipados con validación usa `form`. No lances 10 `ask` sueltos.
+6. **Siempre se puede escribir o cancelar** (por defecto): no asumas que el
+   usuario solo pulsa botones; una respuesta puede llegar como `text`. `--no-free-text`
+   o `--no-cancel` solo si el flujo lo exige.
+7. **Silencio cuando corresponda:** `--silent` para envíos de baja prioridad.
+8. **Autenticación = paso humano.** El agente no ejecuta `set token`/`login`
    (requieren TTY y el token) ni pide el token por el chat; si falta, exit 4.
-8. **Reutiliza el daemon:** no lances `tgc serve` si ya está en marcha (`status`
+9. **Reutiliza el daemon:** no lances `tgc serve` si ya está en marcha (`status`
    dice `running:true`); los comandos lo auto-arrancan salvo `--no-daemon`.
-9. **No dejes daemons colgando en tests:** usa `--no-daemon` o `tgc stop` al
-   terminar; aísla con `TGC_HOME` y `TGC_API_BASE`.
-10. **Consulta la skill instalada** con `tgc skill --print` si necesitas la
+10. **No dejes daemons colgando en tests:** usa `--no-daemon` o `tgc stop` al
+    terminar; aísla con `TGC_HOME` y `TGC_API_BASE`.
+11. **Consulta la skill instalada** con `tgc skill --print` si necesitas la
     versión empaquetada de este documento.
 
 ## 6. Seguridad
@@ -379,8 +463,8 @@ tgc stop                                           # lo para
 |---|---|---|
 | exit 4, `error.code=not_linked` | falta token (`set token`) o sesión (`login`) | pedir al usuario el paso que falte (`tgc set token` / `tgc login`); `tgc status` dice cuál |
 | exit 5, `error.code=daemon` | daemon caído o `--no-daemon` | `tgc serve`; quita `--no-daemon`; revisa `tgc logs` |
-| exit 3, `status=timeout` | el usuario no respondió a tiempo | informar; subir `--timeout`; no reintentar en bucle |
-| exit 3, `status=cancelled` | el usuario canceló | no insistir; preguntar luego o usar un default |
+| exit 3, `status=timeout` | el usuario no respondió a tiempo (en una pregunta o en `--total-timeout`) | informar; mirar `responses[]` (las previas se conservan); subir `--timeout`; no reintentar en bucle |
+| exit 3, `status=cancelled` | el usuario canceló (botón, `cancelar` o `/cancel`) | no insistir; `cancelled_at` dice en qué pregunta; usar `responses[]` previas o un default |
 | exit 7, `error.code=telegram` / `bad_token` | token revocado o inválido, bot bloqueado | el usuario revisa @BotFather y repite `tgc set token`; `tgc doctor --json` |
 | exit 9, `error.code=already_linked` | ya hay sesión iniciada | `tgc logout` y `tgc login`, o `login --force` si el usuario lo pide |
 | exit 6, `error.code=denied` | no es el owner / LAN sin aprobación | pedir al owner; `tgc login lan --serve --yes` en el host |
@@ -398,7 +482,8 @@ Para descubrir la superficie completa de forma machine-readable:
 tgc capabilities --json
 ```
 
-Devuelve comandos (28, incluye `set` con sus subcomandos `token`/`api-base`,
-`login` y `logout`), argumentos, ejemplos, esquemas de salida y exit codes. Si algo
+Devuelve comandos (29, incluye `set` con sus subcomandos `token`/`api-base`,
+`probe` con `token`/`session`, `login` y `logout`), argumentos, ejemplos,
+esquemas de salida y exit codes. Si algo
 no coincide con esta skill, **manda `tgc capabilities --json`** (es la fuente real
 del parser).

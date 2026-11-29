@@ -1,13 +1,15 @@
-# Informe de pruebas — `telegram-cli` **v1.1**
+# Informe de pruebas — `telegram-cli` **v1.2**
 
-Fecha de cierre: **2026-11-28** (America/Caracas) · Entorno: **Windows 11** ·
+Fecha de cierre: **2026-11-28/29** (America/Caracas) · Entorno: **Windows 11** ·
 **Python 3.13.9** · **pytest 9.1.1** · `cryptography` 49, `Pillow` 12,
 `PyYAML` 6 disponibles (el producto **no** los requiere para lo esencial).
+Versión del producto verificada: **1.2.0** (autenticación en dos pasos + cadenas
+de preguntas).
 
 Este informe usa **evidencia real** de ejecuciones. La regla de las pruebas es
-estricta: **nada de red externa** y **nada de `~/.tgc` / `~/.telegram-cli`
-reales**. Toda la Bot API se sustituye por `tests/fake_bot_api.py` (servidor
-local en `127.0.0.1:0`) y cada test usa su propio `TGC_HOME` temporal.
+estricta: **nada de red externa** y nada de `~/.tgc` / `~/.telegram-cli` reales.
+Toda la Bot API se sustituye por `tests/fake_bot_api.py` (servidor local en
+`127.0.0.1:0`) y cada test usa su propio `TGC_HOME` temporal.
 
 ---
 
@@ -15,7 +17,7 @@ local en `127.0.0.1:0`) y cada test usa su propio `TGC_HOME` temporal.
 
 ```powershell
 $env:PYTHONIOENCODING = 'utf-8'
-python -m pytest -q -p no:cacheprovider          # suite completa (usa el fake)
+python -m pytest -q -p no:cacheprovider          # suite completa (fake, sin red)
 python -m pytest -p no:cacheprovider -rs         # + línea resumen y skips
 python -m pytest --collect-only -q -p no:cacheprovider   # conteo por archivo
 python scripts/demo_offline.py                   # demo reproducible sin red
@@ -23,23 +25,22 @@ python scripts/demo_offline.py                   # demo reproducible sin red
 
 Notas de esta máquina:
 
-- `pyproject.toml` ya trae `addopts = "-q"`; añadir otro `-q` en la línea de
-  comandos da `-qq` y **pytest 9 oculta la línea resumen**. Para ver
-  `N passed, M skipped in …` hay que ejecutar **sin** `-q` extra (`-rs` ayuda).
-- El sandbox de la sesión no permite escribir `.pytest_cache`; por eso todos los
-  comandos usan `-p no:cacheprovider` (es solo un warning, no afecta).
-- `tests/conftest.py` redirige `tmp_path` a `<repo>/.tmp/pytest/…` porque el
-  temp del sistema puede estar bloqueado por el sandbox. El `TGC_HOME` de cada
-  test también vive ahí y se borra al terminar.
-- No ejecutar **dos suites pytest a la vez** sobre el repo: los E2E comparten
-  recursos locales (puertos UDP del pairing LAN, daemons del home compartido por
-  módulo). Secuencial es determinista (2/2 corridas verdes).
+- `pyproject.toml` ya trae `addopts = "-q"`; añadir otro `-q` da `-qq` y
+  **pytest 9 oculta la línea resumen**. Para el resumen literal: sin `-q` extra y
+  con `-rs`.
+- El sandbox de la sesión no deja escribir `.pytest_cache`; por eso todos los
+  comandos usan `-p no:cacheprovider` (solo warning, no afecta).
+- `tests/conftest.py` redirige `tmp_path` a `<repo>/.tmp/pytest/…` y usa
+  `TGC_HOME` bajo ese tmp, borrado al terminar cada test.
+- **No ejecutar dos suites pytest en paralelo** sobre el repo: los E2E comparten
+  recursos locales (puertos UDP de discovery LAN, daemons del home compartido por
+  módulo). Secuencial es determinista (2/2 corridas completas verdes).
 
 ---
 
-## 2. Resultado literal de la suite (v1.1)
+## 2. Resultado literal de la suite (v1.2)
 
-Comando (el mismo que documenta el contrato para v1.1):
+Comando con línea resumen:
 
 ```text
 $ python -m pytest -p no:cacheprovider -rs
@@ -48,37 +49,40 @@ $ python -m pytest -p no:cacheprovider -rs
 SKIPPED [1] tests\test_config.py:122: permisos POSIX
 SKIPPED [1] tests\test_config_auth.py:152: permisos POSIX
 SKIPPED [1] tests\test_e2e_auth.py:476: permisos POSIX
-364 passed, 3 skipped in 144.18s (0:02:24)
+399 passed, 3 skipped in 137.14s (0:02:17)
 [exit code: 0]
 ```
 
-Segunda corrida consecutiva (chequeo de flakes): `364 passed, 3 skipped in
-132.97s (0:02:12)`, `[exit code: 0]`.
+Segunda y tercera corridas consecutivas (chequeo de flakes):
+`399 passed, 3 skipped in 152.06s (0:02:32)` y
+`399 passed, 3 skipped in 126.97s (0:02:06)`, `[exit code: 0]` en ambas.
 
-- **Total recolectado: 367 tests** (364 PASS + 3 SKIP; 0 FAIL, 0 ERROR).
+- **Total recolectado: 402 tests** (399 PASS + 3 SKIP; 0 FAIL, 0 ERROR).
 - `python -m pytest -q -p no:cacheprovider` (comando pedido) → exit code **0**;
-  el progreso son 6 líneas (`... [100%]`) y con `-qq` no imprime resumen.
-- Los 3 SKIP son el mismo caso: permisos POSIX `0600/0700` (en Windows no
-  aplican). El código de permisos está implementado y se validará en CI POSIX.
-- Duración: ~133–145 s en Windows (v1.0 eran ~80–95 s). El aumento es por los
-  19 E2E nuevos de autenticación (cada uno arranca `tgc` como subproceso y
-  varios hacen `set token` + `login` completo con pairing real).
+  con `-qq` no imprime resumen, solo el progreso.
+- Los 3 SKIP son el mismo caso: permisos POSIX `0600/0700` (no aplican en
+  Windows). El código de permisos está implementado y se validará en CI POSIX.
+- Duración ~137–152 s en Windows (v1.1: ~113–145 s). El aumento es por los 22 E2E
+  nuevos de cadenas (cada uno arranca `tgc` como subproceso y espera preguntas).
 
-Conteo real por archivo (`--collect-only -q`, suma = 367):
+Conteo real por archivo (`--collect-only -q`, suma = 402):
 
 | archivo | tests | | archivo | tests |
 |---|---:|---|---|---:|
 | `test_fake_bot_api.py` | 23 | | `test_e2e_link.py` | 12 |
-| `test_protocol.py` | 28 | | `test_e2e_send.py` | 9 |
+| `test_protocol.py` | 32 | | `test_e2e_send.py` | 9 |
 | `test_config.py` | 19 | | `test_e2e_ask.py` | 10 |
-| `test_config_auth.py` | 18 | | `test_e2e_menu_form.py` | 7 |
-| `test_crypto.py` | 22 | | `test_e2e_notify_inbox.py` | 10 |
-| `test_history.py` | 11 | | `test_e2e_security.py` | 5 |
-| `test_formats.py` | 43 | | `test_e2e_daemon.py` | 6 |
-| `test_qr.py` | 62 | | `test_e2e_auth.py` | 19 |
-| `test_api.py` | 22 | | | |
-| `test_menus.py` | 26 | | | |
-| `test_lanpair.py` | 15 | | **TOTAL** | **367** |
+| `test_config_auth.py` | 18 | | `test_e2e_ask_chain.py` | **22** |
+| `test_crypto.py` | 22 | | `test_e2e_menu_form.py` | 7 |
+| `test_history.py` | 11 | | `test_e2e_notify_inbox.py` | 10 |
+| `test_formats.py` | 43 | | `test_e2e_security.py` | 5 |
+| `test_qr.py` | 62 | | `test_e2e_daemon.py` | 6 |
+| `test_api.py` | 22 | | `test_e2e_auth.py` | 19 |
+| `test_menus.py` | 26 | | `test_e2e_probe.py` | 9 |
+| `test_lanpair.py` | 15 | | **TOTAL** | **402** |
+
+`test_e2e_probe.py` (9) cubre `tgc probe token|session` (comando v1.2 aportado
+por el owner de `cli`); se mantiene y pasa en la suite.
 
 ---
 
@@ -86,291 +90,289 @@ Conteo real por archivo (`--collect-only -q`, suma = 367):
 
 | Área | Archivos / tests representativos | Tests | Resultado | Evidencia |
 |---|---|---:|---|---|
-| Bot API falsa (aislada) | `test_fake_bot_api.py`: getUpdates offset/long-poll/cap 3 s, multipart, edición, callbacks, `inject_error` (400/409/429/500), descarga de archivos | 23 | **PASS** | Ejecuta el fake sin producto: valida el contrato HTTP usado por los E2E |
-| Modelos/pr otocolo | `test_protocol.py`: serialización, LinkInfo/Settings/MenuSpec/FormSpec/InboundMessage, exit codes | 28 | **PASS** | 0 fallos |
-| Config general | `test_config.py`: Paths v1.1, JSON atómico, locks, estado, `save_link`/`load_link` compuestos, tolerancia a corrupción | 19 | **PASS** (18 PASS + 1 SKIP POSIX) | `link_roundtrip` valida token en `key.token`, sesión en `secrets.json` y que el token no está en secrets |
-| Config v1.1 credenciales | `test_config_auth.py`: `save_token` plano/cifrado, `delete_token`, fingerprint, `secrets`, `session_summary` (11 claves + fingerprint/mode), `backup_credentials`, `migrate_legacy` idempotente | 18 | **PASS** (17 PASS + 1 SKIP POSIX) | `test_save_token_plain_by_default`, `test_save_token_encrypted_blob_roundtrip`, `test_migrate_legacy_link_json` |
-| Crypto | `test_crypto.py`: AES-GCM/plain-b64, redacción de tokens, códigos, b64 | 22 | **PASS** | Token nunca en logs/blob en claro |
-| Historial | `test_history.py`: append/tail, redacción, rotación, concurrencia | 11 | **PASS** | Sin tokens en `history.jsonl` |
-| Formatos | `test_formats.py`: Markdown/HTML, split 4096, caption 1024, plantillas, salida segura cp1252 | 43 | **PASS** | |
-| QR + decodificador independiente | `test_qr.py` + `qr_decoder.py`: roundtrip v1–v10, ECL L/M/Q/H, máscaras 0–7, capacidad exacta, ASCII y PNG, detección de matrices manipuladas | 62 | **PASS** | Ver §7 (decodificador propio BCH/RS) |
-| Cliente Bot API | `test_api.py`: getMe, envíos, multipart grande (~200 KB), descarga y `max_bytes`, reintentos 429/5xx, 4xx sin reintento, 409 no reintentado, token no filtrado | 22 | **PASS** | |
-| Menús/forms (motor) | `test_menus.py`: cliente IPC falso, navegación/back, timeout/cancel, validación de specs, acciones, formulario completo | 26 | **PASS** | |
-| LAN pairing | `test_lanpair.py`: discovery loopback, handshake X25519+HKDF+AES-GCM, código erróneo, 3 intentos, aprobación, un solo uso | 15 | **PASS** | Bug conocido §11 |
-| **E2E autenticación v1.1** | `test_e2e_auth.py`: `set token` (plano/`--encrypt`/inválido/`--no-verify`/sin token/env), `set api-base`, `login` (sin token, código, exit 9, `--force`+backup, free `--method code`), `logout` (conserva token / `--all`), `unlink` compat, migración v1.0 y `TGC_LEGACY_HOME`, `status`/`doctor`, permisos POSIX | 19 | **PASS** (18 PASS + 1 SKIP POSIX) | Ver §4, §5 y §8 |
-| E2E link (compat) | `test_e2e_link.py`: link token + deep link + QR, `--method code`, `TGC_BOT_TOKEN`, already_linked exit 9, `--force`→`backups/<ts>/`, código de un solo uso, chat privado, usuario sin código, token inválido exit 7, unlink+status | 12 | **PASS** | Sin `link.json`; token en `key.token`, sesión en `secrets.json` |
-| E2E envío | `test_e2e_send.py`: Markdown→HTML, plano/silent/reply, documento/photo, múltiples archivos, split >4096, exit 4/2 | 9 | **PASS** | Mensajes y bytes verificados en el fake |
-| E2E ask | `test_e2e_ask.py`: opciones por callback, texto libre por reply, único ask pendiente, timeout exit 3, `/cancel`, `--no-wait`+`wait`+`pending`, multi, 2 asks concurrentes sin cruzarse | 10 | **PASS** | |
-| E2E menú/form | `test_e2e_menu_form.py`: navegación/back editando el mismo mensaje, cancel, timeout, formulario con validación+resumen, mismatch de spec | 7 | **PASS** | |
-| E2E notify/inbox/history | `test_e2e_notify_inbox.py`: notify 4 tipos+details+duración+archivo, inbox documento/foto descargados y `inbox get`, history redactado | 10 | **PASS** | |
-| E2E seguridad | `test_e2e_security.py`: no-owner y grupos ignorados, callback de intruso rechazado, comandos de owner, token solo en `key.token`, `secrets.json` sin token, `--encrypt` sin token en claro en NINGÚN archivo | 5 | **PASS** | `_scan_for_token` recorre todo el home |
-| E2E daemon/IPC | `test_e2e_daemon.py`: ping/status/history por IPC directo, serve idempotente+stop, reinicio conservando offset sin duplicar, comandos concurrentes, ask+send concurrentes, pending en status | 6 | **PASS** | |
+| Bot API falsa (aislada) | `test_fake_bot_api.py`: getUpdates offset/long-poll/cap 3 s, multipart (photo como lista), edición, callbacks, `inject_error` (400/409/429/500), descarga | 23 | **PASS** | Ejecuta el fake sin producto |
+| Modelos/protocolo v1.2 | `test_protocol.py`: serialización, `AskQuestion` (defaults con `allow_free_text=True`, options dict/str, timeout/header), `AskResult` v1.2 con `responses[]` anidados y `cancelled_at`, constantes `ASK_INDEX_*`, LinkInfo/Settings/MenuSpec/FormSpec | 32 | **PASS** | Añadidos 4 tests v1.2 |
+| Config general | `test_config.py`: Paths v1.1 (token_file/secrets_file/backups), JSON atómico, locks, estado, `save_link`/`load_link` compuestos | 19 | **PASS** (18 + 1 SKIP POSIX) | |
+| Config credenciales | `test_config_auth.py`: `save_token` plano/cifrado, fingerprint, `secrets`, `session_summary` (11 claves), `backup_credentials`, migración legacy idempotente | 18 | **PASS** (17 + 1 SKIP POSIX) | |
+| Crypto | `test_crypto.py`: AES-GCM/plain-b64, redacción de tokens, códigos, b64 | 22 | **PASS** | Token nunca en logs/blob claro |
+| Historial | `test_history.py`: append/tail, redacción, rotación, concurrencia | 11 | **PASS** | |
+| Formatos | `test_formats.py`: Markdown/HTML, split 4096, caption 1024, plantillas, salida cp1252 | 43 | **PASS** | |
+| QR + decodificador propio | `test_qr.py` + `qr_decoder.py`: v1–v10, ECL L/M/Q/H, máscaras 0–7, capacidad exacta, ASCII+PNG, detección de matrices manipuladas | 62 | **PASS** | §7 |
+| Cliente Bot API | `test_api.py`: getMe, multipart ~200 KB, descarga/`max_bytes`, reintentos 429/5xx, 4xx/409 sin reintento, token no filtrado | 22 | **PASS** | |
+| Menús/forms (motor) | `test_menus.py`: cliente IPC falso, navegación/back, timeout/cancel, validación, formulario completo | 26 | **PASS** | |
+| LAN pairing | `test_lanpair.py`: discovery loopback, X25519+HKDF+AES-GCM, código erróneo, 3 intentos, aprobación, un solo uso | 15 | **PASS** | Bug conocido §11 |
+| **E2E cadenas de preguntas v1.2** | `test_e2e_ask_chain.py`: cadena 2 (botón+texto), cadena 3 orden estricto, "Otra respuesta", cancelar botón/texto/`/cancel`, `--no-free-text`, `--no-cancel`, timeout por pregunta, `--total-timeout`, `--no-wait`+`wait`, multi, compat v1.1, esquema JSON, flags inválidos | **22** | **PASS** | §6 (JSON real) |
+| E2E ask v1.1 (compat) | `test_e2e_ask.py`: opciones, texto libre por reply, único pendiente, timeout 3, `/cancel`, `--no-wait`+`wait`+`pending`, multi, 2 asks concurrentes | 10 | **PASS** | Adaptado a botones nuevos por defecto |
+| E2E auth v1.1/v1.2 | `test_e2e_auth.py`: set token/login/logout, `--encrypt`, backups, migración, status/doctor, permisos | 19 | **PASS** (18 + 1 SKIP POSIX) | |
+| E2E probe | `test_e2e_probe.py`: `tgc probe token|session` (getMe, envío real, sin token en salida) | 9 | **PASS** | Aportado por cli |
+| E2E link | `test_e2e_link.py`: deep link+QR, `--method code`, env token, already_linked 9, `--force`→`backups/<ts>/`, un solo uso, chat privado, no-owner, token inválido 7, unlink+status | 12 | **PASS** | |
+| E2E envío | `test_e2e_send.py`: Markdown→HTML, plano/silent/reply, documento/photo, múltiples, split >4096, exit 2/4 | 9 | **PASS** | |
+| E2E menú/form | `test_e2e_menu_form.py`: navegación/back en el mismo mensaje, cancel, timeout, form validación+resumen, mismatch spec | 7 | **PASS** | |
+| E2E notify/inbox/history | `test_e2e_notify_inbox.py`: 4 tipos+details+duración+archivo, inbox documento/foto descargados, history redactado | 10 | **PASS** | |
+| E2E seguridad | `test_e2e_security.py`: no-owner/grupos ignorados, callback de intruso rechazado, comandos del owner, token solo en `key.token` (con `--encrypt` en ningún archivo) | 5 | **PASS** | |
+| E2E daemon/IPC | `test_e2e_daemon.py`: ping/status/history IPC, serve idempotente/stop, reinicio conservando offset sin duplicar, concurrencia CLI y ask+send | 6 | **PASS** | |
 
 ---
 
-## 4. Almacenamiento nuevo (v1.1): `key.token` + `secrets.json`
+## 4. Almacenamiento (v1.1): `key.token` + `secrets.json`
 
-Layout bajo `~/.tgc` (override `TGC_HOME`), validado por
-`test_config.py::test_paths_layout` y `test_config_auth.py::test_paths_v11_layout`:
-
-| archivo | contenido | permisos |
+| archivo (bajo `~/.tgc`, override `TGC_HOME`) | contenido | permisos |
 |---|---|---|
-| `key.token` | **solo el token** del bot. Texto plano por defecto; si empieza por `{` es blob JSON AES-256-GCM | `0600` POSIX |
+| `key.token` | **solo el token**: texto plano por defecto; blob JSON AES-256-GCM si empieza por `{` | `0600` POSIX |
 | `secrets.json` | sesión: `owner` (cuenta destino), `bot`, `api_base`, pairing; **nunca el token** | `0600` POSIX |
 | `backups/<UTC ts>/` | copia de `key.token`+`secrets.json` antes de `--force`/`logout` | dir privado |
 | `link.json.migrated` | backup del layout v1.0 tras migrar | |
-| `key` | clave local AES (solo si algo va cifrado) | `0600` POSIX |
 
-Invariantes comprobados:
+Invariantes verificados: token plano solo en `key.token`; con `--encrypt` no
+aparece en claro en ningún archivo y daemon/login lo descifran; `secrets.json`
+solo lleva `token_fingerprint` (`sha256:<16hex>`) y `token_encrypted`; sin sesión
+no se opera (send/ask → exit 4); permisos POSIX `0600/0700` (SKIP Windows);
+`backups/<ts>/` con ambos archivos; migración automática idempotente desde
+`link.json` (con `TGC_LEGACY_HOME` opcional) dejando `link.json.migrated`.
 
-1. **Token plano por defecto** (`set token`): `key.token` contiene el token
-   literal, sin `{`, y `secrets.json` no lo contiene ni contiene un patrón
-   `123456:AA…` (`test_e2e_auth.py::test_set_token_plain_default`,
-   `test_e2e_security.py::test_token_and_secrets_never_appear_in_files`).
-2. **`--encrypt`**: `key.token` empieza por `{` con `alg="aes-256-gcm"`; el
-   token no aparece en claro en **ningún** archivo del home; `login` y el daemon
-   lo descifran y envían correctamente
-   (`test_set_token_encrypted_and_daemon_uses_it`).
-3. **`secrets.json` jamás lleva el token**, solo `token_fingerprint`
-   `sha256:<16hex>` y `token_encrypted`
-   (`test_login_code_creates_session_without_token`).
-4. **Sin sesión no se opera**: tras `set token` la sesión es `null` y `send`
-   sale 4 hasta que se hace `login` (probado en `test_logout_keeps_token…`).
-5. **Permisos POSIX**: `key.token` y `secrets.json` `0600`; home y `backups/`
-   `0700` (`test_credentials_permissions_posix`; SKIP en Windows).
-
-Evidencia literal (corrida real contra el fake):
+Evidencia literal central (detalle completo en la ronda v1.1 del historial):
 
 ```text
-$ tgc set token <TOKEN> --api-base http://127.0.0.1:57027 --json
-{"ok": true, "bot": {"id": 123456789, "username": "tgc_fake_bot", "name": "TGC Fake Bot"},
- "token_file": "…\\home\\key.token", "encrypted": false,
- "fingerprint": "sha256:86142783810d57f8",
- "warnings": ["el token se guarda en TEXTO PLANO (0600); usa `tgc set token --encrypt` …"]}
+$ tgc set token <TOKEN> --json
+{"ok": true, "bot": {...}, "token_file": "…\\key.token", "encrypted": false,
+ "fingerprint": "sha256:…", "warnings": ["… TEXTO PLANO …"]}
 
-$ tgc status --json          # antes del login
-{"ok": true, "running": false, "linked": false, "logged_in": false,
- "session": {"logged_in": false, "bot": null, "owner": null, "method": null,
-             "token_present": true, "token_encrypted": false,
-             "token_fingerprint": "sha256:86142783810d57f8", …},
+$ tgc status --json   # tras login
+{"ok": true, "running": false, "linked": true, "logged_in": true,
+ "session": {"logged_in": true, "bot": {...}, "owner": {"user_id": 424242, ...},
+             "method": "code", "token_present": true, "token_encrypted": false, …},
  "paths": {"home": "…", "token_file": "…\\key.token", "secrets_file": "…\\secrets.json"}, …}
+
+$ tgc logout --yes --json
+{"ok": true, "logged_out": true, "token_removed": false, "backup": "…\\backups\\<ts>"}
+$ tgc logout --all --yes --json
+{"ok": true, "logged_out": true, "token_removed": true, "backup": "…\\backups\\<ts>"}
 ```
 
-`secrets.json` real tras `login --method code` (sin token):
+`tgc doctor --json` marca `token_file` como `warn` con hint
+``Sugerencia: `tgc set token --encrypt``` si el token está en claro; con
+`--encrypt` el check queda OK.
 
-```json
-{"version": 1,
- "session": {"created_at": 1795922728.57, "logged_in_at": 1795922728.57,
-  "method": "code",
-  "bot": {"id": 123456789, "username": "tgc_fake_bot", "name": "TGC Fake Bot"},
-  "owner": {"user_id": 424242, "chat_id": 424242, "username": "owner_test",
-            "first_name": "Owner"},
-  "token_fingerprint": "sha256:86142783810d57f8", "token_encrypted": false},
- "pairing": null, "api_base": "http://127.0.0.1:57027"}
-```
+---
 
-`tgc doctor --json` (extracto de checks reales):
+## 5. Autenticación en dos pasos (v1.1): exit codes verificados
 
-```json
-[{"name": "token_file", "status": "warn",
-  "detail": "…\\key.token · texto plano 0600",
-  "hint": "Sugerencia: `tgc set token --encrypt` para cifrar el token."},
- {"name": "session", "status": "ok",
-  "detail": "sesion iniciada: @tgc_fake_bot (owner @owner_test, metodo code) · api_base …"},
- {"name": "token", "status": "ok", "detail": "getMe OK: @tgc_fake_bot (token 123456789:***)"}]
-```
+| Caso | Exit | Test |
+|---|---:|---|
+| `set token` válido (plano por defecto) / `--encrypt` / `--no-verify` / env | 0 | `test_set_token_*` |
+| `set api-base` sin token | 0 | `test_set_api_base_persists_without_token` |
+| Token rechazado por getMe en `set token` | **7** | `test_set_token_invalid_exits_7` |
+| `set token` sin token ni TTY (pipe y DEVNULL) | **2** | `test_set_token_without_argument_or_env_exits_2` |
+| `login` sin token guardado | **4** | `test_login_without_token_exits_4` |
+| `login` con `/start CODE` (código/deep link + sesión) | 0 | `test_login_code_creates_session_without_token` |
+| Segundo `login` sin `--force` | **9** | `test_login_already_logged_exit_9_and_force_backup` |
+| `login --force` → backup `backups/<ts>/` + re-login | 0 | idem |
+| `logout` conserva token / `logout --all` borra ambos | 0 | `test_logout_*` |
+| `link` compat = set token + login; `unlink` = logout [--all] | 0 | `test_link_compat…`, `test_unlink_all_and_keep_token` |
+| `status --json` con `logged_in/session/paths`; `doctor` token+sesión | 0 | `test_status_and_doctor_expose_auth_state` |
 
-`logout` / `logout --all` (idempotentes, backup previo):
+---
+
+## 6. Cadenas de preguntas (v1.2): evidencia y cobertura
+
+### 6.1 Superficie
 
 ```text
-$ tgc logout --yes --json
-{"ok": true, "logged_out": true, "token_removed": false,
- "backup": "…\\backups\\20261129T032531Z"}
-# key.token sigue existiendo; secrets.json.session = null
-
-$ tgc logout --all --yes --json
-{"ok": true, "logged_out": true, "token_removed": true,
- "backup": "…\\backups\\20261129T032532Z"}
-# key.token ya no existe
+tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
+        [--next TEXTO [--option ...] [--free-text|--no-free-text] [--multi]
+         [--timeout S] [--header T]]...
+        [--free-text|--no-free-text] [--multi] [--no-cancel]
+        [--timeout S] [--total-timeout S] [--header TEXT] [--no-wait] [--json]
 ```
 
-`login --method code` imprime (por **stderr**, stdout solo JSON con `--json`):
-deep link `https://t.me/<bot>?start=XXXXXXXX`, la línea exacta
-`Código de vinculación: XXXXXXXX`, instrucciones y QR ASCII.
-`--force` crea `backups/<ts>/` con `key.token` + `secrets.json` y re-loguea
-(`test_login_already_logged_exit_9_and_force_backup`,
-`test_e2e_link.py::test_already_linked_exit_9_and_force`).
+- Cada `--next TEXTO` añade pregunta; las flags posteriores aplican a esa
+  pregunta. Sin `--next` es el ask de una sola pregunta de siempre.
+- `allow_free_text=True` **por defecto** en todas: el owner puede responder
+  escribiendo (y además con los botones). `--no-free-text` restringe a botones.
+- Cada pregunta muestra **"✍️ Otra respuesta"** (callback idx `-2`) y
+  **"✖ Cancelar"** (idx `-1`) salvo `--no-cancel`; `multi` añade
+  **"✅ Listo"** (idx `-3`).
+- `--timeout` es por pregunta; `--total-timeout` acota la cadena completa.
+- `cancelar`/`cancel`/`/cancel` abortan la cadena completa.
+- Salida JSON `AskResult` v1.2: `responses[]` por pregunta
+  (`question/question_id/index/status/value/label/text/values/elapsed`),
+  `total`, `cancelled_at`, compat de la primera pregunta en la raíz
+  (`value/label/text/values/elapsed`) y `ok`.
+- Exit: **0** todas respondidas · **3** cancelada o timeout · **1** error ·
+  **4** sin sesión.
 
----
+Evidencia del markup real de la Pregunta 1 (opciones + controles):
 
-## 5. Autenticación en dos pasos: casos cubiertos (exit codes reales)
+```json
+{"inline_keyboard": [
+  [{"text": "Producción", "callback_data": "tgc:lmqsjb:0"}],
+  [{"text": "Staging", "callback_data": "tgc:lmqsjb:1"}],
+  [{"text": "✍️ Otra respuesta", "callback_data": "tgc:lmqsjb:-2"}],
+  [{"text": "✖ Cancelar", "callback_data": "tgc:lmqsjb:-1"}]]}
+```
 
-| Caso | Comando | Exit | Test |
-|---|---|---:|---|
-| Guardar token válido (plano 0600) | `tgc set token <T> --json` | 0 | `test_set_token_plain_default` |
-| Guardar token cifrado AES-GCM | `tgc set token <T> --encrypt` | 0 | `test_set_token_encrypted_and_daemon_uses_it` |
-| `set api-base` sin token | `tgc set api-base URL` | 0 | `test_set_api_base_persists_without_token` |
-| Token rechazado por getMe | `tgc set token 999:WRONG` | **7** | `test_set_token_invalid_exits_7` |
-| `--no-verify` no valida y escribe | `tgc set token <X> --no-verify` | 0 | `test_set_token_no_verify_writes_without_network` |
-| Sin token ni TTY (pipe/EOF y DEVNULL) | `tgc set token --json` | **2** | `test_set_token_without_argument_or_env_exits_2` |
-| Token desde `TGC_BOT_TOKEN` | `tgc set token` (env) | 0 | `test_set_token_reads_env_token` |
-| Login sin token guardado | `tgc login` | **4** (+ pista `tgc set token`) | `test_login_without_token_exits_4` |
-| Login con `/start CODE` | `tgc login` | 0 | `test_login_code_creates_session_without_token` |
-| Segundo login sin `--force` | `tgc login` | **9** (sesión intacta) | `test_login_already_logged_exit_9_and_force_backup` |
-| `--force` → backup + re-login | `tgc login --force` | 0 | idem |
-| `--method code` muestra código/deep link | `tgc login --method code` | 0 | `test_login_method_code_prints_code` |
-| `logout` conserva token y borra sesión | `tgc logout --yes` | 0 | `test_logout_keeps_token_and_clears_session` |
-| `logout --all` borra también el token | `tgc logout --all --yes` | 0 | `test_logout_all_removes_token` |
-| Compat `link` = set token + login | `tgc link --token T` | 0 | `test_link_compat_creates_token_and_session` |
-| Compat `unlink --keep-token` = logout | `tgc unlink --keep-token --yes` | 0 | `test_unlink_all_and_keep_token` |
-| Compat `unlink` = logout `--all` | `tgc unlink --yes` | 0 | idem |
-| `status --json` con auth | `tgc status --json` | 0 | `test_status_and_doctor_expose_auth_state` |
-| `doctor --json` token/sesión | `tgc doctor --json` | 0 | idem |
+Con `--no-free-text` (sin opciones) el markup de esa pregunta queda solo con
+"Otra respuesta" y "Cancelar"; pulsar "Otra respuesta" habilita el siguiente
+texto como respuesta (probado en `test_chain_other_answer_button_accepts_text`).
 
----
+### 6.2 Cadena de 2: botón + texto libre (JSON real, exit 0)
 
-## 6. E2E funcional (v1.0 conservado, actualizado a v1.1)
+```json
+{"status": "answered", "request_id": "lmqsjb", "value": "prod",
+ "label": "Producción", "text": null, "values": [],
+ "question": "E1 ¿Entorno?", "index": 0, "total": 2, "cancelled_at": null,
+ "responses": [
+  {"question": "E1 ¿Entorno?", "question_id": "q1", "index": 0, "status": "answered",
+   "value": "prod", "label": "Producción", "text": null, "values": []},
+  {"question": "E2 ¿Nombre del release?", "question_id": "q2", "index": 1,
+   "status": "answered", "value": "v1.2.0", "label": null, "text": "v1.2.0",
+   "values": []}],
+ "ok": true}
+```
 
-Los 59 E2E de interacción siguen verdes con el almacenamiento nuevo (el
-`conftest` compone la vista `link_data()` desde `key.token` + `secrets.json`; ya
-no lee `link.json` salvo en el test de migración):
+stderr humano por pregunta (no se parsea en tests, pero se verificó):
 
-- **link/one-time/seguridad**: link token + deep link + QR, `--method code`,
-  `TGC_BOT_TOKEN`, already_linked 9, `--force` → `backups/<ts>/`, código de un
-  solo uso, solo chat privado, usuario sin código ignorado, token inválido 7.
-- **envío**: Markdown→HTML, plano/silent/reply, documento/foto/múltiple,
-  split >4096, exit 2/4.
-- **ask**: opciones por callback, free-text por reply y único pendiente,
-  timeout 3, `/cancel`, `--no-wait`/`wait`/`pending`, multi, concurrencia sin
-  cruce.
-- **menú/form**: navegación con edición del mismo mensaje, back, cancel,
-  timeout, validación+resumen.
-- **notify/inbox/history**: 4 tipos con details/duración/archivo, descarga de
-  documento y foto al `inbox/`, `inbox get`, historial redactado.
-- **seguridad**: no-owner/grupos ignorados, callback de intruso → “No
-  autorizado” sin resolver el ask, comandos del owner, token solo en
-  `key.token` (y con `--encrypt` en ninguno).
-- **daemon/IPC**: ping/status/history directos, serve idempotente/stop,
-  reinicio conservando offset sin duplicar, concurrencia CLI y ask+send.
+```text
+Pregunta 1/2: E1 ¿Entorno? → Producción
+Pregunta 2/2: E2 ¿Nombre del release? → v1.2.0
+```
+
+### 6.3 Cancelar en la Pregunta 2 con botón (exit 3, conserva la Q1)
+
+```json
+{"status": "cancelled", "cancelled_at": 1, "value": "si", "label": "Sí",
+ "total": 2, "responses": [
+  {"question": "C1 ¿Seguimos?", "index": 0, "status": "answered",
+   "value": "si", "label": "Sí", "values": []}],
+ "error": "cancelada por el usuario", "ok": false}
+```
+
+Cancelar en la Pregunta 1 (botón/texto/`/cancel`) → `cancelled_at=0` y
+`responses=[]` (`test_chain_cancel_at_first_question_has_no_responses`,
+`test_chain_cancel_with_slash_cancel`).
+
+### 6.4 Timeout de la Pregunta 2 (exit 3, respuestas previas conservadas)
+
+```json
+{"status": "timeout", "total": 2, "cancelled_at": null,
+ "responses": [
+  {"question": "T1 ¿Primera?", "index": 0, "status": "answered", "value": "si"},
+  {"question": "T2 ¿Sin respuesta?", "index": 1, "status": "timeout",
+   "value": null, "elapsed": 1.01}]}
+```
+
+`--total-timeout` corta la cadena completa con el mismo esquema
+(`test_chain_total_timeout_cuts_remaining`).
+
+### 6.5 `--no-wait` + `tgc wait`
+
+```json
+$ tgc ask … --no-wait --json
+{"ok": true, "status": "pending", "request_id": "ed88pg", "message_id": 1022,
+ "total": 2, "questions": [{"text": "W1 ¿Nombre?", "index": 0, "id": "q1"},
+                           {"text": "W2 ¿Comentario?", "index": 1, "id": "q2"}]}
+
+$ tgc wait ed88pg --json    # exit 0
+{"status": "answered", "total": 2, "request_id": "ed88pg",
+ "responses": [{"index": 0, "value": "ana", "status": "answered"},
+               {"index": 1, "text": "todo ok", "status": "answered"}], "ok": true}
+```
+
+### 6.6 Casos cubiertos (mapeo a tests)
+
+| # | Caso | Test |
+|---|---|---|
+| 1 | Cadena 2: Q1 por botón + Q2 por texto (default) | `test_chain_two_button_then_free_text` |
+| 2 | Cadena 3 con opciones distintas y orden estricto (Q2 no antes de Q1) | `test_chain_three_distinct_options` |
+| 3 | "✍️ Otra respuesta" habilita texto con `--no-free-text` | `test_chain_other_answer_button_accepts_text` |
+| 4 | Cancelar con botón en Q2 (conserva Q1) | `test_chain_cancel_button_keeps_previous_answers` |
+| 5 | Cancelar escribiendo "cancelar" y con `/cancel` | `test_chain_cancel_by_typing_cancelar`, `test_chain_cancel_with_slash_cancel` |
+| 6 | `--no-free-text`: texto ignorado (pista), luego botón | `test_no_free_text_ignores_typed_message` |
+| 7 | `--no-cancel`: markup sin botón cancelar | `test_no_cancel_flag_removes_cancel_button` |
+| 8 | Timeout en Q2 con `--timeout 1` (Q1 conservada, responses[1].timeout) | `test_chain_timeout_on_second_question` |
+| 9 | `--total-timeout` corta la cadena | `test_chain_total_timeout_cuts_remaining` |
+| 10 | `--no-wait` + `tgc wait` devuelve todas | `test_chain_no_wait_then_wait` |
+| 11 | multi: opciones acumuladas + "✅ Listo" → `values` | `test_chain_multi_question` |
+| 12 | Compat v1.1 single-question + `--free-text` explícito; texto libre por defecto | `test_single_question_compat_v11`, `test_single_question_accepts_free_text_by_default` |
+| 13 | Esquema JSON estable + cancelar sin respuestas | `test_chain_json_schema`, `test_chain_cancel_at_first_question_has_no_responses` |
+| 14 | Sin sesión → exit 4 | `test_ask_chain_without_session_exits_4` |
+| 15 | Flags inválidas (`--timeout 0`, `--total-timeout 0/-2`, `--next` sin texto/pregunta) → exit 2 | `test_ask_chain_invalid_timeouts_exit_2` (5 parametrizados) |
 
 ---
 
 ## 7. QR: verificación con decodificador independiente
 
-El encoder QR (`telegram_cli/qr.py`, versiones 1–10, ECL L/M/Q/H, máscaras 0–7)
-se valida con un **decodificador propio** en `tests/qr_decoder.py` que **no
-importa** el encoder y re-deriva desde la matriz:
-
-- información de formato **BCH(15,5)** en sus **dos copias** (generador `0x537`,
-  máscara `0x5412`): verifica ECL y máscara;
-- información de versión **BCH(18,6)** (`0x1F25`) para v≥7;
-- mapa de módulos de función (finder/separador/timing/alignment/formato/versión);
-- lectura en zigzag, desentrelazado por bloques y **síndromes Reed-Solomon**
-  (GF(256), primitivo `0x11D`) → ECC correcto;
-- segmentos byte UTF-8 → texto exacto.
-
-Cobertura (`tests/test_qr.py`, 62 tests): roundtrip de payloads ASCII/UTF-8/
-emoji/deep-link/vacío, todas las ECL, todas las máscaras, versiones 1–10,
-capacidad exacta (+1 byte → `QRError`), roundtrip desde render ASCII
-(`charset="ascii"`) y desde **PNG** (píxeles vía Pillow), y detección de
-matrices manipuladas (módulo de datos, formato y versión). El decodificador
-**detecta** errores de ECC por síndromes, no los corrige (no hace falta: el
-encoder debe producir 0 síndromes); no cubre versiones > 10 porque el encoder
-tampoco.
-
-Evidencia complementaria del owner de `link` (fuera de la suite): **73 QR de
-referencia** externos decodificados a mano/offline con su propio script
-`.scratch/link/*` (no hay red en el repo; referencias guardadas en disco).
-
-**Aceptación humana con el móvil**: con `tgc login --method code` (o
-`tgc link`), en el stderr aparecen el deep link `https://t.me/<bot>?start=CODE`
-y el QR ASCII. Escanear el QR con la cámara del móvil, pulsar “Start” y
-comprobar que el código impreso en el terminal coincide con el del enlace. Para
-PNG: `tgc login --method qr` genera el PNG en `pairing/`; abrirlo y escanearlo.
-La automatización verifica el contenido del QR por decodificador propio; el
-escaneo físico es el único paso manual y queda fuera de la suite.
+El encoder QR (`telegram_cli/qr.py`, v1–10, ECL L/M/Q/H, máscaras 0–7) se valida
+con un **decodificador propio** (`tests/qr_decoder.py`) que **no importa** el
+encoder y re-deriva desde la matriz: formato BCH(15,5) en sus dos copias
+(generador `0x537`, máscara `0x5412`), versión BCH(18,6) para v≥7 (`0x1F25`),
+mapa de módulos de función, lectura zigzag + desentrelazado, **síndromes
+Reed-Solomon** (GF(256), primitivo `0x11D`) y segmentos byte UTF-8.
+62 tests: roundtrip ASCII/UTF-8/emoji/deep-link/vacío, todas las ECL y máscaras,
+versiones 1–10, capacidad exacta (+1 → `QRError`), render ASCII y **PNG**
+(píxeles), y detección de matrices manipuladas (datos, formato, versión).
+Aceptación humana: escanear el QR con el móvil y comprobar que el código del
+deep link `https://t.me/<bot>?start=<CODE>` coincide con el del terminal;
+evidencia complementaria del owner de `link`: 73 QR de referencia externos.
 
 ---
 
-## 8. Migración v1.0 → v1.1 (link.json)
+## 8. Migración v1.0 → v1.1 (sigue cubierta)
 
-Escenario cubierto (`test_e2e_auth.py::test_migration_from_legacy_link_json` y
-`test_migration_from_tgc_legacy_home_override`; unitario en
-`test_config_auth.py::test_migrate_legacy_link_json`):
-
-1. Home con layout v1.0: `link.json` (`LinkInfo` v1 con `token_enc` AES-GCM,
-   `owner`, `bot_username`, `api_base`) + `key` local.
-2. Cualquier comando que cargue credenciales (`tgc status`/`doctor`/`send`, y
-   también `linker.set_token/login`) dispara `config.migrate_legacy`.
-3. Resultado: `key.token` (token descifrado, cifrado re-cifrado con la clave del
-   home nuevo o texto plano para `plain-b64`), `secrets.json` con
-   `session.owner` + `session.bot` (nunca token) y el original renombrado a
-   `link.json.migrated`.
-4. **Idempotente**: si ya existe `key.token` o `secrets.json` no toca nada; una
-   segunda pasada no duplica archivos ni backups.
-5. `TGC_LEGACY_HOME` permite migrar desde otro directorio (p. ej.
-   `~/.telegram-cli`); también se renombra allí a `link.json.migrated`.
-6. Sin `TGC_LEGACY_HOME` y con `TGC_HOME` explícito **no** se lee el
-   `~/.telegram-cli` real (los tests siempre definen `TGC_HOME` → aislamiento).
-
-Verificación literal: tras `status --json` en el test, `key.token` descifra al
-token del fake, `secrets.json` contiene owner `424242`/bot `tgc_fake_bot` y no
-contiene el token, `link.json` desaparece y existe `link.json.migrated`;
-después, `tgc send` funciona con la sesión migrada (probado).
+`test_e2e_auth.py::test_migration_from_legacy_link_json` y
+`test_migration_from_tgc_legacy_home_override`:
+`link.json` v1.0 (con `token_enc` AES-GCM, owner y bot) → `key.token` +
+`secrets.json` + `link.json.migrated`, idempotente; con `TGC_LEGACY_HOME` desde
+otro directorio; la sesión migrada funciona con el daemon (`tgc send`).
+Unitario equivalente en `test_config_auth.py::test_migrate_legacy_link_json`.
+Sin `TGC_LEGACY_HOME` y con `TGC_HOME` explícito **no** se lee el
+`~/.telegram-cli` real.
 
 ---
 
 ## 9. Cobertura por archivo
 
-Ver tabla de §2. Los archivos nuevos/actualizados en v1.1 son:
+Ver tabla de §2 (20 archivos, 402 tests). Novedades v1.2:
 
-- **nuevos**: `tests/test_config_auth.py` (18), `tests/test_e2e_auth.py` (19).
-- **actualizados**: `tests/conftest.py` (helpers `token_file`/`secrets_file`/
-  `token_raw`/`token_plain`/`token_blob`/`secrets_data`/`session_data`/
-  `link_data` compuesto, `set_token`/`login`/`logout`, `backup_dirs`,
-  `run(devnull_stdin=…)`), `test_config.py` (Paths v1.1 y `save_link`
-  compuesto), `test_e2e_link.py` (token en `key.token`, sesión en
-  `secrets.json`, `--force` → `backups/<ts>/`), `test_e2e_security.py` (token
-  solo en `key.token`; con `--encrypt` en ningún archivo).
+- **nuevo** `tests/test_e2e_ask_chain.py` (22).
+- **ampliado** `tests/test_protocol.py` (+4: `AskQuestion`, `AskResult` v1.2,
+  constantes `ASK_INDEX_*`) → 32.
+- **adaptado** `tests/test_e2e_ask.py` a los botones nuevos por defecto
+  (opciones al inicio + "Otra respuesta"/"Cancelar"); sigue verde.
+- **incluido** `tests/test_e2e_probe.py` (9, aportado por cli) para
+  `tgc probe token|session`.
 
-Todo el código de producto era **ajeno** (core/link/cli/interact); los tests no
-modifican módulos del producto.
+No se modificó ningún módulo de producto desde tests.
 
 ---
 
 ## 10. Limitaciones
 
-1. **Sin prueba contra `api.telegram.org` real**: la suite usa siempre el fake.
-   `scripts/e2e_live.py` (requiere `TGC_BOT_TOKEN` + móvil) sigue siendo la
-   prueba real opcional y no se ejecutó en esta sesión. Tampoco se probaron
-   límites reales de Telegram (archivos >20 MB, 429 reales, long-poll de 30 s;
-   el fake capa el long-poll a 3 s por velocidad).
-2. **Token en texto plano por defecto** (decisión de producto: mismo modelo que
-   `~/.ssh`). `tgc doctor` avisa con `status="warn"` y recomienda
-   `tgc set token --encrypt`; con `--encrypt` el token no aparece en claro en
-   ningún archivo del home (test explícito). Riesgo residual documentado: un
-   backup de `key.token` copia el token tal cual.
-3. **Permisos POSIX no verificables en Windows**: los 3 tests de `0600/0700`
-   quedan SKIP; la lógica existe y se ejercitará en POSIX.
-4. **LAN pairing solo en loopback** (descubrimiento UDP + TCP en `127.0.0.1`,
-   con `TGC_LAN_PORT` propio); no se probó en dos máquinas reales ni el broadcast
-   entre interfaces. `link_qr` (página LAN) y `login --method qr` no tienen E2E
-   automatizado (requieren navegador/móvil); la página es HTTP sin TLS y el
-   token viaja cifrado con clave efímera (documentado en `docs/LINKING.md`).
-5. **Rutas TTY no automatizadas**: prompt interactivo bien resuelto (getpass) y
-   aprobación interactiva de `link lan --serve`; sí se cubre el caso sin TTY
-   (pipe y DEVNULL → exit 2/0 sin colgar).
-6. **Migración**: si el `link.json` legacy estaba cifrado y falta la clave local
-   del home de origen, el ciphertext se conserva pero el token no es legible
-   hasta re-loguear/`set token` (comportamiento best-effort del contrato).
-7. **Comandos sin cobertura E2E dedicada**: `doctor`/`status` sí (auth), pero
-   `config show/get/set`, `commands`, `capabilities`, `skill`, `version`,
-   `logs --follow` y `serve --foreground` solo tienen smoke manual o cobertura
-   indirecta.
-8. **Duración**: ~133–145 s (Windows, 367 tests). Objetivo original de v1.0 era
-   < 120 s; v1.1 añade 19 E2E de auth con homes aislados. Se prioriza
-   determinismo sobre velocidad; no se comparten homes entre tests de auth a
-   propósito.
+1. **Sin prueba contra `api.telegram.org` real**: todo contra el fake. La prueba
+   real opcional (`scripts/e2e_live.py`, requiere `TGC_BOT_TOKEN` + móvil) no se
+   ejecutó en esta sesión. Tampoco límites reales de Telegram (>20 MB, 429
+   reales, long-poll 30 s; el fake capa a 3 s).
+2. **Token en texto plano por defecto** (decisión de producto). `doctor` avisa y
+   recomienda `tgc set token --encrypt`; con `--encrypt` el token no aparece en
+   claro en ningún archivo (test explícito). Riesgo residual: un backup de
+   `key.token` copia el token tal cual.
+3. **Permisos POSIX** (`0600/0700`) no verificables en Windows: 3 SKIP.
+4. **LAN pairing solo en loopback**; `link_qr`/`login --method qr` y aprobación
+   interactiva por TTY no tienen E2E (requieren navegador/móvil/2 máquinas).
+5. **Cadenas v1.2**: cobertura por CLI/JSON, no se comparan los textos humanos de
+   progreso (stderr) salvo que el JSON sea la fuente de verdad; `multi` se prueba
+   en una cadena de una pregunta (no mezclando multi + preguntas simples en la
+   misma cadena); `--header` no se verifica visualmente; cancelación durante un
+   `multi` sin responder no se prueba. Límite de 25 preguntas por cadena
+   (implementación) no se estresa a propósito.
+6. **Migración legacy**: si el `link.json` cifrado perdió su clave local de
+   origen, el ciphertext se conserva pero el token no es legible hasta
+   re-loguear/`set token` (best-effort del contrato).
+7. **Comandos sin E2E dedicada**: `config show/get/set`, `commands`,
+   `capabilities`, `skill`, `version`, `logs --follow`, `serve --foreground` solo
+   tienen smoke/manual o cobertura indirecta.
+8. **Duración** ~137–152 s (Windows, 402 tests); se prioriza determinismo sobre
+   velocidad (homes aislados en auth y cadenas).
 
 ---
 
@@ -378,25 +380,46 @@ modifican módulos del producto.
 
 | # | Módulo | Severidad | Estado | Descripción / reproducción |
 |---|---|---|---|---|
-| 1 | `cli.py` | Alta (bloqueo) | **Corregido durante v1.1** | `tgc set token` sin argumento con `stdin=DEVNULL` (caso agente) **colgaba** en `getpass` en Windows (`NUL` da `isatty()==True`). Fix de cli: `_stdin_has_console()` con `GetConsoleMode` y `UsageError` exit 2 antes de getpass. Regresión cubierta en `test_set_token_without_argument_or_env_exits_2` (pipe y DEVNULL, sin timeout). Verificado: exit 2 en ~0.5 s. |
-| 2 | `lanpair.py` | Baja | **Abierto** (conocido v1.0) | Tras consumir el código, la siguiente conexión puede devolver `protocol: conexión LAN cortada` en vez de `denied` (el host deniega antes de leer el `hello` → RST en Windows). Nunca entrega payload. Repro: emparejar correcto y repetir `PairClient(peer, MISMO_CODIGO).fetch()` en bucle. El E2E acepta `{denied, protocol}` y está documentado. |
-| 3 | `menus.py` | Baja (mal uso de API) | **Abierto** | `MenuEngine(client, object())`/`FormEngine(...)`: `_validate()` lanza `MenuError`, pero la ruta de error llama a `_result()` → `self.spec.name` → `AttributeError` en vez de devolver `status="error"`. No afecta al CLI (siempre pasa specs válidos). |
-| 4 | `formats.py` | Baja | Limitación documentada | Markdown anidado no soportado: `markdown_to_html("**a *b* c**")` → `'*<i>a </i>b<i> c</i>*'`. El contrato no promete anidamiento. |
-| 5 | `protocol.py` | Baja | Limitación documentada | `protocol.from_dict(Owner, None)` lanza `TypeError` (Owner tiene campos obligatorios y el helper hace `cls()`); `Owner.from_dict` sí maneja `None`. No afecta al producto. |
-| 6 | Infra de tests | Informativo | **Abierto** | Flakes solo con **varias suites pytest en paralelo** sobre el repo (recursos locales compartidos: puertos UDP de discovery, CPU/GIL). Secuencial: 2/2 corridas completas verdes. Recomendación: no ejecutar dos pytest a la vez. |
-| 7 | Tests v1.1 (míos) | Informativo | Corregido | El primer barrido v1.1 destapó 3 tests v1.0 que asumían `link.json`/`link.bak`; se actualizaron a `key.token`+`secrets.json`+`backups/<ts>/`. También un archivo de test quedó doble-codificado al parchearlo con PowerShell; detectado y reescrito en UTF-8. |
+| 1 | `daemon.py` | **Alta (bloqueo)** | **Corregido durante v1.2** | El hilo driver de la cadena se lanzaba sin `args=(chain,)`: al responder la Pregunta 1, moría con `TypeError: Daemon._run_ask_chain() missing 1 required positional argument: 'chain'` y la cadena nunca avanzaba (CLI colgado hasta timeout). Repro: `tgc ask Q1 --option a,A --next Q2`, pulsar A; log del daemon con el traceback. Fix: `args=(chain,)`. |
+| 2 | `daemon.py` | **Alta (carrera)** | **Corregido durante v1.2** | `_finalize_chain` marcaba `chain.done=True` **antes** de anexar los eventos terminales (`cancelled/timeout/done`); si se cancelaba/expiraba justo tras la Q1, `_op_ask` despertaba con `events` vacío y retornaba sin `done` explícito → el transporte emitía `done` con el último dict (`accepted`, sin `status`) → CLI salía **1** con `AskResult status:"pending"` (~1/3 de las veces). Repro: mandar `/cancel` inmediatamente al ver la Pregunta 1; stream real `['accepted','done']` con `done.data==accepted.data`. Fix: emitir eventos terminales y `done_event` antes de marcar `done` (y/o `done` explícito en `_op_ask` si ya está done). |
+| 3 | `daemon.py` | Media | **Corregido durante v1.2** | `--no-free-text` no se respetaba (el texto se aceptaba igual). Detectado por el Lead con sonda independiente; cubierto por `test_no_free_text_ignores_typed_message` y por el flujo "Otra respuesta" con `--no-free-text`. |
+| 4 | `cli.py` | Alta (bloqueo) | **Corregido durante v1.1** | `tgc set token` sin argumento con `stdin=DEVNULL` colgaba en `getpass` (Windows: `NUL` da `isatty()==True`). Fix con `GetConsoleMode` y `UsageError` exit 2; regresión cubierta con pipe y DEVNULL (`test_set_token_without_argument_or_env_exits_2`). |
+| 5 | `lanpair.py` | Baja | **Abierto** (conocido v1.0) | Tras consumir el código, la siguiente conexión puede devolver `protocol: conexión LAN cortada` en vez de `denied` (host deniega antes de leer `hello` → RST en Windows; nunca entrega payload). El E2E acepta `{denied, protocol}`. |
+| 6 | `menus.py` | Baja (mal uso de API) | **Abierto** | `MenuEngine/FormEngine` con un objeto que no es su spec: `_validate()` lanza `MenuError` pero la ruta de error accede a `self.spec.name` → `AttributeError` en vez de devolver `status="error"`. No afecta al CLI. |
+| 7 | `formats.py` | Baja | Limitación documentada | Markdown anidado no soportado: `markdown_to_html("**a *b* c**")` produce marcas cruzadas. |
+| 8 | `protocol.py` | Baja | Limitación documentada | `protocol.from_dict(Owner, None)` lanza `TypeError` (campos obligatorios + `cls()`); `Owner.from_dict` sí maneja `None`. |
+| 9 | Infra de tests | Informativo | **Abierto** | Flakes solo con **varias suites pytest en paralelo** sobre el repo (recursos locales compartidos: puertos UDP de discovery, daemons de homes compartidos por módulo, CPU). Secuencial: 2/2 corridas completas verdes. |
+| 10 | Tests v1.2 (míos) | Informativo | Corregido | Un archivo de test v1.1 quedó doble-codificado en UTF-8 por un parche con PowerShell; detectado y reescrito limpio. |
+
+Otros fixes verificados durante v1.2 (reportados por el Lead/core y cubiertos por
+la suite; sin entrada propia en la tabla para no duplicar):
+
+- **`daemon.py`: timeout en bucle infinito** — el driver de la cadena hacía
+  `continue` al vencer el deadline sin procesar el estado `timeout`, por lo que
+  `--timeout`/`--total-timeout` podían no finalizar. Corregido: solo entra a
+  timeout con `slot.status=="pending"` y el siguiente ciclo finaliza.
+  Cubierto por `test_chain_timeout_on_second_question` y
+  `test_chain_total_timeout_cuts_remaining`.
+- **`transport.py`: aislamiento de streams** — `Connection.all_updates=False`
+  por defecto y `push` solo a conexiones suscritas: los streams `ask` ya no
+  reciben eventos `update`/`ping` intercalados (antes el `update` del texto podía
+  llegar al stream antes que el `answered`). Sin regresión en los E2E de
+  subscribe/menú/form/daemon.
 
 ---
 
-## 12. Cambios respecto al informe v1.0
+## 12. Cambios respecto al informe v1.1
 
-- **Cuantía**: 330 → **367** tests (364 PASS + 3 SKIP); nuevos
-  `test_config_auth.py` (18) y `test_e2e_auth.py` (19).
-- **Almacenamiento**: `link.json` v1.0 → `key.token` + `secrets.json`; backups a
-  `backups/<ts>/` (ya no `link.bak`); migración automática con
-  `link.json.migrated`.
-- **Superficie**: `tgc set token` / `tgc login` / `tgc logout` (+ `set api-base`)
-  y compatibilidad total de `tgc link`/`tgc unlink`.
-- **Seguridad verificada**: el token solo está en `key.token` cuando el modo es
-  texto plano; `secrets.json`, historial, logs y estado nunca lo contienen; con
-  `--encrypt` no aparece en claro en ningún archivo.
+- **Cuantía**: 367 → **402** tests (399 PASS + 3 SKIP); nuevo
+  `test_e2e_ask_chain.py` (22), `test_protocol.py` +4 (32) y
+  `test_e2e_probe.py` (9, aportado por cli).
+- **Producto**: `ask` ahora es una **cadena** (`--next`) con texto libre por
+  defecto, controles "Otra respuesta"/"Cancelar"/"Listo", timeout por pregunta y
+  `--total-timeout`; JSON `AskResult` v1.2 con `responses[]` y `cancelled_at`;
+  compat total con el ask de una pregunta v1.1.
+- **Bugs corregidos en v1.2** (con tests de regresión): driver de cadena sin
+  `args`, carrera al finalizar/cancelar, timeout del driver en bucle infinito,
+  `--no-free-text` ignorado y aislamiento de streams en `transport.py`
+  (`all_updates=False`).
+- **Evidencia**: §2 (dos corridas), §6 (JSON real de cadena, cancelación, timeout,
+  `--no-wait`+`wait`).
