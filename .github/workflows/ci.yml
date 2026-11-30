@@ -49,10 +49,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Instalar paquete y pytest (runtime sin dependencias)
+      - name: Instalar paquete, extras y pytest
+        # Los tests cubren también los extras (crypto/PNG/YAML/rich): se instalan
+        # para que la suite no degrade y oculte regresiones. El runtime sigue sin
+        # dependencias obligatorias.
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest
+          python -m pip install -e ".[full,dev]"
 
       - name: Comprobar sintaxis (py_compile)
         # shell bash: el glob lo expande el shell en Linux y Windows (Git Bash).
