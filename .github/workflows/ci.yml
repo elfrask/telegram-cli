@@ -33,7 +33,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Nunca usar el ~/.tgc real en CI (tests y CLI lo respetan).
-      TGC_HOME: ${{ runner.temp }}/tgc-home-ci
+      # Ojo: `runner` no está permitido en env de job; se usa github.workspace.
+      TGC_HOME: ${{ github.workspace }}/.tgc-home-ci
     strategy:
       fail-fast: false
       matrix:

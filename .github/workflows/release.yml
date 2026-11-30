@@ -54,7 +54,8 @@ jobs:
     timeout-minutes: 30
     env:
       # Home temporal: tests, CLI y el smoke nunca tocan el ~/.tgc real.
-      TGC_HOME: ${{ runner.temp }}/tgc-home-release
+      # Ojo: `runner` no está permitido en env de job; se usa github.workspace.
+      TGC_HOME: ${{ github.workspace }}/.tgc-home-release
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
