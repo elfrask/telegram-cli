@@ -87,7 +87,7 @@ scripts/build_exe.py         construye dist/tgc.exe (onefile/onedir) local y en 
 scripts/smoke_exe.py         smoke real del EXE frozen (incluye daemon vía __daemon-bootstrap)
 scripts/bump_version.py      sincroniza VERSION (protocol.py) y pyproject.toml
 .github/workflows/           ci.yml (tests) y release.yml (tag v* / dispatch, con gates)
-site/                        submódulo telegram-cli.github.io (landing + docs en Vite)
+site/                        submódulo telegram-cli-page (landing + docs en Vite)
 tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel, RELEASES.md = releases/EXE)
 ```
 
