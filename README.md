@@ -34,9 +34,10 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
 ```
 
-**Versión actual: v1.3** — modo túnel/watch para DeepSeek Harness, opencode y pi,
-preguntas encadenadas, autenticación en dos pasos (`set token` + `login`),
-capturas de pantalla y plugins instalables con `tgc plug-install`.
+**Versión actual: v1.0.0** (primera release pública) — modo túnel/watch para
+DeepSeek Harness, opencode y pi, preguntas encadenadas, autenticación en dos
+pasos (`set token` + `login`), capturas de pantalla y plugins instalables con
+`tgc plug-install`.
 
 ---
 
@@ -414,6 +415,7 @@ los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
 ## Documentación
 
 - 🌐 Sitio oficial: [elfrask.github.io/telegram-cli.github.io](https://elfrask.github.io/telegram-cli.github.io/) — landing, instalación del CLI y de los plugins, prompts «pídeselo a tu agente» y guía del CLI.
+- 🚀 [Notas de despliegue](https://elfrask.github.io/telegram-cli.github.io/deploy-notes/) — infraestructura, pipelines de CI/release y notas de la versión 1.0.0.
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos y túnel.
 - [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
