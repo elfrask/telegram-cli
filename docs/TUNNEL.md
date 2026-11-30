@@ -358,7 +358,11 @@ El plugin de DeepSeek Harness recuerda el túnel abierto en
 - si el bridge cae de forma inesperada, reintenta abrirlo hasta **3 veces**
   (backoff 1 s / 3 s / 8 s) con la misma sesión, cwd y título;
 - al **recargar/reiniciar DSH**, reabre el túnel automáticamente si el estado
-  tiene menos de 12 h y la sesión (`session-…`) sigue existiendo;
+  tiene menos de 12 h **y la misma sesión (`session-…`) sigue existiendo**. Si
+  DSH arranca con una sesión distinta, no se reabre: hay que abrirlo a mano;
+- el túnel se cierra cuando lo pides tú (`/tgc-tunnel off` o el toggle), cuando
+  se descarga/cierra el plugin (cerrar o reiniciar DSH), cuando termina la sesión
+  del agente o por inactividad del daemon (4 h). No queda abierto “para siempre”.
 - `/tgc-tunnel off` (o el toggle) borra el estado y desactiva el auto-reopen;
 - `TGC_TUNNEL_AUTO=0` desactiva todo el auto-reconnect; `TGC_TUNNEL_AUTO_DELAY_MS`
   ajusta el delay de auto-open (por defecto 2000 ms).

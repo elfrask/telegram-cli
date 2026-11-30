@@ -741,7 +741,13 @@ check(
   pluginLoaded.__internals.tunnels.get(agent.id) !== undefined,
   `tunnels=${pluginLoaded.__internals.tunnels.size}`,
 );
+const loadedHadTunnel = pluginLoaded.__internals.tunnels.get(agent.id) !== undefined;
 for (const dispose of loaded.cleanups) dispose();
+check(
+  "al descargar el plugin (harness cerrándose) se cierra el túnel abierto",
+  loadedHadTunnel && pluginLoaded.__internals.tunnels.size === 0,
+  `tunnels=${pluginLoaded.__internals.tunnels.size}`,
+);
 pluginLoaded.__internals.clearAutoState("harness");
 await tick(20);
 
@@ -760,6 +766,35 @@ check(
   `tunnels=${pluginFresh.__internals.tunnels.size}`,
 );
 for (const dispose of freshCtx.cleanups) dispose();
+
+// 8) Estado guardado de OTRA sesión: no se reabre (solo la misma sesión).
+const mismatchHome = path.join(TMP, "mismatch-home");
+fs.mkdirSync(mismatchHome, { recursive: true });
+process.env.TGC_HOME = mismatchHome;
+fs.writeFileSync(
+  path.join(mismatchHome, "tunnel-dsh-auto.json"),
+  JSON.stringify({
+    enabled: true,
+    agent: "dsh",
+    session: "session-otra-distinta",
+    cwd: agent.session.header.cwd,
+    title: "Otra sesión",
+    updated_at: new Date().toISOString(),
+  }),
+);
+const mismatchCtx = makeCtx();
+const pluginMismatch = await import(`${pathToFileURL(modulePath).href}?v=auto-mismatch`);
+pluginMismatch.__internals.setSpawn(fakeSpawn);
+spawnsBefore = spawnCount;
+pluginMismatch.apply(mismatchCtx.ctx);
+await tick(80);
+check(
+  "estado de otra sesión no se reabre (solo la misma)",
+  pluginMismatch.__internals.tunnels.size === 0 && spawnCount === spawnsBefore,
+  `tunnels=${pluginMismatch.__internals.tunnels.size}`,
+);
+for (const dispose of mismatchCtx.cleanups) dispose();
+pluginMismatch.__internals.clearAutoState("harness");
 pluginLoaded.__internals.resetAutoBackoffForTests();
 process.env.TGC_HOME = path.join(TMP, "tgc-home");
 process.env.TGC_TUNNEL_AUTO_DELAY_MS = "3600000";
