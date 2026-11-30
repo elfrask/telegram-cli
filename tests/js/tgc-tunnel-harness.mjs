@@ -50,6 +50,8 @@ const plugin = await import(`${pathToFileURL(modulePath).href}?v=${Date.now()}`)
 // Mock de spawn: hijo en memoria con stdio "pipe".
 // ---------------------------------------------------------------------------
 let lastChild = null;
+let lastAskChild = null;
+let lastSpawnArgs = [];
 let spawnCount = 0;
 function makeFakeChild() {
   const child = new EventEmitter();
@@ -77,10 +79,17 @@ function makeFakeChild() {
   };
   return child;
 }
-const fakeSpawn = () => {
+const fakeSpawn = (command, args = [], options = {}) => {
   spawnCount += 1;
-  lastChild = makeFakeChild();
-  return lastChild;
+  lastSpawnArgs = Array.isArray(args) ? args.map(String) : [];
+  const child = makeFakeChild();
+  // `tgc ask` se lanza como subproceso aparte del bridge: mismo fake, distinto rol.
+  if (lastSpawnArgs.includes("ask")) {
+    lastAskChild = child;
+  } else {
+    lastChild = child;
+  }
+  return child;
 };
 function parseWrites() {
   return lastChild.writes
@@ -243,6 +252,7 @@ const ctx = {
 // apply() / openTunnel()
 // ---------------------------------------------------------------------------
 plugin.apply(ctx);
+plugin.__internals.setSpawn(fakeSpawn);
 check("apply() registra /tgc-tunnel", registered.length === 1 && registered[0].name === "tgc-tunnel");
 check("apply() engancha ctx.effect", effects.length === 1);
 
@@ -814,6 +824,57 @@ services.agents.list = watchList;
 delete process.env.TGC_TUNNEL_SESSION_WATCH_MS;
 closeTunnels();
 plugin.__internals.clearAutoState("harness");
+
+// 10) Preguntas del agente (`ask_user_question`) → `tgc ask` con timeout alto.
+const questionListener = (listeners.get("user-questions/request") ?? [])[0];
+check(
+  "registra el waterfall user-questions/request",
+  typeof questionListener === "function",
+);
+autoStateFixture();
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(20);
+lastAskChild = null;
+const askRequest = {
+  questions: [
+    {
+      id: "q1",
+      question: "¿Despliego?",
+      header: "Deploy",
+      options: [{ label: "Sí" }, { label: "No" }],
+    },
+  ],
+  agent,
+  signal: new AbortController().signal,
+};
+const askPromise = questionListener(askRequest, () => "FALLBACK");
+await tick(30);
+check(
+  "pregunta del agente → lanza tgc ask con timeout 24h",
+  Array.isArray(lastSpawnArgs) &&
+    lastSpawnArgs.includes("ask") &&
+    lastSpawnArgs.includes("86400") &&
+    lastAskChild !== null,
+  JSON.stringify(lastSpawnArgs.slice(-8)),
+);
+lastAskChild.stdout.write(
+  `${JSON.stringify({
+    ok: true,
+    status: "answered",
+    responses: [{ label: "Sí", value: "0", text: null, status: "answered" }],
+  })}\n`,
+);
+lastAskChild.emit("exit", 0, null);
+const askBatch = await askPromise;
+check(
+  "respuesta de Telegram → batch de userQuestions",
+  askBatch?.answers?.[0]?.id === "q1" && askBatch.answers[0].selected[0] === "Sí",
+  JSON.stringify(askBatch),
+);
+closeTunnels();
+plugin.__internals.clearAutoState("harness");
+const fallbackAnswer = questionListener(askRequest, () => "FALLBACK");
+check("sin túnel no intercepta la pregunta (fallback)", fallbackAnswer === "FALLBACK");
 
 pluginLoaded.__internals.resetAutoBackoffForTests();
 process.env.TGC_HOME = path.join(TMP, "tgc-home");

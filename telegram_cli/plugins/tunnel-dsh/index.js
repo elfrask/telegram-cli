@@ -1889,8 +1889,229 @@ export function closeAll(reason = "shutdown") {
 }
 
 // ---------------------------------------------------------------------------
-// Registro Cordis
+// Preguntas del agente (ask_user_question) -> Telegram vía `tgc ask`
 // ---------------------------------------------------------------------------
+/** Tope del daemon (`_ask_global_timeout`): 24 h por pregunta. */
+const QUESTION_ASK_TIMEOUT_S = 86400;
+
+/** Error con la forma que el servicio `userQuestions` reconoce. */
+function userQuestionError(message, code) {
+  const error = new Error(String(message));
+  error.name = "UserQuestionError";
+  error.code = String(code);
+  return error;
+}
+
+/** Texto de la pregunta para Telegram (header + detalle incluidos). */
+function questionDisplayText(question) {
+  const parts = [];
+  if (question?.header) parts.push(String(question.header));
+  parts.push(String(question?.question ?? "").trim());
+  if (question?.detail) parts.push(String(question.detail));
+  return truncate(parts.filter((part) => part).join("\n\n"), 3500);
+}
+
+/** Argumentos de `tgc ask` para una cadena de preguntas del harness. */
+function buildAskArgs(questions) {
+  const args = ["ask", "--json", "--total-timeout", String(QUESTION_ASK_TIMEOUT_S)];
+  questions.forEach((question, index) => {
+    if (index > 0) args.push("--next");
+    args.push(questionDisplayText(question));
+    args.push("--timeout", String(QUESTION_ASK_TIMEOUT_S));
+    for (const [optionIndex, option] of (question.options ?? []).entries()) {
+      // value = índice (estable y sin comas); label = texto exacto del harness.
+      args.push("--option", `${optionIndex},${String(option?.label ?? "")}`);
+    }
+    if (question.multiSelect) args.push("--multi");
+  });
+  return args;
+}
+
+/** Traduce la respuesta de `tgc ask` al batch que espera `userQuestions`. */
+function answersFromAskPayload(questions, payload) {
+  const status = String(payload?.status ?? "");
+  if (status !== "answered") {
+    const cancelled = status === "cancelled";
+    throw userQuestionError(
+      cancelled
+        ? "ask_user_question cancelled from Telegram"
+        : "ask_user_question timed out waiting for Telegram",
+      cancelled ? "ASK_CANCELLED" : "ASK_TIMED_OUT",
+    );
+  }
+  const responses = Array.isArray(payload?.responses) ? payload.responses : [];
+  return {
+    answers: questions.map((question, index) => {
+      const response = responses[index] ?? {};
+      const labels = (question.options ?? []).map((option) => String(option?.label ?? ""));
+      const labelFromValue = (value) => {
+        const number = Number(value);
+        return Number.isInteger(number) && labels[number] !== undefined
+          ? labels[number]
+          : String(value ?? "");
+      };
+      if (question.multiSelect) {
+        const values = Array.isArray(response.values) ? response.values : [];
+        const item = {
+          id: String(question.id),
+          selected: values.map(labelFromValue).filter(Boolean),
+        };
+        if (response.text !== undefined && response.text !== null && String(response.text).trim()) {
+          item.custom = String(response.text);
+        }
+        return item;
+      }
+      if (response.label !== undefined && response.label !== null && String(response.label).trim()) {
+        return { id: String(question.id), selected: [labelFromValue(response.label)] };
+      }
+      if (response.text !== undefined && response.text !== null && String(response.text).trim()) {
+        // Texto libre en single-select: `custom` reemplaza a la opción.
+        return { id: String(question.id), selected: [], custom: String(response.text) };
+      }
+      return { id: String(question.id), selected: [] };
+    }),
+  };
+}
+
+/** Ejecuta `tgc ask --json` y devuelve el batch de respuestas. */
+function askViaTgc(request, spawnImpl) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnTunnelBridge(spawnImpl, TGC_BIN, buildAskArgs(request.questions));
+    } catch (error) {
+      reject(userQuestionError(`no pude lanzar tgc ask: ${describeError(error)}`, "NO_PROVIDER"));
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = (error, batch) => {
+      if (done) return;
+      done = true;
+      if (error) reject(error);
+      else resolve(batch);
+    };
+    child.stdout?.on?.("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on?.("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on?.("error", (error) =>
+      finish(userQuestionError(`tgc ask falló: ${describeError(error)}`, "NO_PROVIDER")),
+    );
+    child.on?.("exit", () => {
+      try {
+        const payload = JSON.parse(stdout.trim());
+        finish(null, answersFromAskPayload(request.questions, payload));
+      } catch (error) {
+        finish(
+          userQuestionError(
+            `tgc ask no devolvió una respuesta válida: ${truncate(stderr || stdout, 300) || describeError(error)}`,
+            "NO_PROVIDER",
+          ),
+        );
+      }
+    });
+    // `tgc ask` ya tiene su propio timeout alto; este es solo una red de seguridad.
+    const guard = setTimeout(() => {
+      try {
+        child.kill?.();
+      } catch {
+        /* ya terminó */
+      }
+      finish(userQuestionError("tgc ask no terminó", "ASK_TIMED_OUT"));
+    }, (QUESTION_ASK_TIMEOUT_S + 300) * 1000);
+    if (typeof guard.unref === "function") guard.unref();
+  });
+}
+
+/**
+ * Waterfall `user-questions/request`: si hay un túnel abierto para esa sesión,
+ * pregunta por Telegram con timeout de 24 h. Si el harness usa espera *timed*,
+ * cuando su ventana expira se sigue esperando la respuesta y se entrega como
+ * respuesta tardía (`ctx.userQuestions.answer`).
+ */
+function questionPipelineHandler(ctx) {
+  return (request, next) => {
+    const fallback = () => (typeof next === "function" ? next() : undefined);
+    try {
+      const questions = Array.isArray(request?.questions) ? request.questions : [];
+      if (!questions.length) return fallback();
+      const sessionId = sessionIdOf(request?.agent);
+      let handle = sessionId ? tunnels.get(sessionId) : undefined;
+      if (!handle && tunnels.size === 1) handle = [...tunnels.values()][0];
+      if (!handle) return fallback();
+
+      const answerPromise = askViaTgc(request, defaultSpawn);
+      const callId = request?.wait?.callId;
+      const signal = request?.signal;
+      if (!callId || !signal || typeof signal.addEventListener !== "function") {
+        return answerPromise;
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          try {
+            signal.removeEventListener?.("abort", onAbort);
+          } catch {
+            /* signal ya cerrado */
+          }
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          // La espera timed expiró: el tool devolverá "pending". Cuando llegue
+          // la respuesta de Telegram se entrega como respuesta tardía.
+          answerPromise
+            .then((batch) => {
+              try {
+                const service = ctx.userQuestions ?? ctx.get?.("userQuestions");
+                if (service && typeof service.answer === "function") {
+                  service.answer(request.agent, String(callId), batch);
+                  log(`pregunta ${String(callId)} respondida tarde desde Telegram`);
+                }
+              } catch (error) {
+                log(`no pude entregar la respuesta tardía: ${describeError(error)}`);
+              }
+            })
+            .catch((error) => log(`pregunta tardía sin respuesta: ${describeError(error)}`));
+          reject(
+            userQuestionError(
+              "ask_user_question timed out before the user answered",
+              "ASK_TIMED_OUT",
+            ),
+          );
+        };
+        try {
+          signal.addEventListener("abort", onAbort, { once: true });
+        } catch {
+          /* sin signal: seguir con la respuesta normal */
+        }
+        answerPromise.then(
+          (batch) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(batch);
+          },
+          (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(error);
+          },
+        );
+      });
+    } catch (error) {
+      log(`pregunta del harness no pipelineada: ${describeError(error)}`);
+      return fallback();
+    }
+  };
+}
+
 function commandHandler(ctx) {
   return async (invocation = {}) => {
     try {
@@ -1953,6 +2174,7 @@ function commandHandler(ctx) {
 export function apply(ctx) {
   // (Re)montaje: un plugin nuevo puede reutilizar el módulo tras un dispose.
   disposing = false;
+  let disposeQuestions = null;
   const register = () => {
     const description =
       "Espeja esta sesión en Telegram y permite escribir instrucciones desde el móvil (tgc tunnel)";
@@ -1974,6 +2196,12 @@ export function apply(ctx) {
       } catch (error) {
         log(`no se pudo desregistrar /${COMMAND}: ${describeError(error)}`);
       }
+      try {
+        if (typeof disposeQuestions === "function") disposeQuestions();
+      } catch (error) {
+        log(`no se pudo desregistrar el pipeline de preguntas: ${describeError(error)}`);
+      }
+      disposeQuestions = null;
       closeAll("plugin-dispose");
     };
     try {
@@ -1992,6 +2220,19 @@ export function apply(ctx) {
     return cleanup;
   };
   register();
+  // Preguntas del agente (`ask_user_question`) por Telegram cuando hay túnel.
+  if (typeof ctx.on === "function") {
+    try {
+      const dispose = ctx.on(
+        "user-questions/request",
+        questionPipelineHandler(ctx),
+        { global: true },
+      );
+      if (typeof dispose === "function") disposeQuestions = dispose;
+    } catch (error) {
+      log(`no se pudo registrar el pipeline de preguntas: ${describeError(error)}`);
+    }
+  }
   // Hook de carga/recarga: intenta reabrir el último túnel tras el delay.
   try {
     cancelAutoOpenTimer();
@@ -2025,6 +2266,9 @@ export const __internals = Object.freeze({
   pendingRespawns,
   autoEnabledByEnv,
   autoStateFresh,
+  questionPipelineHandler,
+  buildAskArgs,
+  answersFromAskPayload,
   setAutoBackoffForTests(backoff) {
     if (Array.isArray(backoff) && backoff.length) {
       autoBackoffMs = backoff.map((value) => Math.max(0, Number(value) || 0));

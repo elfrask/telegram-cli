@@ -116,6 +116,21 @@ Al descargarse el plugin (cerrar/reiniciar DSH) también se cierra el túnel.
 `auto-reconnect: agotados 3 reintentos`. El túnel abierto se anuncia igual que
 siempre en Telegram (`🛰️ Túnel abierto · dsh · sesión …`).
 
+## Preguntas del agente por Telegram
+
+Con un túnel abierto, el plugin intercepta el waterfall
+`user-questions/request` del harness (`ask_user_question` y aprobaciones) y las
+envía a Telegram con `tgc ask --json` usando un **timeout de 24 h** por pregunta
+y cadena. Las respuestas de botones o texto libre vuelven al agente como el
+batch que espera `userQuestions` (`{answers:[{id,selected,custom}]}`).
+
+- Si el harness usa espera *timed* y su ventana expira antes de que respondas,
+  el tool devuelve `pending`; cuando llega la respuesta de Telegram se entrega
+  como **respuesta tardía** con `ctx.userQuestions.answer(...)`.
+- Sin túnel abierto el plugin no intercepta: la pregunta sigue en la UI normal
+  del harness (fallback).
+- Cancelar en Telegram se traduce en `ASK_CANCELLED`.
+
 ## Requisitos
 
 - DeepSeek Harness 0.2+ con el registro de comandos (`commands`), el servicio de
