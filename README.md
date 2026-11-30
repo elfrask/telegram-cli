@@ -413,7 +413,7 @@ los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
 
 ## Documentación
 
-- 🌐 Sitio oficial: [telegram-cli.github.io](https://telegram-cli.github.io) — landing, instalación del CLI y de los plugins, prompts «pídeselo a tu agente» y guía del CLI.
+- 🌐 Sitio oficial: [elfrask.github.io/telegram-cli.github.io](https://elfrask.github.io/telegram-cli.github.io/) — landing, instalación del CLI y de los plugins, prompts «pídeselo a tu agente» y guía del CLI.
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos y túnel.
 - [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
