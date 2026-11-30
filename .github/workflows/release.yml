@@ -195,6 +195,13 @@ jobs:
     # Con publish=false este job no se ejecuta (no hay aprobacion ni Release).
     environment: release
     steps:
+      # `gh release create` ejecuta git (repo/remote/tag): sin checkout falla
+      # con "fatal: not a git repository". fetch-depth: 0 trae el tag.
+      - name: Checkout (contexto git para gh release)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Descargar artefacto
         uses: actions/download-artifact@v4
         with:
