@@ -274,6 +274,38 @@ def wait_registry(home: Path, count: int, timeout: float = 20.0) -> list[dict[st
     raise TimeoutError(f"no hay {count} túneles registrados en {tunnels_dir(home)}")
 
 
+def _cleanup_daemon_tunnels(home: Path) -> None:
+    """Cierra los túneles que siga contando el daemon (aunque el registro local
+    se haya borrado): evita que un test deje cupo ocupado para el siguiente
+    (TUNNEL_MAX_OPEN) si el bridge murió antes de su ``TUNNEL_CLOSE``."""
+    try:
+        from telegram_cli import config, transport
+        from telegram_cli.protocol import Op
+
+        client = transport.Client(config.Paths(home), auto_start=False)
+        try:
+            listed = client.call(Op.TUNNEL_LIST, {}, timeout=10.0)
+            for item in listed.get("items") or []:
+                tunnel_id = str((item or {}).get("tunnel_id") or "")
+                if not tunnel_id:
+                    continue
+                try:
+                    client.call(
+                        Op.TUNNEL_CLOSE,
+                        {"tunnel_id": tunnel_id, "reason": "cleanup test"},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    continue
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def cleanup_tunnels(tgc: Any) -> None:
     """Cierra túneles/registros residuales sin tocar ~/.tgc real."""
     try:
@@ -286,6 +318,7 @@ def cleanup_tunnels(tgc: Any) -> None:
                     tgc.run("tunnel", "stop", str(tunnel_id), "--json", timeout=20)
     except Exception:
         pass
+    _cleanup_daemon_tunnels(Path(tgc.home))
     for path in registry_files(tgc.home):
         try:
             path.unlink()
