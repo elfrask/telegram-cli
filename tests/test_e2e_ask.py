@@ -80,6 +80,10 @@ def test_ask_free_text_by_reply(linked_ctx: TgcContext, shared_fake) -> None:
     process = _ask_process(linked_ctx, f"{mark} ¿Cómo te llamás?", "--free-text", "--timeout", "25")
     try:
         sent = _ask_message(shared_fake, mark, since)
+        # El daemon registra el msg_map (reply_to -> request_id) al recibir la
+        # respuesta de sendMessage; si el reply llega antes, se pierde y el ask
+        # expira. Dar un margen pequeño evita el flake en runners lentos.
+        time.sleep(0.35)
         shared_fake.send_text("Ana", reply_to=sent["message_id"])
         result = process.wait(timeout=CMD_TIMEOUT)
     except BaseException:
