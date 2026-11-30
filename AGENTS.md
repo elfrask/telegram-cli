@@ -15,6 +15,7 @@ en **dos pasos** (`tgc set token` → `~/.tgc/key.token`, `tgc login` →
 2. [`PLAN.md`](PLAN.md) — plan de producto, fases, riesgos y criterios de aceptación.
 3. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — cómo encaja todo y cómo falla.
 4. Para usar el CLI desde un agente: [`telegram_cli/skill/SKILL.md`](telegram_cli/skill/SKILL.md).
+5. [`docs/RELEASES.md`](docs/RELEASES.md) — releases controladas, EXE de Windows y gates (tags, environments).
 
 ## Autenticación y almacenamiento (v1.1)
 
@@ -54,6 +55,11 @@ python -m telegram_cli --help
 - No hay acceso a `pip install`: no añadir dependencias obligatorias.
 - Las pruebas de integración levantan `tests/fake_bot_api.py`; no tocan
   `api.telegram.org`. La prueba real es opcional con `TGC_BOT_TOKEN`.
+- En este sandbox el **onefile** de PyInstaller no se puede ejecutar (el
+  bootloader crea `_MEI*` con DACL solo-owner y falla con `Permission denied`);
+  para validar el runtime frozen localmente usa `python scripts/build_exe.py
+  --onedir` + `python scripts/smoke_exe.py --exe dist/tgc/tgc.exe`. El onefile se
+  valida en CI (`windows-latest`), donde no existe esa restricción.
 
 ## Mapa de archivos
 
@@ -76,7 +82,13 @@ telegram_cli/plug_install.py instala plugins tunnel-* en DSH/opencode/pi
 telegram_cli/plugins/        fuentes de los plugins empaquetados (tunnel-dsh/opencode/pi)
 telegram_cli/screenshot.py   capturas de pantalla a $captures (GDI/PNG sin deps)
 telegram_cli/skill/SKILL.md  skill para agentes
-tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel)
+packaging/                   spec/launcher de PyInstaller + requirements de build (solo build)
+scripts/build_exe.py         construye dist/tgc.exe (onefile/onedir) local y en CI
+scripts/smoke_exe.py         smoke real del EXE frozen (incluye daemon vía __daemon-bootstrap)
+scripts/bump_version.py      sincroniza VERSION (protocol.py) y pyproject.toml
+.github/workflows/           ci.yml (tests) y release.yml (tag v* / dispatch, con gates)
+site/                        submódulo telegram-cli.github.io (landing + docs en Vite)
+tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel, RELEASES.md = releases/EXE)
 ```
 
 ## Verificación antes de dar algo por terminado
@@ -89,6 +101,8 @@ python -m telegram_cli set token --no-verify --json   # escribe key.token
 python -m telegram_cli status --json
 python scripts/tunnel_demo.py                          # demo del modo túnel (sin red)
 python -m telegram_cli plug-install tunnel-dsh --dry-run --json
+python scripts/build_exe.py --dry-run                  # plan del EXE (no construye)
+python scripts/bump_version.py --check                 # VERSION sincronizada
 ```
 
 Un cambio no está terminado si la suite E2E contra la Bot API falsa no está en

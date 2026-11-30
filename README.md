@@ -63,6 +63,19 @@ pip install -e ".[full]"     # cryptography (cifrado), Pillow (QR PNG), PyYAML, 
 | `PyYAML` | specs `.yaml` de menús/formularios | usar `.json` |
 | `rich` | colores y tablas | salida ANSI simple |
 
+### Windows sin Python: EXE autocontenido
+
+Cada release publica un ejecutable autocontenido (Python + extras incluidos) en
+[Releases](https://github.com/elfrask/telegram-cli/releases/latest):
+
+1. Descarga `tgc-vX.Y.Z-windows-x64.exe` junto a su `.sha256` y verifica el hash.
+2. Ejecuta `tgc.exe version` y usa el resto de comandos igual que con `tgc`.
+   SmartScreen puede avisar la primera vez: el binario aún no está firmado.
+
+El EXE lo construye PyInstaller en GitHub Actions (`scripts/build_exe.py` +
+`packaging/tgc.spec`) y **solo se publica con un tag `v*` o un dispatch manual
+aprobado**, nunca por push a una rama: ver [`docs/RELEASES.md`](docs/RELEASES.md).
+
 ---
 
 ## Autenticación (en dos pasos, una sola vez)
@@ -400,6 +413,7 @@ los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
 
 ## Documentación
 
+- 🌐 Sitio oficial: [telegram-cli.github.io](https://telegram-cli.github.io) — landing, instalación del CLI y de los plugins, prompts «pídeselo a tu agente» y guía del CLI.
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos y túnel.
 - [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
@@ -408,6 +422,7 @@ los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
 - [`docs/INTERACTION.md`](docs/INTERACTION.md) — esquema de menús y formularios.
 - [`docs/USAGE.md`](docs/USAGE.md) — guía de uso por casos.
 - [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — pruebas y resultados.
+- [`docs/RELEASES.md`](docs/RELEASES.md) — pipeline de releases, EXE de Windows y controles (tags, environments, aprobaciones).
 - [`AGENTS.md`](AGENTS.md) — para agentes que mantengan el repo.
 
 ## Licencia

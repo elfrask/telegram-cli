@@ -1,0 +1,64 @@
+name: CI
+
+# Gate de calidad: SOLO tests. Este workflow no construye ni publica releases.
+# Las releases viven en release.yml y solo se disparan con tags/manual (ver
+# docs/RELEASES.md).
+on:
+  push:
+    branches: [master, main]
+    # Cambios solo de docs/sitio no gastan runners.
+    paths-ignore:
+      - "docs/**"
+      - "site/**"
+      - "**/*.md"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "site/**"
+      - "**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    env:
+      # Nunca usar el ~/.tgc real en CI (tests y CLI lo respetan).
+      TGC_HOME: ${{ runner.temp }}/tgc-home-ci
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Instalar paquete y pytest (runtime sin dependencias)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+
+      - name: Comprobar sintaxis (py_compile)
+        # shell bash: el glob lo expande el shell en Linux y Windows (Git Bash).
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m py_compile telegram_cli/*.py scripts/*.py packaging/tgc_launcher.py
+
+      - name: Tests (Bot API falsa, sin red)
+        run: python -m pytest -q

@@ -1,0 +1,7 @@
+# Dependencias SOLO de build: generar el EXE de Windows con PyInstaller.
+#
+# El runtime de tgc NO las usa (stdlib puro); por eso no estan en
+# ``[project.dependencies]``. Instalar antes de ``python scripts/build_exe.py``:
+#
+#   python -m pip install -r packaging/requirements-build.txt
+pyinstaller>=6.0,<7

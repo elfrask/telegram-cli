@@ -5953,10 +5953,39 @@ def _error_ctx(raw: Sequence[str]) -> _Ctx:
     return _Ctx(args, json_mode=json_mode)
 
 
+# Flag interno de arranque del daemon congelado. Debe coincidir con
+# ``transport.DAEMON_BOOTSTRAP_ARG`` (lo verifica ``tests/test_frozen.py``).
+# No se registra en argparse a proposito: es el contrato interno CLI <-> EXE,
+# no un comando para personas ni agentes, y por eso no aparece en ``--help``
+# ni en ``capabilities``.
+DAEMON_BOOTSTRAP_ARG = "__daemon-bootstrap"
+
+
+def _is_daemon_bootstrap(raw: Sequence[str]) -> bool:
+    """¿Este argv es el relanzamiento interno del daemon (solo el flag)?"""
+    return len(raw) == 1 and raw[0] == DAEMON_BOOTSTRAP_ARG
+
+
+def _run_daemon_bootstrap() -> int:
+    """Entra como daemon en el proceso actual (solo lo usa el EXE congelado).
+
+    Imports perezosos: el camino normal del CLI no paga el import del daemon y
+    aqui no hace falta parser ni superficie publica.
+    """
+    from .config import Paths
+    from .daemon import run_daemon
+
+    return int(run_daemon(Paths()) or 0)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Punto de entrada ``tgc`` / ``python -m telegram_cli``."""
     _reconfigure_stdio()
     raw = [str(item) for item in (list(argv) if argv is not None else sys.argv[1:])]
+    if _is_daemon_bootstrap(raw):
+        # Antes de argparse: el EXE congelado se relanza a si mismo como daemon
+        # (ver transport._daemon_command y docs/RELEASES.md).
+        return _run_daemon_bootstrap()
     raw = _preprocess_tunnel_argv(raw)
     try:
         parser = build_parser()

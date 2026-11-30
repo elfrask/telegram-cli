@@ -1,0 +1,235 @@
+name: Release
+
+# Releases CONTROLADAS. Disparadores deliberados, nunca por push a ramas ni PR:
+#   1) push de un TAG v* (v1.3.1, v1.3.1-rc.1): construir y publicar.
+#   2) workflow_dispatch manual: tag + publish=false (dry-run, solo artefactos)
+#      o publish=true (publicar).
+#
+# Gates (ver docs/RELEASES.md):
+#   * Tag protegido: ruleset de tags v* solo admins/maintainers (GitHub UI).
+#   * `environment: release` en el job publish: required reviewers = aprobacion
+#     humana justo antes de crear/actualizar la Release.
+#   * `concurrency` sin cancelar: dos releases nunca se pisan.
+#   * Validacion tag == VERSION + tests + smoke del EXE antes de publicar.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existente a publicar (obligatorio, ej. v1.3.1)"
+        required: true
+        type: string
+      publish:
+        description: "Publicar la GitHub Release (false = dry-run: solo artefactos)"
+        required: true
+        type: boolean
+        default: false
+      prerelease:
+        description: "Marcar como prerelease"
+        required: true
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "true"
+          - "false"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  # Un grupo por tag/release; NO cancelar: una release a medias se corromperia.
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    name: build windows-x64 EXE
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Home temporal: tests, CLI y el smoke nunca tocan el ~/.tgc real.
+      TGC_HOME: ${{ runner.temp }}/tgc-home-release
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout (historia y tags completos)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Resolver y validar tag (formato + tag existente + VERSION)
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "$env:INPUT_TAG".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "$env:REF_NAME".Trim() }
+          if ($tag -notmatch '^v(?<core>\d+\.\d+\.\d+)(?<pre>-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Tag invalido '$tag'. Formato esperado: vX.Y.Z o vX.Y.Z-rc.N (sin 'v' adicional, sin espacios)."
+          }
+          $version = $Matches['core']
+          $hasSuffix = [bool]$Matches['pre']
+
+          # El tag debe existir: en dispatch se valida contra git; en push ya viene.
+          # (fetch-depth: 0 trae tags; el fetch extra lo deja explicito.)
+          git fetch --tags --force origin *> $null
+          git rev-parse --verify "refs/tags/$tag" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "El tag '$tag' no existe en el repo. Crealo y empujalo: git tag -a $tag -m '$tag' ; git push origin $tag"
+          }
+
+          $expected = (python -c "from telegram_cli.protocol import VERSION; print(VERSION)").Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($expected)) {
+            throw "No pude leer VERSION de telegram_cli/protocol.py"
+          }
+          if ($expected -ne $version) {
+            throw "Version desincronizada: telegram_cli/protocol.py VERSION=$expected pero el tag '$tag' implica $version. Corre 'python scripts/bump_version.py $version', commitea y rehaz/reapunta el tag."
+          }
+
+          # prerelease: dispatch manda; tag push sin input => auto por sufijo -rc/-beta.
+          $prerelease = $hasSuffix
+          switch ("$env:INPUT_PRERELEASE".Trim().ToLower()) {
+            "true"  { $prerelease = $true }
+            "false" { $prerelease = $false }
+            default { }
+          }
+          # push de tag => publicar; dispatch => solo si publish=true.
+          $shouldPublish = ($env:EVENT_NAME -eq "push") -or ("$env:INPUT_PUBLISH".Trim().ToLower() -eq "true")
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "should_publish=$($shouldPublish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "tag=$tag version=$version prerelease=$prerelease should_publish=$shouldPublish"
+
+      - name: Instalar dependencias (build, extras y pytest)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/requirements-build.txt
+          python -m pip install -e ".[full,dev]"
+
+      - name: Tests (antes de empaquetar)
+        run: python -m pytest -q
+
+      - name: Construir EXE onefile
+        run: python scripts/build_exe.py --clean
+
+      - name: Smoke EXE (version/help/capabilities/plug-list)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "dist/tgc.exe"
+          if (-not (Test-Path $exe)) { throw "no se genero $exe" }
+          $sizeMb = (Get-Item $exe).Length / 1MB
+          Write-Host ("EXE: {0:N1} MB" -f $sizeMb)
+          if ($sizeMb -lt 5 -or $sizeMb -gt 150) { throw "tamano del EXE sospechoso: $sizeMb MB" }
+          $expected = "${{ steps.meta.outputs.version }}"
+
+          $version = & $exe version --json | ConvertFrom-Json
+          if (-not $version.ok) { throw "version --json no devolvio ok" }
+          if ($version.version -ne $expected) { throw "version del EXE ($($version.version)) != $expected" }
+
+          & $exe --help | Out-Null
+          $caps = & $exe capabilities --json | ConvertFrom-Json
+          if (-not $caps.ok) { throw "capabilities --json no devolvio ok" }
+          if ($caps.count -lt 20) { throw "capabilities sospechosamente corto: $($caps.count)" }
+          if ($caps.command_names -notcontains "version") { throw "falta el comando version" }
+          if ("$($caps.command_names)" -match "daemon-bootstrap") { throw "el flag interno aparecio en capabilities" }
+
+          $plugins = & $exe plug-list --json | ConvertFrom-Json
+          if (-not $plugins.ok) { throw "plug-list --json no devolvio ok" }
+          Write-Host "smoke basico del EXE OK"
+
+      - name: Smoke daemon frozen (spawn real via __daemon-bootstrap)
+        # Arranca el daemon real con TGC_HOME temporal + Bot API falsa y comprueba
+        # status/stop: demuestra que spawn_daemon funciona en el EXE congelado.
+        run: python scripts/smoke_exe.py --exe dist/tgc.exe --timeout 60
+
+      - name: SHA256 del artefacto
+        shell: pwsh
+        run: |
+          $exe = "dist/tgc.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  tgc.exe" | Out-File -FilePath "dist/tgc.exe.sha256" -Encoding ascii
+          Write-Host "sha256=$hash"
+
+      - name: Subir artefactos del run (siempre, publish o no)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgc-windows-x64
+          path: |
+            dist/tgc.exe
+            dist/tgc.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publicar Release (${{ needs.build.outputs.tag }})
+    needs: build
+    # Solo si el build dijo publicar: push de tag, o dispatch con publish=true.
+    if: needs.build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Gate humano: environment protegido con required reviewers en repo settings.
+    # Con publish=false este job no se ejecuta (no hay aprobacion ni Release).
+    environment: release
+    steps:
+      - name: Descargar artefacto
+        uses: actions/download-artifact@v4
+        with:
+          name: tgc-windows-x64
+          path: dist
+
+      - name: Renombrar assets y calcular SHA256
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          asset="release-assets/tgc-${TAG}-windows-x64.exe"
+          mv dist/tgc.exe "$asset"
+          hash=$(sha256sum "$asset" | cut -d' ' -f1)
+          printf '%s  tgc-%s-windows-x64.exe\n' "$hash" "$TAG" > "${asset}.sha256"
+          ls -l release-assets
+
+      - name: Crear o actualizar la Release (idempotente)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          asset="release-assets/tgc-${TAG}-windows-x64.exe"
+          asset_sha="${asset}.sha256"
+          flags=(--generate-notes --title "tgc ${TAG}")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "La Release $TAG ya existe: actualizando assets (--clobber)."
+            gh release upload "$TAG" "$asset" "$asset_sha" --clobber
+            gh release edit "$TAG" --prerelease="$PRERELEASE"
+          else
+            echo "Creando Release $TAG (tag ya existente)."
+            gh release create "$TAG" --verify-tag "${flags[@]}" "$asset" "$asset_sha"
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,assets \
+            --jq '{tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'

@@ -176,8 +176,16 @@ def _source_dir(agent: str) -> Path:
 
 
 def _tgc_bin() -> tuple[list[str], list[str]]:
-    """Ejecutable real de ``tgc`` y avisos asociados."""
+    """Ejecutable real de ``tgc`` y avisos asociados.
+
+    Congelado (EXE de PyInstaller) el propio ejecutable *es* ``tgc``: se usa tal
+    cual, sin ``-m telegram_cli`` y sin aviso. En una instalacion normal se
+    prefiere el ``tgc`` del PATH y, si no existe, ``python -m telegram_cli`` con
+    un aviso de que conviene instalarlo.
+    """
     warnings: list[str] = []
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).resolve())], warnings
     found = shutil.which("tgc")
     if found:
         return [str(Path(found).resolve())], warnings

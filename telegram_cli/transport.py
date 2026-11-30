@@ -1179,6 +1179,25 @@ def _daemon_bootstrap() -> str:
     )
 
 
+#: argv interno que usa el EXE congelado para volver a entrar como daemon.
+#: No es superficie publica: no esta en argparse ni en ``capabilities`` (solo
+#: lo genera ``spawn_daemon`` y lo consume ``cli.main`` antes de parsear).
+DAEMON_BOOTSTRAP_ARG = "__daemon-bootstrap"
+
+
+def _daemon_command() -> list[str]:
+    """Comando para arrancar el daemon en un proceso hijo.
+
+    * Python instalado: ``python -c <bootstrap>``; no depende de entrypoints
+      (``tgc``) ni del directorio de trabajo.
+    * EXE de PyInstaller (``sys.frozen``): el propio ejecutable con el argv
+      interno :data:`DAEMON_BOOTSTRAP_ARG`, porque un EXE no acepta ``-c``.
+    """
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).resolve()), DAEMON_BOOTSTRAP_ARG]
+    return [sys.executable, "-c", _daemon_bootstrap()]
+
+
 def _read_log_tail(paths: config.Paths, *, limit: int = 8_000, lines: int = 20) -> str:
     try:
         with open(paths.log_file, "rb") as handle:
@@ -1218,12 +1237,18 @@ def spawn_daemon(paths: config.Paths, *, wait: float = 20.0) -> DaemonInfo:
     if existing is not None:
         stop_daemon(paths, wait=2.0)
 
-    command = [sys.executable, "-c", _daemon_bootstrap()]
+    command = _daemon_command()
     environment = dict(os.environ)
     environment["TGC_HOME"] = str(paths.root)
     environment.setdefault("PYTHONIOENCODING", "utf-8")
     environment.pop("TGC_JSON", None)
-    cwd = str(_package_root())
+    # Congelado: el cwd de ``_package_root()`` es ``sys._MEIPASS`` (se borra al
+    # salir el proceso padre y el hijo lo heredaria como cwd invalido). El home
+    # del daemon es estable, existe (``paths.ensure``) y es el sitio natural.
+    if getattr(sys, "frozen", False):
+        cwd = str(paths.root)
+    else:
+        cwd = str(_package_root())
 
     try:
         log_handle = open(paths.log_file, "ab")
