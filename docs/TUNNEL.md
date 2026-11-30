@@ -338,10 +338,33 @@ también por stderr).
 ### El túnel se cierra solo
 
 - El bridge murió: revisa `~/.tgc/logs/tunnel-<agente>-<sesión>.log`.
-- El daemon se reinició: los túneles se cierran con él (vuelve a ejecutar
-  `/tgc-tunnel`).
+- **Watchdog del daemon**: si el proceso del agente muere de golpe (crash, kill,
+  cierre del harness) el bridge no puede avisar. El daemon comprueba su PID cada
+  ≤10 s, cierra el túnel y avisa al chat con
+  `Motivo: el agente se desconectó (bridge terminado)`.
+- **Timeouts transitorios**: `tunnel_event`/`tunnel_input` se reintentan (hasta 3
+  veces con backoff) antes de cerrar; un timeout puntual del daemon ya no tumba
+  el túnel.
+- El daemon se reinició/apagó: verás `Motivo: el daemon se está apagando` o
+  `daemon no disponible` (los cierres ordenados no se auto-reabren).
 - Inactividad > 4 h (`TUNNEL_IDLE_CLOSE`) o límite de túneles abiertos.
 - La sesión del agente se cambió/cerró (nuevo chat, `/new`, `exit`).
+
+#### Auto-reconnect del plugin DSH
+
+El plugin de DeepSeek Harness recuerda el túnel abierto en
+`~/.tgc/tunnel-dsh-auto.json` (0600):
+
+- si el bridge cae de forma inesperada, reintenta abrirlo hasta **3 veces**
+  (backoff 1 s / 3 s / 8 s) con la misma sesión, cwd y título;
+- al **recargar/reiniciar DSH**, reabre el túnel automáticamente si el estado
+  tiene menos de 12 h y la sesión (`session-…`) sigue existiendo;
+- `/tgc-tunnel off` (o el toggle) borra el estado y desactiva el auto-reopen;
+- `TGC_TUNNEL_AUTO=0` desactiva todo el auto-reconnect; `TGC_TUNNEL_AUTO_DELAY_MS`
+  ajusta el delay de auto-open (por defecto 2000 ms).
+
+Los cierres pedidos por el humano (`/tgc-detach`, `tgc tunnel stop`) **no** se
+auto-reabren; los fallos, timeouts y reinicios sí.
 
 ### En Telegram no llegan los eventos
 
@@ -377,7 +400,9 @@ pásalo en el comando).
 - **Una sesión por túnel**: un túnel espeja una sesión concreta del agente; para
   otra sesión, abre otro túnel (hasta `TUNNEL_MAX_OPEN` = 3 por daemon).
 - **DSH requiere reiniciar/reload** el perfil para cargar el plugin.
-- **El agente debe estar vivo**: si cierras la sesión, el túnel se cierra.
+- **El agente debe estar vivo**: si cierras la sesión, el túnel se cierra. Con
+  el plugin DSH, el auto-reconnect lo reabre al recargar el plugin si estaba
+  activo (<12 h); en opencode/pi hay que ejecutar el comando del plugin.
 - El render es de solo lectura por parte del agente: Telegram edita mensajes en
   vivo, pero no reproduce historial previo a la apertura. El agente ve los
   prompts de Telegram como mensajes de usuario normales.

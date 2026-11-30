@@ -959,6 +959,9 @@ class TunnelRenderer:
         text = f"🔌 Túnel cerrado · {self.agent} · sesión {self.session}"
         if reason:
             text += f"\nMotivo: {reason}"
+            lowered = reason.lower()
+            if "agente" in lowered or "daemon no disponible" in lowered:
+                text += "\nReabrí el túnel con `/tgc-tunnel` cuando el agente esté listo."
         return self._send(text)
 
     # -- comandos del harness (v1.4) ----------------------------------------
@@ -1339,6 +1342,47 @@ class TunnelBridge:
                 self._detach_requested = True
         self._stop.set()
 
+    def _call_with_retry(
+        self,
+        op: str,
+        params: Mapping[str, Any],
+        *,
+        timeout: float,
+        what: str,
+        attempts: int = 3,
+    ) -> dict[str, Any]:
+        """Llama al daemon reintentando timeouts transitorios.
+
+        Un ``tunnel_event`` o ``tunnel_input`` que expira una sola vez (daemon
+        ocupado, API de Telegram lenta) no debe cerrar el túnel: se reintenta
+        con backoff y solo se rinde si el fallo persiste.
+        """
+        delay = 0.5
+        last: transport.TransportError | None = None
+        for attempt in range(1, max(1, int(attempts)) + 1):
+            try:
+                return self.client.call(op, dict(params), timeout=timeout)
+            except transport.TransportError as exc:
+                last = exc
+                message = str(exc).lower()
+                transient = any(
+                    token in message
+                    for token in ("timeout", "timed out", "temporal", "connection refused")
+                )
+                if not transient or attempt >= attempts:
+                    raise
+                self._log(
+                    logging.WARNING,
+                    "%s falló (%s); reintento %d/%d",
+                    what,
+                    crypto.redact(str(exc)),
+                    attempt,
+                    attempts,
+                )
+                time.sleep(delay)
+                delay *= 2
+        raise last  # pragma: no cover - solo si attempts <= 0
+
     def run(self) -> int:
         """Bloquea hasta que el tunel se cierra; devuelve el exit code."""
         self._configure_logging()
@@ -1346,7 +1390,7 @@ class TunnelBridge:
         try:
             return self._run()
         except KeyboardInterrupt:
-            self.request_stop("interrumpido por el usuario")
+            self.request_stop("interrumpido por el usuario", detach=True)
         except errors.TgcError as exc:
             self.emit({"type": "error", "message": exc.message})
             self.request_stop(exc.message)
@@ -1516,20 +1560,21 @@ class TunnelBridge:
             if self.client is None or self.tunnel_id is None:
                 continue
             try:
-                result = self.client.call(
+                result = self._call_with_retry(
                     Op.TUNNEL_EVENT,
                     {"tunnel_id": self.tunnel_id, "event": event},
                     timeout=30.0,
+                    what="tunnel_event",
                 )
             except transport.RemoteError as exc:
                 message = str(getattr(exc, "message", "") or exc)
                 if "desconocido" in message.lower() or "no existe" in message.lower():
-                    self.request_stop(message, detach=True)
+                    self.request_stop(message)
                     return
                 self._log(logging.WARNING, "tunnel_event falló: %s", crypto.redact(message))
                 continue
             except transport.TransportError as exc:
-                self.request_stop(f"daemon no disponible: {exc}", detach=True)
+                self.request_stop(f"daemon no disponible: {exc}")
                 return
             if isinstance(result, Mapping) and result.get("ok") is False:
                 self._log(logging.WARNING, "evento rechazado: %s", result.get("error"))
@@ -1541,16 +1586,17 @@ class TunnelBridge:
             if self.client is None or self.tunnel_id is None:
                 return
             try:
-                result = self.client.call(
+                result = self._call_with_retry(
                     Op.TUNNEL_INPUT,
                     {"tunnel_id": self.tunnel_id, "timeout": TUNNEL_INPUT_TIMEOUT},
                     timeout=TUNNEL_INPUT_TIMEOUT + 10.0,
+                    what="tunnel_input",
                 )
             except transport.RemoteError as exc:
-                self.request_stop(str(getattr(exc, "message", "") or exc), detach=True)
+                self.request_stop(str(getattr(exc, "message", "") or exc))
                 return
             except transport.TransportError as exc:
-                self.request_stop(f"daemon no disponible: {exc}", detach=True)
+                self.request_stop(f"daemon no disponible: {exc}")
                 return
             if not isinstance(result, Mapping):
                 continue
@@ -1584,7 +1630,15 @@ class TunnelBridge:
                 self.control and self.control.broadcast(cancel)
             if result.get("closed"):
                 reason = str(result.get("reason") or "túnel cerrado por el daemon")
-                self.request_stop(reason, detach=True)
+                lowered = reason.lower()
+                # Solo los cierres pedidos por el humano (o un apagado ordenado
+                # del daemon) llevan `detach`; los reinicios/timeouts/caídas se
+                # notifican como `closed` para que el plugin decida auto-reabrir.
+                user_close = any(
+                    token in lowered
+                    for token in ("detach", "tgc tunnel stop", "apagando")
+                )
+                self.request_stop(reason, detach=user_close)
                 return
         return
 

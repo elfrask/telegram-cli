@@ -320,6 +320,49 @@ def test_tunnel_list_status_stop(tunnel_home: TgcContext, shared_fake, bridges) 
     cleanup_tunnels(tunnel_home)
 
 
+def test_tunnel_watchdog_closes_orphaned_bridge(
+    tunnel_home: TgcContext, shared_fake, bridges
+) -> None:
+    """Si el bridge muere de golpe, el daemon lo detecta por PID y cierra."""
+    from telegram_cli.protocol import Op
+
+    mark = _mark("WATCHDOG")
+    since = len(shared_fake.sent)
+    bridge = bridges(session=f"test-{mark}")
+    ready = bridge.wait_ready()
+    tunnel_id = ready["tunnel_id"]
+    wait_registry(tunnel_home.home, 1)
+
+    # Kill duro: el bridge no llega a mandar `tunnel_close` al daemon.
+    bridge.proc.kill()
+    bridge.proc.wait(timeout=15)
+
+    client = _ipc_client(tunnel_home)
+    try:
+        deadline = time.monotonic() + 30
+        closed = False
+        while time.monotonic() < deadline:
+            data = client.call(Op.TUNNEL_LIST, {}, timeout=10.0)
+            items = [
+                item
+                for item in (data.get("items") or [])
+                if item.get("tunnel_id") == tunnel_id
+            ]
+            if not items:
+                closed = True
+                break
+            time.sleep(0.5)
+        assert closed, "el daemon no cerró el túnel cuyo bridge murió"
+    finally:
+        client.close()
+
+    # El cierre avisa al owner desde Telegram (con motivo).
+    message = wait_bot_message(
+        shared_fake, "Túnel cerrado", since=since, timeout=10
+    )
+    assert "bridge terminado" in (message.get("text") or "")
+
+
 # ---------------------------------------------------------------------------
 # 5) Límites: TUNNEL_MAX_OPEN, evento inválido y rate limit (IPC directo)
 # ---------------------------------------------------------------------------

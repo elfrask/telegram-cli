@@ -92,6 +92,11 @@ __all__ = ["Daemon", "run_daemon"]
 
 log = logging.getLogger(__name__)
 
+#: Cada cuánto se comprueba que el proceso del bridge siga vivo. Un bridge
+#: muerto de golpe (agente cerrado/crasheado) no puede avisar al daemon, así que
+#: el daemon lo detecta por PID y cierra el túnel con aviso al owner.
+TUNNEL_WATCHDOG_INTERVAL = 10.0
+
 
 # ---------------------------------------------------------------------------
 # Textos de usuario
@@ -518,6 +523,7 @@ class _Tunnel:
     created_at: float = 0.0
     title: str | None = None
     cwd: str | None = None
+    bridge_pid: int = 0
     notice_message_id: int | None = None
     last_event_at: float = 0.0
     last_input_at: float = 0.0
@@ -788,6 +794,7 @@ class Daemon:
             ("tgc-send", self._worker_loop),
             ("tgc-tunnel-flush", self._tunnel_flush_loop),
             ("tgc-tunnel-idle", self._tunnel_idle_loop),
+            ("tgc-tunnel-watchdog", self._tunnel_watchdog_loop),
         )
         for name, target in specs:
             thread = threading.Thread(target=target, name=name, daemon=True)
@@ -2849,6 +2856,40 @@ class Daemon:
                     except Exception:  # pragma: no cover
                         log.debug("no se pudo cerrar el túnel inactivo", exc_info=True)
 
+    def _tunnel_watchdog_loop(self) -> None:
+        """Cierra los túneles cuyo bridge (proceso del agente) ya no existe.
+
+        Si el agente/plugin muere de golpe (kill, crash, cierre del harness) el
+        bridge no puede enviar ``tunnel_close``: sin este watchdog el túnel
+        quedaría "abierto" hasta el cierre por inactividad (4 h) y los mensajes
+        del owner se perderían en silencio.
+        """
+        while not self._stop.wait(TUNNEL_WATCHDOG_INTERVAL):
+            with self._tunnels_lock:
+                tunnels = [
+                    tunnel
+                    for tunnel in self._tunnels.values()
+                    if not tunnel.closed and tunnel.bridge_pid > 0
+                ]
+            for tunnel in tunnels:
+                if config.pid_alive(tunnel.bridge_pid):
+                    continue
+                log.warning(
+                    "bridge del túnel %s terminó (pid %s); cerrando y avisando",
+                    tunnel.tunnel_id,
+                    tunnel.bridge_pid,
+                )
+                try:
+                    self._close_tunnel(
+                        tunnel, "el agente se desconectó (bridge terminado)"
+                    )
+                except Exception:  # pragma: no cover - cierre best effort
+                    log.debug(
+                        "no se pudo cerrar el túnel huérfano %s",
+                        tunnel.tunnel_id,
+                        exc_info=True,
+                    )
+
     def _op_tunnel_open(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
         owner = self.link.owner
         if owner is None:
@@ -2863,6 +2904,12 @@ class Daemon:
         cwd = str(cwd_value).strip() if cwd_value else None
         meta = params.get("meta")
         meta = dict(meta) if isinstance(meta, Mapping) else None
+        bridge_pid = 0
+        if meta:
+            try:
+                bridge_pid = int(meta.get("bridge_pid") or 0)
+            except (TypeError, ValueError):
+                bridge_pid = 0
         caps_raw = params.get("capabilities")
         capabilities = {
             str(item).strip().lower()
@@ -2898,6 +2945,7 @@ class Daemon:
                 created_at=created,
                 title=title,
                 cwd=cwd,
+                bridge_pid=bridge_pid,
                 last_event_at=created,
                 last_input_at=created,
                 capabilities=capabilities,
