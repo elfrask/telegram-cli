@@ -35,18 +35,14 @@ const MAX_SUMMARY = 160;
 const KILL_GRACE_MS = 1500;
 
 const EVENT_TYPES = [
-  "session.next.text.started",
-  "session.next.text.delta",
-  "session.next.text.ended",
-  "session.next.tool.called",
-  "session.next.tool.success",
-  "session.next.tool.failed",
-  "session.next.prompt.admitted",
-  "message.updated",
-  "message.part.updated",
+  "session.text.started",
+  "session.text.delta",
+  "session.text.ended",
+  "session.tool.called",
+  "session.tool.success",
+  "session.tool.failed",
   "session.status",
   "session.idle",
-  "session.error",
 ];
 
 /** Túneles abiertos, indexados por sessionID. */
@@ -96,6 +92,21 @@ function log(line) {
 function describeError(error) {
   if (error instanceof Error) return error.message || error.name;
   return String(error);
+}
+
+async function awaitMaybeEffect(value) {
+  // La API v2 puede entregar un Effect (contexto Effect) en vez de Promise;
+  // `await` sobre un Effect no lo ejecuta, así que lo resolvemos explícitamente.
+  if (
+    value &&
+    typeof value === "object" &&
+    typeof value.pipe === "function" &&
+    typeof value.then !== "function"
+  ) {
+    const { Effect } = await import("effect");
+    return await Effect.runPromise(value);
+  }
+  return await value;
 }
 
 function truncate(text, limit = MAX_SUMMARY) {
@@ -278,7 +289,7 @@ export function createTunnel(options) {
             log("ctx.session.prompt no disponible: prompt descartado");
             return;
           }
-          Promise.resolve(send({ sessionID, text, delivery: "queue" })).catch((error) =>
+          Promise.resolve(awaitMaybeEffect(send({ sessionID, text, delivery: "queue" }))).catch((error) =>
             log(`session.prompt falló: ${describeError(error)}`),
           );
           break;
@@ -289,11 +300,11 @@ export function createTunnel(options) {
           const abort = ctx?.session?.abort;
           try {
             if (typeof interrupt === "function") {
-              Promise.resolve(interrupt({ sessionID })).catch((error) =>
+              Promise.resolve(awaitMaybeEffect(interrupt({ sessionID }))).catch((error) =>
                 log(`session.interrupt falló: ${describeError(error)}`),
               );
             } else if (typeof abort === "function") {
-              Promise.resolve(abort({ sessionID })).catch((error) =>
+              Promise.resolve(awaitMaybeEffect(abort({ sessionID }))).catch((error) =>
                 log(`session.abort falló: ${describeError(error)}`),
               );
             } else {
@@ -388,7 +399,7 @@ function forwardTo(event, emit) {
   const type = event.type;
   const properties = event?.properties ?? event?.data ?? {};
   switch (type) {
-    case "session.next.prompt.admitted": {
+    case "session.prompt.admitted": {
       const prompt = properties.prompt ?? {};
       const text = typeof prompt.text === "string" ? prompt.text : "";
       if (typeof properties.messageID === "string") {
@@ -423,14 +434,14 @@ function forwardTo(event, emit) {
       if (part.text.trim()) emit({ type: "user_message", text: part.text });
       break;
     }
-    case "session.next.text.started": {
+    case "session.text.started": {
       const id = String(properties.textID ?? "");
       const state = tunnels.get(properties.sessionID);
       stateOf(state)?.assistantText.set(id, "");
       emit({ type: "assistant_start", id });
       break;
     }
-    case "session.next.text.delta": {
+    case "session.text.delta": {
       const id = String(properties.textID ?? "");
       const state = stateOf(tunnels.get(properties.sessionID));
       const delta = typeof properties.delta === "string" ? properties.delta : "";
@@ -438,7 +449,7 @@ function forwardTo(event, emit) {
       if (delta) emit({ type: "assistant_delta", id, text: delta });
       break;
     }
-    case "session.next.text.ended": {
+    case "session.text.ended": {
       const id = String(properties.textID ?? "");
       const state = stateOf(tunnels.get(properties.sessionID));
       const text = typeof properties.text === "string" ? properties.text : (state?.assistantText.get(id) ?? "");
@@ -446,7 +457,7 @@ function forwardTo(event, emit) {
       emit({ type: "assistant_end", id, text });
       break;
     }
-    case "session.next.tool.called": {
+    case "session.tool.called": {
       emit({
         type: "tool_start",
         id: String(properties.callID ?? ""),
@@ -455,7 +466,7 @@ function forwardTo(event, emit) {
       });
       break;
     }
-    case "session.next.tool.success": {
+    case "session.tool.success": {
       emit({
         type: "tool_end",
         id: String(properties.callID ?? ""),
@@ -464,7 +475,7 @@ function forwardTo(event, emit) {
       });
       break;
     }
-    case "session.next.tool.failed": {
+    case "session.tool.failed": {
       const error = properties.error ?? {};
       emit({
         type: "tool_end",
@@ -533,7 +544,7 @@ async function setup(ctx) {
     let title = `opencode · ${sessionID.slice(0, 8)}`;
     let cwd = process.cwd();
     try {
-      const info = await ctx.session?.get?.({ sessionID });
+      const info = await awaitMaybeEffect(ctx.session?.get?.({ sessionID }));
       const session = info?.data ?? info;
       if (typeof session?.title === "string" && session.title.trim()) title = session.title;
       if (typeof session?.directory === "string" && session.directory.trim()) cwd = session.directory;
