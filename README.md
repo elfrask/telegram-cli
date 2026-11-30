@@ -138,7 +138,7 @@ tgc login lan --join         # (en la máquina nueva) recibe token+sesión cifra
 > **Atajo compatible**: `tgc link` = `set token` + `login` en un solo paso (útil
 > para automatizar); `tgc link --token …` y `tgc unlink` siguen disponibles.
 
-### Migración desde v1.0
+### Migración desde el layout v1.0 (anterior a la release pública)
 
 Si ya tenías `~/.telegram-cli/link.json` (o un `link.json` dentro de un
 `TGC_HOME`), la primera orden de `tgc` lo migra automáticamente a
