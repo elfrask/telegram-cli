@@ -43,6 +43,8 @@ const AUTO_MAX_RETRIES = 3;
 const AUTO_BACKOFF_MS = Object.freeze([1000, 3000, 8000]);
 /** Delay tras cargar/recargar el plugin para dejar asentar los servicios. */
 const AUTO_OPEN_DELAY_MS = 2000;
+/** Cada cuánto se comprueba que la sesión del túnel siga existiendo. */
+const SESSION_WATCH_MS_DEFAULT = 15000;
 
 /** Túneles abiertos por este plugin, indexados por id de sesión. */
 const tunnels = new Map();
@@ -147,6 +149,13 @@ function autoDelayMs() {
   const raw = Number(process.env.TGC_TUNNEL_AUTO_DELAY_MS);
   if (Number.isFinite(raw) && raw >= 0) return Math.min(60000, Math.floor(raw));
   return AUTO_OPEN_DELAY_MS;
+}
+
+/** Intervalo del watchdog de sesión; `TGC_TUNNEL_SESSION_WATCH_MS` (tests) lo ajusta. */
+function sessionWatchMs() {
+  const raw = Number(process.env.TGC_TUNNEL_SESSION_WATCH_MS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.min(300000, Math.floor(raw));
+  return SESSION_WATCH_MS_DEFAULT;
 }
 
 function autoStatePath() {
@@ -278,6 +287,25 @@ function resolveAgentForSession(ctx, sessionId) {
 function autoBackoffFor(attempt) {
   const index = Math.min(Math.max(0, Number(attempt) - 1), autoBackoffMs.length - 1);
   return Math.max(0, Number(autoBackoffMs[index]) || 0);
+}
+
+/**
+ * ¿Sigue existiendo la sesión? `true`/`false` si el servicio `agents` puede
+ * listar; `null` si no hay forma fiable de saberlo (no cerrar en ese caso).
+ */
+function sessionExists(ctx, sessionId) {
+  const wanted = String(sessionId ?? "").trim();
+  if (!wanted) return false;
+  const registry = serviceOf(ctx, "agents");
+  if (!registry || typeof registry.list !== "function") return null;
+  try {
+    const items = registry.list();
+    if (!Array.isArray(items)) return null;
+    return items.some((item) => sessionIdOf(item) === wanted);
+  } catch (error) {
+    log(`agents.list() falló al comprobar la sesión: ${describeError(error)}`);
+    return null;
+  }
 }
 
 function clearPendingRespawn(sessionId) {
@@ -1387,6 +1415,7 @@ export function openTunnel(options) {
     presentCalls: new Map(),
     disposers: [],
     killTimer: null,
+    sessionWatchTimer: null,
   };
 
   let reader = null;
@@ -1407,6 +1436,7 @@ export function openTunnel(options) {
   const teardown = (reason) => {
     if (state.closed) return;
     state.closed = true;
+    stopSessionWatch();
     for (const dispose of state.disposers.splice(0)) {
       try {
         dispose();
@@ -1481,6 +1511,47 @@ export function openTunnel(options) {
   };
 
   const handle = { sessionId, title, cwd, close, get child() { return child; } };
+
+  // Watchdog de sesión: si el usuario cierra la sesión (o el harness la
+  // descarta) sin cerrar el túnel, se cierra y se olvida el auto-reopen.
+  // Se exigen 3 fallos consecutivos para no cerrar por un fallo transitorio.
+  let sessionWatchMisses = 0;
+  let sessionWatchSeen = false;
+  function stopSessionWatch() {
+    if (state.sessionWatchTimer === null) return;
+    try {
+      clearInterval(state.sessionWatchTimer);
+    } catch {
+      /* timer ya cancelado */
+    }
+    state.sessionWatchTimer = null;
+  }
+  function startSessionWatch() {
+    const interval = sessionWatchMs();
+    if (!interval) return;
+    sessionWatchMisses = 0;
+    state.sessionWatchTimer = setInterval(() => {
+      if (state.closed || disposing) return;
+      const exists = sessionExists(ctx, sessionId);
+      if (exists === null) return; // sin información fiable: no cerrar
+      if (exists) {
+        sessionWatchSeen = true;
+        sessionWatchMisses = 0;
+        return;
+      }
+      // Si el servicio `agents` nunca listó esta sesión, no cerramos: puede
+      // ser una sesión no listable. Solo cerramos tras verla y dejar de verla.
+      if (!sessionWatchSeen) return;
+      sessionWatchMisses += 1;
+      if (sessionWatchMisses < 3) return;
+      log(`la sesión ${sessionId} ya no existe; cierro el túnel y olvido el auto-reopen`);
+      clearAutoState("sesión cerrada");
+      close("session-ended");
+    }, interval);
+    if (typeof state.sessionWatchTimer?.unref === "function") {
+      state.sessionWatchTimer.unref();
+    }
+  }
 
   // --- stdout del bridge → acciones sobre el agente ----------------------
   try {
@@ -1799,6 +1870,7 @@ export function openTunnel(options) {
   });
 
   registry.set(sessionId, handle);
+  startSessionWatch();
   log(`túnel abierto sesión=${sessionId} título=${title}`);
   return handle;
 }

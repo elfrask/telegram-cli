@@ -795,6 +795,26 @@ check(
 );
 for (const dispose of mismatchCtx.cleanups) dispose();
 pluginMismatch.__internals.clearAutoState("harness");
+
+// 9) Watchdog de sesión: si la sesión del túnel desaparece (harness/sesión
+//    cerrada), el plugin cierra el túnel y olvida el auto-reopen.
+process.env.TGC_TUNNEL_SESSION_WATCH_MS = "20";
+autoStateFixture();
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(30);
+const watchList = services.agents.list;
+services.agents.list = () => [otherRunning, otherIdle];
+await tick(140);
+check(
+  "si la sesión desaparece, cierra el túnel y olvida el auto-reopen",
+  plugin.__internals.tunnels.size === 0 && !fs.existsSync(autoStatePath),
+  `tunnels=${plugin.__internals.tunnels.size}`,
+);
+services.agents.list = watchList;
+delete process.env.TGC_TUNNEL_SESSION_WATCH_MS;
+closeTunnels();
+plugin.__internals.clearAutoState("harness");
+
 pluginLoaded.__internals.resetAutoBackoffForTests();
 process.env.TGC_HOME = path.join(TMP, "tgc-home");
 process.env.TGC_TUNNEL_AUTO_DELAY_MS = "3600000";

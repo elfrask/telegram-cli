@@ -95,6 +95,13 @@ hasta **3 veces** con backoff de **1 s, 3 s y 8 s**, para la misma sesión, cwd 
 título. El presupuesto se reinicia cuando el bridge vuelve a mandar `ready`;
 tras agotar los 3 reintentos no insiste más (sin bucles infinitos).
 
+**Sesión cerrada.** Mientras el túnel está abierto, el plugin comprueba cada
+~15 s (con 3 fallos consecutivos, ~45 s) que la sesión siga existiendo en el
+servicio `agents`. Si desaparece (cierras la sesión y el harness la descarta),
+**cierra el túnel y borra el estado** para no quedar abierto indefinidamente.
+Al descargarse el plugin (cerrar/reiniciar DSH) también se cierra el túnel.
+`TGC_TUNNEL_SESSION_WATCH_MS` ajusta ese intervalo (avanzado/pruebas).
+
 **Cómo desactivarlo.**
 
 - `/tgc-tunnel off` (o volver a `/tgc-tunnel` para cerrar, o `/tgc-detach`

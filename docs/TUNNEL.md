@@ -361,7 +361,8 @@ El plugin de DeepSeek Harness recuerda el túnel abierto en
   tiene menos de 12 h **y la misma sesión (`session-…`) sigue existiendo**. Si
   DSH arranca con una sesión distinta, no se reabre: hay que abrirlo a mano;
 - el túnel se cierra cuando lo pides tú (`/tgc-tunnel off` o el toggle), cuando
-  se descarga/cierra el plugin (cerrar o reiniciar DSH), cuando termina la sesión
+  se descarga/cierra el plugin (cerrar o reiniciar DSH), cuando **desaparece la
+  sesión** del túnel (el plugin la vigila cada ~15 s), cuando termina la sesión
   del agente o por inactividad del daemon (4 h). No queda abierto “para siempre”.
 - `/tgc-tunnel off` (o el toggle) borra el estado y desactiva el auto-reopen;
 - `TGC_TUNNEL_AUTO=0` desactiva todo el auto-reconnect; `TGC_TUNNEL_AUTO_DELAY_MS`
