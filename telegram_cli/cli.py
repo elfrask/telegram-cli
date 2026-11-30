@@ -4603,16 +4603,26 @@ def _tunnel_stop_via_module(ctx: _Ctx, tunnel_id: str, entry: Mapping[str, Any])
                 continue
             params = _param_names(module, name)
             kwargs: dict[str, Any] = {
-                "tunnel_id": tunnel_id,
                 "paths": ctx.paths,
                 "reason": "tgc tunnel stop",
                 "timeout": 5.0,
             }
             try:
                 if params is not None and "tunnel_id" in params:
-                    result = fn(tunnel_id, **{k: v for k, v in kwargs.items() if k in params})
+                    # ``tunnel_id`` se pasa posicional: no debe viajar tambien en
+                    # kwargs o Python lanza "got multiple values for argument".
+                    result = fn(
+                        tunnel_id,
+                        **{key: value for key, value in kwargs.items() if key in params},
+                    )
                 else:
-                    result = fn(**{k: v for k, v in kwargs.items() if params is None or k in params})
+                    result = fn(
+                        **{
+                            key: value
+                            for key, value in kwargs.items()
+                            if params is None or key in params
+                        }
+                    )
             except Exception:
                 continue
             if isinstance(result, Mapping):
