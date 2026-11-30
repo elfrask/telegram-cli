@@ -1,4 +1,4 @@
 [submodule "site"]
 	path = site
 	url = https://github.com/elfrask/telegram-cli.github.io.git
-	branch = main
+	branch = master
