@@ -138,9 +138,10 @@ def test_plug_install_force_makes_backup(tgc: TgcContext, tmp_path: Path) -> Non
         "--no-register", "--force", "--json",
     )
     _json(second)
-    backups = [path for path in _files_under(destination) if path.name.endswith(".bak")]
-    assert backups, f"no hubo backup .bak en {_files_under(destination)}"
-    assert "// modificado" in backups[0].read_text(encoding="utf-8", errors="replace")
+    # El backup es determinista: <archivo>.bak (no depende del orden de listado).
+    backup = target.with_name(target.name + ".bak")
+    assert backup.is_file(), f"no hubo backup para {target.name} en {_files_under(destination)}"
+    assert "// modificado" in backup.read_text(encoding="utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------------------
