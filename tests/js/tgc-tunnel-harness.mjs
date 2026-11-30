@@ -20,6 +20,9 @@ const PLUGIN_DIR = path.join(ROOT, "telegram_cli", "plugins", "tunnel-dsh");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "tgc-dsh-harness-"));
 // Logs y estado del plugin van a un TGC_HOME temporal, nunca al real.
 process.env.TGC_HOME = path.join(TMP, "tgc-home");
+// En el arranque del harness no debe dispararse el auto-open del apply();
+// los tests de recarga bajan este valor a mano.
+process.env.TGC_TUNNEL_AUTO_DELAY_MS = "3600000";
 
 const results = [];
 let failures = 0;
@@ -47,6 +50,7 @@ const plugin = await import(`${pathToFileURL(modulePath).href}?v=${Date.now()}`)
 // Mock de spawn: hijo en memoria con stdio "pipe".
 // ---------------------------------------------------------------------------
 let lastChild = null;
+let spawnCount = 0;
 function makeFakeChild() {
   const child = new EventEmitter();
   child.stdin = new PassThrough();
@@ -74,6 +78,7 @@ function makeFakeChild() {
   return child;
 }
 const fakeSpawn = () => {
+  spawnCount += 1;
   lastChild = makeFakeChild();
   return lastChild;
 };
@@ -516,6 +521,248 @@ check(
   "detach cierra el túnel",
   plugin.__internals.tunnels.size === 0 && lastChild.stdinEnded === true,
 );
+
+// ---------------------------------------------------------------------------
+// Auto-reconnect: estado persistente, respawn y auto-open al recargar
+// ---------------------------------------------------------------------------
+const AUTO_HOME = path.join(TMP, "auto-home");
+fs.mkdirSync(AUTO_HOME, { recursive: true });
+process.env.TGC_HOME = AUTO_HOME;
+delete process.env.TGC_TUNNEL_AUTO;
+plugin.__internals.setAutoBackoffForTests([5, 5, 5]);
+const autoStatePath = plugin.__internals.autoStatePath();
+const autoStateFixture = (overrides = {}) =>
+  plugin.__internals.writeAutoState({
+    session: agent.id,
+    cwd: agent.session.header.cwd,
+    title: "Sesión de prueba",
+    ...overrides,
+  });
+const autoLogText = () => {
+  try {
+    return fs.readFileSync(path.join(AUTO_HOME, "logs", "tunnel-dsh.log"), "utf8");
+  } catch {
+    return "";
+  }
+};
+const closeTunnels = () => {
+  plugin.__internals.closeAll("harness-reset");
+  for (const handle of [...plugin.__internals.tunnels.values()]) handle.close("harness-reset");
+  plugin.__internals.tunnels.clear();
+};
+
+// 1) Primer uso (sin estado) → nunca auto-abre.
+plugin.__internals.clearAutoState("harness");
+let spawnsBefore = spawnCount;
+let opened = await plugin.__internals.attemptAutoOpen({ ctx, delayMs: 5, spawnImpl: fakeSpawn });
+check(
+  "auto-open sin estado no abre",
+  opened.opened === false && opened.reason === "no-state" && spawnCount === spawnsBefore,
+  JSON.stringify(opened),
+);
+
+// 2) Con estado enabled y fresco → auto-open (resuelve la sesión con `agents`).
+autoStateFixture();
+spawnsBefore = spawnCount;
+opened = await plugin.__internals.attemptAutoOpen({ ctx, delayMs: 5, spawnImpl: fakeSpawn });
+const autoHandle = opened.handle;
+check(
+  "auto-open con estado abre y resuelve la sesión con agents",
+  opened.opened === true && autoHandle?.sessionId === agent.id && spawnCount === spawnsBefore + 1,
+  JSON.stringify({ opened: opened.opened, reason: opened.reason }),
+);
+check(
+  "auto-open escribe hello del bridge reabierto",
+  parseWrites().some((event) => event.type === "hello" && event.session === agent.id),
+);
+const autoStateOnDisk = JSON.parse(fs.readFileSync(autoStatePath, "utf8"));
+check(
+  "estado persistido con enabled/session/updated_at",
+  autoStateOnDisk.enabled === true &&
+    autoStateOnDisk.session === agent.id &&
+    Number.isFinite(Date.parse(autoStateOnDisk.updated_at)),
+  JSON.stringify(autoStateOnDisk),
+);
+const autoStateMode = fs.statSync(autoStatePath).mode & 0o777;
+if (process.platform === "win32") {
+  // Windows no expone el modo POSIX: el plugin hace chmod best-effort (0600 en
+  // NTFS se traduce a "solo lectura" del propietario, no hay bits rwx reales).
+  check("estado persistido 0600 (Windows: modo POSIX no aplica)", autoStateMode === 0o666, autoStateMode.toString(8));
+} else {
+  check("estado persistido con permisos 0600", autoStateMode === 0o600, autoStateMode.toString(8));
+}
+closeTunnels();
+await tick(30);
+
+// 3) Estado caducado (>12h) → no abre y se limpia.
+fs.writeFileSync(
+  autoStatePath,
+  JSON.stringify({
+    enabled: true,
+    agent: "dsh",
+    session: agent.id,
+    cwd: agent.session.header.cwd,
+    title: "Vieja",
+    updated_at: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
+  }),
+);
+spawnsBefore = spawnCount;
+const stale = await plugin.__internals.attemptAutoOpen({ ctx, delayMs: 5, spawnImpl: fakeSpawn });
+check(
+  "auto-open con estado >12h no abre",
+  stale.opened === false && stale.reason === "stale" && !fs.existsSync(autoStatePath),
+  JSON.stringify(stale),
+);
+
+// 4) TGC_TUNNEL_AUTO=0 desactiva todo.
+autoStateFixture();
+process.env.TGC_TUNNEL_AUTO = "0";
+spawnsBefore = spawnCount;
+const disabled = await plugin.__internals.attemptAutoOpen({ ctx, delayMs: 5, spawnImpl: fakeSpawn });
+check(
+  "TGC_TUNNEL_AUTO=0 desactiva auto-open",
+  disabled.opened === false && disabled.reason === "disabled" && spawnCount === spawnsBefore,
+  JSON.stringify(disabled),
+);
+delete process.env.TGC_TUNNEL_AUTO;
+plugin.__internals.clearAutoState("harness");
+
+// 4b) El interruptor global también impide el respawn.
+autoStateFixture();
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(20);
+const envOffChild = lastChild;
+spawnsBefore = spawnCount;
+process.env.TGC_TUNNEL_AUTO = "0";
+envOffChild.emit("exit", 1, null);
+await tick(30);
+check("TGC_TUNNEL_AUTO=0 tampoco respawnea", spawnCount === spawnsBefore);
+delete process.env.TGC_TUNNEL_AUTO;
+closeTunnels();
+plugin.__internals.clearAutoState("harness");
+await tick(20);
+
+// 5) Caída inesperada → hasta 3 respawns con backoff, luego se detiene.
+autoStateFixture();
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(20);
+const baseSpawns = spawnCount;
+for (let attempt = 0; attempt < 4; attempt += 1) {
+  lastChild.emit("exit", 1, null);
+  await tick(30); // cubre el backoff inyectado (5 ms)
+}
+const respawns = spawnCount - baseSpawns;
+check("respawn limitado a 3 (sin bucles infinitos)", respawns === 3, `respawns=${respawns}`);
+check("tras agotar reintentos no queda túnel registrado", plugin.__internals.tunnels.size === 0);
+check(
+  "el respawn deja rastro en tunnel-dsh.log",
+  /auto-reconnect: reintento 1\/3/.test(autoLogText()) &&
+    /agotados 3 reintentos/.test(autoLogText()),
+);
+plugin.__internals.clearAutoState("harness");
+await tick(20);
+
+// 5b) El bridge puede avisar su cierre (daemon caído/timeout) antes de morir:
+//     también cuenta como caída inesperada y se reintenta.
+autoStateFixture();
+spawnsBefore = spawnCount;
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(20);
+await sendFromBridge({ type: "closed", reason: "daemon no disponible" });
+await tick(40);
+check(
+  "cierre inesperado avisado por el bridge → respawn",
+  spawnCount === spawnsBefore + 2,
+  `spawns=${spawnCount - spawnsBefore}`,
+);
+closeTunnels();
+plugin.__internals.clearAutoState("harness");
+await tick(20);
+
+// 6) /tgc-tunnel off cierra, borra el estado y no reabre.
+autoStateFixture();
+plugin.__internals.openTunnel({ agent, ctx, spawnImpl: fakeSpawn });
+await tick(20);
+const offChild = lastChild;
+const spawnsBeforeOff = spawnCount;
+const offAnswer = await registered[0].handler({ agent, rawInput: "off" });
+check(
+  "/tgc-tunnel off cierra y borra el estado",
+  offAnswer?.kind === "success" &&
+    plugin.__internals.tunnels.size === 0 &&
+    !fs.existsSync(autoStatePath),
+  JSON.stringify({ answer: offAnswer?.kind, tunnels: plugin.__internals.tunnels.size }),
+);
+offChild.emit("exit", 0, null);
+await tick(30);
+check("off no reabre el túnel", spawnCount === spawnsBeforeOff);
+
+// 7) Hook de carga/recarga de Cordis: una instancia NUEVA con estado fresco
+//    reabre sola tras el delay; sin estado (primer uso) no abre nada.
+const loadHome = path.join(TMP, "load-home");
+fs.mkdirSync(path.join(loadHome, "logs"), { recursive: true });
+process.env.TGC_HOME = loadHome;
+process.env.TGC_TUNNEL_AUTO_DELAY_MS = "10";
+fs.writeFileSync(
+  path.join(loadHome, "tunnel-dsh-auto.json"),
+  JSON.stringify({
+    enabled: true,
+    agent: "dsh",
+    session: agent.id,
+    cwd: agent.session.header.cwd,
+    title: "Sesión previa",
+    updated_at: new Date().toISOString(),
+  }),
+);
+const makeCtx = () => {
+  const cleanups = [];
+  return {
+    cleanups,
+    ctx: {
+      get: (name) => services[name],
+      commands: { register: () => () => {} },
+      agents: services.agents,
+      on: () => () => {},
+      effect: (callback) => {
+        const dispose = callback();
+        cleanups.push(dispose);
+        return dispose;
+      },
+    },
+  };
+};
+const loaded = makeCtx();
+const pluginLoaded = await import(`${pathToFileURL(modulePath).href}?v=auto-load`);
+pluginLoaded.__internals.setSpawn(fakeSpawn);
+pluginLoaded.apply(loaded.ctx);
+await tick(90);
+check(
+  "recargar el plugin con estado <12h reabre el túnel solo",
+  pluginLoaded.__internals.tunnels.get(agent.id) !== undefined,
+  `tunnels=${pluginLoaded.__internals.tunnels.size}`,
+);
+for (const dispose of loaded.cleanups) dispose();
+pluginLoaded.__internals.clearAutoState("harness");
+await tick(20);
+
+const freshHome = path.join(TMP, "fresh-home");
+fs.mkdirSync(freshHome, { recursive: true });
+process.env.TGC_HOME = freshHome;
+const freshCtx = makeCtx();
+const pluginFresh = await import(`${pathToFileURL(modulePath).href}?v=auto-fresh`);
+pluginFresh.__internals.setSpawn(fakeSpawn);
+spawnsBefore = spawnCount;
+pluginFresh.apply(freshCtx.ctx);
+await tick(80);
+check(
+  "primer uso sin estado no auto-abre al cargar",
+  pluginFresh.__internals.tunnels.size === 0 && spawnCount === spawnsBefore,
+  `tunnels=${pluginFresh.__internals.tunnels.size}`,
+);
+for (const dispose of freshCtx.cleanups) dispose();
+pluginLoaded.__internals.resetAutoBackoffForTests();
+process.env.TGC_HOME = path.join(TMP, "tgc-home");
+process.env.TGC_TUNNEL_AUTO_DELAY_MS = "3600000";
 
 for (const dispose of effects) {
   try {

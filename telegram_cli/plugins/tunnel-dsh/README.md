@@ -68,6 +68,47 @@ de `agent/status`. Los comandos viajan como `{"type":"command"}` y vuelven como
 `{"type":"command_result"}`. Todo fallo se registra en
 `~/.tgc/logs/tunnel-dsh.log` y **nunca** interrumpe al agente.
 
+## Auto-reconnect
+
+El plugin puede reabrir el túnel solo para que no haya que escribir
+`/tgc-tunnel` a mano cada vez que se recarga DSH o el bridge se cae.
+
+**Qué se guarda.** Al abrir `/tgc-tunnel` se escribe de forma atómica
+`~/.tgc/tunnel-dsh-auto.json` (respeta `TGC_HOME`; permisos `0600` en POSIX y
+best-effort en Windows):
+
+```json
+{"enabled": true, "agent": "dsh", "session": "…", "cwd": "…", "title": "…", "updated_at": "…"}
+```
+
+Solo se recuerda el último túnel abierto (el estado es un fichero por plugin).
+
+**Al cargar/recargar el plugin.** Si existe estado `enabled` con menos de **12 h**
+de antigüedad, resuelve esa sesión con el servicio `agents` del harness y la
+reabre tras ~2 s. Si la sesión ya no existe en el harness, no hay estado (primer
+uso) o el estado caducó, **no abre nada** y lo deja anotado en el log. Un estado
+caducado se borra.
+
+**Caída inesperada del bridge.** Si el proceso `tgc tunnel bridge` termina sin
+que el usuario lo haya cerrado (daemon caído, timeout, kill), reintenta abrir
+hasta **3 veces** con backoff de **1 s, 3 s y 8 s**, para la misma sesión, cwd y
+título. El presupuesto se reinicia cuando el bridge vuelve a mandar `ready`;
+tras agotar los 3 reintentos no insiste más (sin bucles infinitos).
+
+**Cómo desactivarlo.**
+
+- `/tgc-tunnel off` (o volver a `/tgc-tunnel` para cerrar, o `/tgc-detach`
+  desde Telegram) cierra el túnel **y borra el estado**: no se reabre solo.
+- `TGC_TUNNEL_AUTO=0` (también `false`/`off`) desactiva *todo* el auto-reopen:
+  ni se guarda estado, ni se reabre al recargar, ni se reintenta tras una caída.
+- `TGC_TUNNEL_AUTO_DELAY_MS` cambia el delay de reapertura al cargar (avanzado,
+  pensado para pruebas).
+
+**Log.** Todo queda en `~/.tgc/logs/tunnel-dsh.log` con líneas
+`auto-open: …`, `auto-reconnect: reintento N/3 en Xms` y
+`auto-reconnect: agotados 3 reintentos`. El túnel abierto se anuncia igual que
+siempre en Telegram (`🛰️ Túnel abierto · dsh · sesión …`).
+
 ## Requisitos
 
 - DeepSeek Harness 0.2+ con el registro de comandos (`commands`), el servicio de

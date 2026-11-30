@@ -34,8 +34,28 @@ const PROMPT_SOURCE = Object.freeze({ kind: "tgc-tunnel" });
 const MAX_SUMMARY = 160;
 const KILL_GRACE_MS = 1500;
 
+// Auto-reconnect: estado persistente + respawn con backoff (ver README).
+const AUTO_STATE_NAME = "tunnel-dsh-auto.json";
+/** Ventana en la que un estado guardado sigue siendo reabrible al recargar. */
+const AUTO_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+/** Reintentos por caída inesperada del bridge (no bucles infinitos). */
+const AUTO_MAX_RETRIES = 3;
+const AUTO_BACKOFF_MS = Object.freeze([1000, 3000, 8000]);
+/** Delay tras cargar/recargar el plugin para dejar asentar los servicios. */
+const AUTO_OPEN_DELAY_MS = 2000;
+
 /** Túneles abiertos por este plugin, indexados por id de sesión. */
 const tunnels = new Map();
+
+/** Respawns pendientes por sesión (timer), para poder cancelarlos. */
+const pendingRespawns = new Map();
+/** Timer del auto-open al cargar; se cancela al descargar el plugin. */
+let autoOpenTimer = null;
+let cancelAutoOpenWait = null;
+/** `true` mientras el plugin se está descargando (no reabrir nada). */
+let disposing = false;
+/** Backoff efectivo; inyectable desde el harness de pruebas. */
+let autoBackoffMs = [...AUTO_BACKOFF_MS];
 
 /** `spawn` efectivo; inyectable desde el harness de pruebas. */
 let defaultSpawn = nodeSpawn;
@@ -107,6 +127,316 @@ function parseJsonMaybe(value) {
     return JSON.parse(value);
   } catch {
     return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-reconnect: interruptor, estado persistente y resolución de sesión
+// ---------------------------------------------------------------------------
+const _FALSE_VALUES = new Set(["0", "false", "no", "off", "disable", "disabled", "n"]);
+
+/** `TGC_TUNNEL_AUTO=0|false|off|...` desactiva todo el auto-reopen. */
+function autoEnabledByEnv() {
+  const raw = process.env.TGC_TUNNEL_AUTO;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return true;
+  return !_FALSE_VALUES.has(String(raw).trim().toLowerCase());
+}
+
+/** Delay de auto-open; `TGC_TUNNEL_AUTO_DELAY_MS` es un override de pruebas. */
+function autoDelayMs() {
+  const raw = Number(process.env.TGC_TUNNEL_AUTO_DELAY_MS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.min(60000, Math.floor(raw));
+  return AUTO_OPEN_DELAY_MS;
+}
+
+function autoStatePath() {
+  return path.join(tgcHome(), AUTO_STATE_NAME);
+}
+
+/** Lee el estado persistente; `null` si no hay, está corrupto o deshabilitado. */
+function readAutoState() {
+  try {
+    const raw = fs.readFileSync(autoStatePath(), "utf8");
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return null;
+    if (data.enabled !== true) return null;
+    if (typeof data.session !== "string" || !data.session.trim()) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Escribe el estado de forma atómica y con permisos 0600 (nunca lanza).
+ * Respeta `TGC_HOME`.
+ */
+function writeAutoState(fields) {
+  const target = autoStatePath();
+  const payload = {
+    enabled: true,
+    agent: AGENT,
+    session: String(fields?.session ?? "").trim(),
+    cwd: typeof fields?.cwd === "string" ? fields.cwd : "",
+    title: typeof fields?.title === "string" ? fields.title : "",
+    updated_at: new Date().toISOString(),
+  };
+  if (!payload.session) return null;
+  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(temp, target);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      /* Windows: el modo POSIX es best effort */
+    }
+    return payload;
+  } catch (error) {
+    log(`no pude guardar ${AUTO_STATE_NAME}: ${describeError(error)}`);
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      /* temporal ya borrado */
+    }
+    return null;
+  }
+}
+
+/** Borra el estado (usuario cerró el túnel o auto desactivado). */
+function clearAutoState(reason = "") {
+  try {
+    fs.unlinkSync(autoStatePath());
+    log(`estado auto-reconnect borrado${reason ? ` (${reason})` : ""}`);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      log(`no pude borrar ${AUTO_STATE_NAME}: ${describeError(error)}`);
+    }
+  }
+}
+
+/** Guarda el estado del túnel abierto (si el auto-reopen está habilitado). */
+function recordAutoState({ agent, sessionId, cwd, title }) {
+  if (!autoEnabledByEnv()) return null;
+  const sid = String(sessionId || sessionIdOf(agent) || "").trim();
+  if (!sid) return null;
+  return writeAutoState({
+    session: sid,
+    cwd: cwd ?? cwdOf(agent),
+    title: title ?? titleOf(agent, cwdOf(agent)),
+  });
+}
+
+/** Estado persistente que corresponde a `sessionId` (y sigue vigente). */
+function autoStateForSession(sessionId) {
+  const saved = readAutoState();
+  if (!saved) return null;
+  const sid = String(sessionId ?? "").trim();
+  if (sid && saved.session !== sid) return null;
+  return saved;
+}
+
+/** ¿El estado guardado sigue dentro de la ventana de 12h? */
+function autoStateFresh(saved) {
+  const updated = Date.parse(String(saved?.updated_at ?? ""));
+  if (!Number.isFinite(updated)) return false;
+  return Date.now() - updated <= AUTO_MAX_AGE_MS;
+}
+
+/** Resuelve el handle del agente de una sesión con el servicio `agents`. */
+function resolveAgentForSession(ctx, sessionId) {
+  const wanted = String(sessionId ?? "").trim();
+  if (!wanted) return null;
+  const registry = serviceOf(ctx, "agents");
+  if (!registry) return null;
+  for (const method of ["get", "find", "resolve", "byId", "agent"]) {
+    const fn = registry[method];
+    if (typeof fn !== "function") continue;
+    try {
+      const candidate = fn.call(registry, wanted);
+      if (candidate) {
+        const sid = sessionIdOf(candidate);
+        if (!sid || sid === wanted) return candidate;
+      }
+    } catch (error) {
+      log(`agents.${method}(${wanted}) falló: ${describeError(error)}`);
+    }
+  }
+  try {
+    const items = registry.list?.() ?? [];
+    if (Array.isArray(items)) {
+      const found = items.find((item) => sessionIdOf(item) === wanted);
+      if (found) return found;
+    }
+  } catch (error) {
+    log(`agents.list() falló: ${describeError(error)}`);
+  }
+  return null;
+}
+
+function autoBackoffFor(attempt) {
+  const index = Math.min(Math.max(0, Number(attempt) - 1), autoBackoffMs.length - 1);
+  return Math.max(0, Number(autoBackoffMs[index]) || 0);
+}
+
+function clearPendingRespawn(sessionId) {
+  const timer = pendingRespawns.get(sessionId);
+  if (timer !== undefined) {
+    try {
+      clearTimeout(timer);
+    } catch {
+      /* timer ya disparado */
+    }
+    pendingRespawns.delete(sessionId);
+  }
+}
+
+function clearAllPendingRespawns() {
+  for (const timer of pendingRespawns.values()) {
+    try {
+      clearTimeout(timer);
+    } catch {
+      /* timer ya disparado */
+    }
+  }
+  pendingRespawns.clear();
+}
+
+function cancelAutoOpenTimer() {
+  if (typeof cancelAutoOpenWait === "function") {
+    cancelAutoOpenWait();
+    return;
+  }
+  if (autoOpenTimer !== null) {
+    try {
+      clearTimeout(autoOpenTimer);
+    } catch {
+      /* timer ya disparado */
+    }
+    autoOpenTimer = null;
+  }
+}
+
+/** Espera cancelable para el auto-open (no bloquea el descargado del plugin). */
+function waitAutoOpen(ms) {
+  return new Promise((resolve) => {
+    const finish = (value) => {
+      autoOpenTimer = null;
+      cancelAutoOpenWait = null;
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(true), Math.max(0, Number(ms) || 0));
+    // Sin unref: el delay debe cumplirse aunque el plugin acabe de cargarse y
+    // no haya más trabajo en el event loop (p. ej. una recarga silenciosa).
+    autoOpenTimer = timer;
+    cancelAutoOpenWait = () => {
+      try {
+        clearTimeout(timer);
+      } catch {
+        /* timer ya disparado */
+      }
+      finish(false);
+    };
+  });
+}
+
+/**
+ * Reintenta abrir el bridge tras una caída inesperada (máx. 3 con backoff).
+ * La sesión, cwd y título salen del handle del agente original.
+ */
+function scheduleAutoRespawn({ agent, ctx, spawnImpl, sessionId, attempt }) {
+  const sid = String(sessionId ?? "").trim();
+  if (!sid) return;
+  clearPendingRespawn(sid);
+  const delay = autoBackoffFor(attempt);
+  log(`auto-reconnect: reintento ${attempt}/${AUTO_MAX_RETRIES} en ${delay}ms (sesión ${sid})`);
+  const timer = setTimeout(() => {
+    pendingRespawns.delete(sid);
+    try {
+      if (disposing) {
+        log("auto-reconnect: plugin descargado; no reintento");
+        return;
+      }
+      if (!autoEnabledByEnv()) {
+        log("auto-reconnect: desactivado por TGC_TUNNEL_AUTO");
+        return;
+      }
+      if (!autoStateForSession(sid)) {
+        log("auto-reconnect: sin estado habilitado; no reintento");
+        return;
+      }
+      for (const handle of tunnels.values()) {
+        if (handle.sessionId === sid) {
+          log("auto-reconnect: ya hay un túnel abierto; omitido");
+          return;
+        }
+      }
+      let opened;
+      try {
+        opened = openTunnel({ agent, ctx, spawnImpl, auto: true, respawnAttempt: attempt });
+      } catch (error) {
+        log(`auto-reconnect: falló el intento ${attempt}: ${describeError(error)}`);
+        if (attempt < AUTO_MAX_RETRIES) {
+          scheduleAutoRespawn({ agent, ctx, spawnImpl, sessionId: sid, attempt: attempt + 1 });
+        }
+        return;
+      }
+      recordAutoState({ agent, sessionId: sid, cwd: opened?.cwd, title: opened?.title });
+      log(`auto-reconnect: túnel reabierto (intento ${attempt}/${AUTO_MAX_RETRIES}) sesión=${sid}`);
+    } catch (error) {
+      log(`auto-reconnect: error inesperado: ${describeError(error)}`);
+    }
+  }, delay);
+  if (typeof timer?.unref === "function") timer.unref();
+  pendingRespawns.set(sid, timer);
+}
+
+/**
+ * Auto-open al cargar/recargar el plugin: si hay estado enabled y fresco (<12h),
+ * resuelve la sesión con el servicio `agents` y reabre el túnel tras un delay.
+ * Nunca lanza y nunca abre en el primer uso (sin estado).
+ *
+ * @returns {Promise<{opened: boolean, reason: string, handle?: object}>}
+ */
+async function attemptAutoOpen(options = {}) {
+  const ctx = options.ctx;
+  const spawnImpl = options.spawnImpl ?? defaultSpawn;
+  if (disposing) return { opened: false, reason: "disposing" };
+  if (!autoEnabledByEnv()) return { opened: false, reason: "disabled" };
+  const saved = readAutoState();
+  if (!saved) return { opened: false, reason: "no-state" };
+  if (!autoStateFresh(saved)) {
+    clearAutoState("estado >12h");
+    return { opened: false, reason: "stale" };
+  }
+  const sessionId = String(saved.session).trim();
+  const wait = await waitAutoOpen(options.delayMs ?? autoDelayMs());
+  if (!wait) return { opened: false, reason: "cancelled" };
+  if (disposing) return { opened: false, reason: "disposing" };
+  if (!autoEnabledByEnv()) return { opened: false, reason: "disabled" };
+  if (!autoStateForSession(sessionId)) return { opened: false, reason: "state-cleared" };
+  for (const handle of tunnels.values()) {
+    if (handle.sessionId === sessionId) return { opened: false, reason: "already-open" };
+  }
+  const agent = resolveAgentForSession(ctx, sessionId);
+  if (!agent) {
+    log(`auto-open: no pude resolver la sesión ${sessionId} con el servicio agents; no abro`);
+    return { opened: false, reason: "no-agent" };
+  }
+  try {
+    const handle = openTunnel({ agent, ctx, spawnImpl, auto: true });
+    recordAutoState({
+      agent,
+      sessionId,
+      cwd: handle?.cwd ?? saved.cwd,
+      title: handle?.title ?? saved.title,
+    });
+    log(`auto-open: túnel reabierto para sesión ${sessionId} tras recargar el plugin`);
+    return { opened: true, reason: "opened", handle };
+  } catch (error) {
+    log(`auto-open: no pude reabrir la sesión ${sessionId}: ${describeError(error)}`);
+    return { opened: false, reason: "open-failed", error };
   }
 }
 
@@ -1031,6 +1361,8 @@ export function openTunnel(options) {
   if (safeTitle) args.push("--title", safeTitle);
   if (cwd) args.push("--cwd", cwd);
 
+  // Si el usuario reabre mientras hay un respawn pendiente, gana el manual.
+  clearPendingRespawn(sessionId);
   log(`abriendo bridge: ${Array.isArray(TGC_BIN) ? TGC_BIN.join(" ") : String(TGC_BIN)} ${args.join(" ")}`);
   const child = spawnTunnelBridge(spawnImpl, TGC_BIN, args);
   if (!child || !child.stdin) throw new Error("no se pudo lanzar `tgc tunnel bridge`");
@@ -1040,6 +1372,14 @@ export function openTunnel(options) {
     title,
     cwd,
     child,
+    agent,
+    ctx,
+    spawnImpl,
+    /** Auto-reconnect habilitado para este handle (los tests pueden apagarlo). */
+    auto: options?.auto !== false,
+    /** Reintentos ya consumidos por caídas previas de esta cadena. */
+    respawnAttempt: Math.max(0, Number(options?.respawnAttempt ?? 0) || 0),
+    intentional: false,
     closed: false,
     ready: false,
     attempts: new Map(),
@@ -1048,6 +1388,8 @@ export function openTunnel(options) {
     disposers: [],
     killTimer: null,
   };
+
+  let reader = null;
 
   const write = (event) => {
     if (state.closed) return false;
@@ -1061,7 +1403,8 @@ export function openTunnel(options) {
     }
   };
 
-  const close = (reason = "detach") => {
+  /** Limpieza única del handle (no decide si hay respawn). */
+  const teardown = (reason) => {
     if (state.closed) return;
     state.closed = true;
     for (const dispose of state.disposers.splice(0)) {
@@ -1072,6 +1415,13 @@ export function openTunnel(options) {
       }
     }
     if (registry.get(sessionId) === handle) registry.delete(sessionId);
+    if (reader) {
+      try {
+        reader.close();
+      } catch {
+        /* ya cerrado */
+      }
+    }
     try {
       child.stdin?.end();
     } catch {
@@ -1088,10 +1438,51 @@ export function openTunnel(options) {
     log(`túnel cerrado (${reason}) sesión=${sessionId}`);
   };
 
+  /** Cierre intencional (comando/off/detach/descarga): no reaparece solo. */
+  const close = (reason = "detach") => {
+    if (state.closed) return;
+    state.intentional = true;
+    clearPendingRespawn(sessionId);
+    teardown(reason);
+  };
+
+  /**
+   * Caída inesperada del bridge: cierra este handle y, si el auto-reconnect
+   * sigue habilitado para esta sesión, programa el reintento con backoff.
+   */
+  const handleUnexpectedExit = (reason) => {
+    if (state.closed) return;
+    teardown(`inesperado: ${reason}`);
+    if (!state.auto) return;
+    if (disposing) {
+      log("auto-reconnect: plugin descargado; no reintento");
+      return;
+    }
+    if (!autoEnabledByEnv()) {
+      log("auto-reconnect: desactivado por TGC_TUNNEL_AUTO");
+      return;
+    }
+    if (!autoStateForSession(sessionId)) {
+      log("auto-reconnect: sin estado habilitado; no reintento");
+      return;
+    }
+    const attempt = state.respawnAttempt + 1;
+    if (attempt > AUTO_MAX_RETRIES) {
+      log(`auto-reconnect: agotados ${AUTO_MAX_RETRIES} reintentos (sesión ${sessionId})`);
+      return;
+    }
+    scheduleAutoRespawn({
+      agent: state.agent,
+      ctx: state.ctx,
+      spawnImpl: state.spawnImpl,
+      sessionId,
+      attempt,
+    });
+  };
+
   const handle = { sessionId, title, cwd, close, get child() { return child; } };
 
   // --- stdout del bridge → acciones sobre el agente ----------------------
-  let reader = null;
   try {
     reader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", (line) => {
@@ -1117,6 +1508,8 @@ export function openTunnel(options) {
       switch (type) {
         case "ready":
           state.ready = true;
+          // Bridge sano: la próxima caída vuelve a tener su presupuesto de 3.
+          state.respawnAttempt = 0;
           log(`bridge listo tunnel_id=${message.tunnel_id ?? "?"} chat=${message.chat_id ?? "?"}`);
           break;
         case "prompt": {
@@ -1143,7 +1536,10 @@ export function openTunnel(options) {
           break;
         }
         case "detach":
+          // Cierre pedido por el owner (Telegram / detach del daemon): no
+          // debe reabrirse solo al recargar el plugin.
           log("detach recibido del bridge");
+          clearAutoState("detach del owner");
           close("detach");
           break;
         case "command": {
@@ -1204,8 +1600,11 @@ export function openTunnel(options) {
           break;
         }
         case "closed":
+          // El bridge avisa de su cierre (daemon caído, timeout, EOF...). Si el
+          // usuario hubiera pedido detach, el bridge manda antes un "detach"
+          // y este handle ya estaría cerrado de forma intencional.
           log(`bridge cerrado: ${truncate(message.reason ?? "")}`);
-          close("closed");
+          handleUnexpectedExit(`bridge: ${truncate(message.reason ?? "closed")}`);
           break;
         default:
           log(`mensaje de bridge desconocido: ${truncate(rawTypeOf(message), 80)}`);
@@ -1369,23 +1768,17 @@ export function openTunnel(options) {
 
   // --- ciclo de vida del proceso hijo -----------------------------------
   const onExit = (code, signal) => {
+    if (state.closed) return; // "exit" y "close" pueden llegar los dos
     if (state.killTimer) clearTimeout(state.killTimer);
-    if (reader) {
-      try {
-        reader.close();
-      } catch {
-        /* ya cerrado */
-      }
-    }
     log(`bridge terminó code=${code ?? "?"} signal=${signal ?? "?"}`);
-    close("exit");
+    handleUnexpectedExit(`exit code=${code ?? "?"} signal=${signal ?? "?"}`);
   };
   try {
     child.on?.("exit", onExit);
     child.on?.("close", onExit);
     child.on?.("error", (error) => {
       log(`bridge error: ${describeError(error)}`);
-      close("error");
+      handleUnexpectedExit(`error: ${describeError(error)}`);
     });
     child.stderr?.on?.("data", (chunk) => {
       const text = String(chunk ?? "").trim();
@@ -1412,6 +1805,7 @@ export function openTunnel(options) {
 
 /** Cierra todos los túneles de este plugin (recarga/descarga del agente). */
 export function closeAll(reason = "shutdown") {
+  clearAllPendingRespawns();
   for (const handle of [...tunnels.values()]) {
     try {
       handle.close(reason);
@@ -1437,11 +1831,16 @@ function commandHandler(ctx) {
       const existing = tunnels.get(sessionId);
       const wantsClose = /^(off|stop|close|detach|cerrar)$/i.test(rawInput);
       if (existing) {
+        // Cualquier cierre manual (off o toggle) desactiva el auto-reconnect:
+        // solo se reabre solo si el usuario lo había dejado abierto y se cayó.
+        clearAutoState("comando /tgc-tunnel");
+        clearPendingRespawn(sessionId);
         existing.close(wantsClose ? "command" : "toggle");
         tunnels.delete(sessionId);
         return { kind: "success", text: `🔌 Túnel cerrado (sesión ${sessionId.slice(0, 8)}).` };
       }
       if (wantsClose) {
+        clearAutoState("off sin túnel abierto");
         return { kind: "success", text: "No había ningún túnel abierto para esta sesión." };
       }
       let handle;
@@ -1454,9 +1853,18 @@ function commandHandler(ctx) {
           text: `No se pudo abrir el túnel: ${describeError(error)}. Comprueba que el daemon de tgc esté disponible y que hayas ejecutado \`tgc login\`.`,
         };
       }
+      const recorded = recordAutoState({
+        agent,
+        sessionId,
+        cwd: handle.cwd,
+        title: handle.title,
+      });
+      const autoHint = recorded
+        ? " Se reabrirá solo si DSH se recarga o el bridge se cae (TGC_TUNNEL_AUTO=0 para desactivarlo)."
+        : " Auto-reconnect desactivado (TGC_TUNNEL_AUTO=0).";
       return {
         kind: "success",
-        text: `🛰️ Túnel abierto · dsh · sesión ${handle.sessionId.slice(0, 8)}. Escribe en Telegram para hablar con el agente; /tgc-detach para cerrar.`,
+        text: `🛰️ Túnel abierto · dsh · sesión ${handle.sessionId.slice(0, 8)}. Escribe en Telegram para hablar con el agente; /tgc-detach para cerrar.${autoHint}`,
       };
     } catch (error) {
       log(`comando /tgc-tunnel falló: ${describeError(error)}`);
@@ -1466,10 +1874,13 @@ function commandHandler(ctx) {
 }
 
 /**
- * Monta el plugin: registra `/tgc-tunnel` y limpia al descargarse.
+ * Monta el plugin: registra `/tgc-tunnel`, programa el auto-open si había un
+ * túnel abierto antes de recargar, y limpia todo al descargarse.
  * @param {object} ctx - contexto Cordis.
  */
 export function apply(ctx) {
+  // (Re)montaje: un plugin nuevo puede reutilizar el módulo tras un dispose.
+  disposing = false;
   const register = () => {
     const description =
       "Espeja esta sesión en Telegram y permite escribir instrucciones desde el móvil (tgc tunnel)";
@@ -1483,6 +1894,9 @@ export function apply(ctx) {
       return () => {};
     }
     const cleanup = () => {
+      disposing = true;
+      cancelAutoOpenTimer();
+      clearAllPendingRespawns();
       try {
         if (typeof disposeCommand === "function") disposeCommand();
       } catch (error) {
@@ -1506,6 +1920,15 @@ export function apply(ctx) {
     return cleanup;
   };
   register();
+  // Hook de carga/recarga: intenta reabrir el último túnel tras el delay.
+  try {
+    cancelAutoOpenTimer();
+    void attemptAutoOpen({ ctx }).catch((error) =>
+      log(`auto-open al cargar falló: ${describeError(error)}`),
+    );
+  } catch (error) {
+    log(`no se pudo programar el auto-open: ${describeError(error)}`);
+  }
 }
 
 /** Internals exportados para el harness de pruebas (no es API pública). */
@@ -1519,6 +1942,25 @@ export const __internals = Object.freeze({
   tunnels,
   bin: TGC_BIN,
   setSpawn: __setSpawnForTests,
+  // Auto-reconnect (tests y diagnóstico; no es API pública).
+  autoStatePath,
+  readAutoState,
+  writeAutoState,
+  clearAutoState,
+  recordAutoState,
+  resolveAgentForSession,
+  attemptAutoOpen,
+  pendingRespawns,
+  autoEnabledByEnv,
+  autoStateFresh,
+  setAutoBackoffForTests(backoff) {
+    if (Array.isArray(backoff) && backoff.length) {
+      autoBackoffMs = backoff.map((value) => Math.max(0, Number(value) || 0));
+    }
+  },
+  resetAutoBackoffForTests() {
+    autoBackoffMs = [...AUTO_BACKOFF_MS];
+  },
 });
 
 export default { name, inject, apply };
