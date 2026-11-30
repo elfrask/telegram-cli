@@ -4659,7 +4659,10 @@ def _cmd_tunnel_stop(ctx: _Ctx, args: argparse.Namespace) -> int:
         raise _tunnel_not_found(target)
     tunnel_id = str(entry.get("tunnel_id") or "")
     stopped = _tunnel_stop_via_module(ctx, tunnel_id, entry)
-    if not stopped and _tunnel_daemon_alive(ctx):
+    # Avisar SIEMPRE al daemon (no solo cuando el cierre local falla): si el
+    # bridge murio sin llamar a TUNNEL_CLOSE, el daemon mantendria el tunel
+    # contando para TUNNEL_MAX_OPEN y los siguientes abririan con error.
+    if _tunnel_daemon_alive(ctx):
         try:
             data = _ipc_call(
                 ctx,
