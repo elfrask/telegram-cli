@@ -165,6 +165,26 @@ def test_bridge_ready_and_assistant_mirror(tunnel_home: TgcContext, shared_fake,
     cleanup_tunnels(tunnel_home)
 
 
+def test_tunnel_open_notice_shows_title_and_workspace(
+    tunnel_home: TgcContext, shared_fake, bridges
+) -> None:
+    """El aviso de apertura incluye título de sesión y workspace."""
+    mark = _mark("NOTICE")
+    since = len(shared_fake.sent)
+    workspace = str(tunnel_home.home / "proyecto demo")
+    bridge = bridges(
+        session=f"test-{mark}",
+        title=f"Sesión {mark}",
+        cwd=workspace,
+    )
+    bridge.wait_ready()
+    message = wait_bot_message(shared_fake, "Túnel abierto", since=since)
+    text = message.get("text") or ""
+    assert f"Sesión {mark}" in text, text
+    assert workspace in text, text
+    cleanup_tunnels(tunnel_home)
+
+
 @POSIX_ONLY
 def test_tunnel_registry_permissions(tunnel_home: TgcContext, bridges) -> None:
     bridge = bridges(session=f"perm-{_mark('P')}")

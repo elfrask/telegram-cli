@@ -401,6 +401,9 @@ botones o escribiendo; la respuesta vuelve al agente como el batch que espera
 - Rutas con espacios: el plugin pasa argv como array (sin concatenar), salvo el
   caso `.cmd`. Si ves errores raros, instala `tgc` como `.exe` (pip/uv crean un
   lanzador `.exe`) y reinstala el plugin.
+- Los plugins lanzan el `tgc.cmd` de Windows a través de `cmd.exe /d /c` con
+  argv citado: títulos de sesión y workspaces con espacios ya no se parten en
+  argumentos sueltos (`unrecognized arguments`).
 
 ### DSH: `--register` falla (exit 7)
 

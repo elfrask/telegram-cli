@@ -486,11 +486,15 @@ export function sessionIdOf(agent) {
 
 function titleOf(agent, cwd) {
   const session = agent?.session;
+  const rawId = session?.header?.id;
+  const shortId = typeof rawId === "string" && rawId
+    ? (rawId.startsWith("session-") ? rawId.slice("session-".length, "session-".length + 8) : rawId.slice(0, 8))
+    : "";
   const candidates = [
     session?.title,
     session?.header?.title,
     agent?.title,
-    typeof session?.header?.id === "string" ? `sesión ${session.header.id.slice(0, 8)}` : "",
+    shortId ? `sesión ${shortId}` : "",
     cwd ? path.basename(cwd) : "",
   ];
   for (const candidate of candidates) {

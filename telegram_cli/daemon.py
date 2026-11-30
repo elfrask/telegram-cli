@@ -2935,6 +2935,7 @@ class Daemon:
                 agent=agent,
                 session=session,
                 title=title,
+                cwd=cwd,
             )
             tunnel = _Tunnel(
                 tunnel_id=tunnel_id,

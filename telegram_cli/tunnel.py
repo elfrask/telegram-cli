@@ -890,6 +890,7 @@ class TunnelRenderer:
         agent: str,
         session: str,
         title: str | None = None,
+        cwd: str | None = None,
         edit_interval: float = TUNNEL_EDIT_INTERVAL,
         max_chars: int = TUNNEL_MAX_MIRROR_CHARS,
     ) -> None:
@@ -898,6 +899,7 @@ class TunnelRenderer:
         self.agent = str(agent)
         self.session = str(session)
         self.title = title
+        self.cwd = cwd
         self.edit_interval = max(0.0, float(edit_interval))
         self.max_chars = max(512, int(max_chars))
         self._lock = threading.RLock()
@@ -947,12 +949,13 @@ class TunnelRenderer:
 
     # -- avisos -------------------------------------------------------------
     def notice_open(self) -> int | None:
-        title = f" · {self.title}" if self.title else ""
-        text = (
-            f"🛰️ Túnel abierto · {self.agent} · sesión {self.session}{title}\n"
-            "Escribí acá para hablar con el agente; `/tgc-detach` para cerrar."
-        )
-        self._notice_id = self._send(text)
+        lines = [f"🛰️ Túnel abierto · {self.agent} · sesión {self.session}"]
+        if self.title:
+            lines.append(f"📝 Título: {self.title}")
+        if self.cwd:
+            lines.append(f"📁 Workspace: {self.cwd}")
+        lines.append("Escribí acá para hablar con el agente; `/tgc-detach` para cerrar.")
+        self._notice_id = self._send("\n".join(lines))
         return self._notice_id
 
     def notice_close(self, reason: str | None = None) -> int | None:

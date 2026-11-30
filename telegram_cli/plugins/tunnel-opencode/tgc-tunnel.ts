@@ -143,18 +143,23 @@ function textFromContent(content) {
     .join("");
 }
 
-/** Windows: `.cmd`/`.bat` requieren shell; el resto se lanza directo. */
+/** Windows: `.cmd`/`.bat` necesitan `cmd.exe`; el resto se lanza directo. */
 function spawnBridge(spawnImpl, bin, args) {
   const executable = Array.isArray(bin) && bin.length > 0 ? String(bin[0]) : "";
   const prefix = Array.isArray(bin) ? bin.slice(1).map(String) : [];
-  const argv = [...prefix, ...args];
+  const argv = [...prefix, ...args.map(String)];
   const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
   const options = {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
     env: { ...process.env },
   };
-  if (needsShell) return spawnImpl(executable, argv, { ...options, shell: true });
+  if (needsShell) {
+    // `shell:true` concatena los args y rompe --title/--cwd con espacios;
+    // pasar por cmd.exe /d /c deja que Node cite cada argumento.
+    const comspec = process.env.ComSpec || "cmd.exe";
+    return spawnImpl(comspec, ["/d", "/c", executable, ...argv], options);
+  }
   return spawnImpl(executable, argv, options);
 }
 
