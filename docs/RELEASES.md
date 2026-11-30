@@ -1,19 +1,21 @@
 # Releases de `telegram-cli` (`tgc`)
 
-Guía del pipeline que convierte el CLI en un **EXE de Windows** y lo publica en
-GitHub Releases de forma **controlada**: nunca se publica por cada push a una
-rama, solo por acciones deliberadas (tag `v*` o dispatch manual con aprobación).
+Guía del pipeline que convierte el CLI en **binarios multiplataforma** (Windows
+x64, Linux x64 y macOS Intel/Apple Silicon) y los publica en GitHub Releases de
+forma **controlada**: nunca se publica por cada push a una rama, solo por
+acciones deliberadas (tag `v*` o dispatch manual con aprobación).
 
 Archivos que participan:
 
 | Archivo | Papel |
 |---|---|
 | `.github/workflows/ci.yml` | Tests en push a `master`/`main` y PRs (ubuntu + windows, py3.10 + py3.13). No publica nada. |
-| `.github/workflows/release.yml` | Build del EXE, tests, smoke real del daemon frozen, SHA256 y publicación en GitHub Releases. |
+| `.github/workflows/release.yml` | Valida el tag, tests, build en matriz (Windows/Linux/macOS x64+arm64), smoke del daemon frozen, SHA256 y publicación en GitHub Releases. |
+| `scripts/release_meta.py` | Resuelve y valida tag/prerelease/publicación en el job de metadatos. |
 | `scripts/bump_version.py` | Sincroniza `telegram_cli/protocol.py` (`VERSION`) y `pyproject.toml` (`version`). |
-| `scripts/build_exe.py` | Build local/CI con PyInstaller (onefile u onedir), artefacto versionado y SHA256. |
+| `scripts/build_exe.py` | Build local/CI con PyInstaller (onefile u onedir), artefacto versionado por plataforma y su `.sha256`. |
 | `packaging/tgc.spec` + `packaging/tgc_launcher.py` | Empaquetado real: módulos, `skill/`, `plugins/` y metadata de versión de Windows. |
-| `scripts/smoke_exe.py` | Smoke end-to-end del EXE: arranca el daemon real (`__daemon-bootstrap`) y valida `status`/`stop`. |
+| `scripts/smoke_exe.py` | Smoke end-to-end del binario: arranca el daemon real (`__daemon-bootstrap`) y valida `status`/`stop`. |
 | `packaging/requirements-build.txt` | Dependencia **solo de build** (`pyinstaller`); el runtime sigue siendo stdlib. |
 
 ## Flujo de una release (camino recomendado)
@@ -33,13 +35,16 @@ Archivos que participan:
    git tag -a v1.3.1 -m "tgc v1.3.1"
    git push origin v1.3.1
    ```
-5. `release.yml` en `windows-latest`: valida tag contra `VERSION`, corre tests,
-   construye `dist/tgc.exe`, ejecuta el smoke del EXE y del daemon frozen,
-   calcula SHA256 y sube el artefacto al run.
+5. `release.yml`: un job de metadatos valida el tag contra `VERSION` y corre los
+   tests; luego una **matriz** construye y hace smoke del binario en:
+   `windows-latest` (windows-x64), `ubuntu-22.04` (linux-x64),
+   `macos-15-intel` (macos-x64) y `macos-15` (macos-arm64).
 6. **Aprobación humana**: el job `publish` usa `environment: release`; si el
    repo tiene required reviewers, la release queda esperando aprobación.
-7. Al aprobar, se crea la Release `v1.3.1` con el asset
-   `tgc-v1.3.1-windows-x64.exe` y su `.sha256` (`--generate-notes`).
+7. Al aprobar, se crea o actualiza la Release `v1.0.0` con los 4 binarios y sus
+   `.sha256` (`--generate-notes`):
+   `tgc-v1.0.0-windows-x64.exe`, `tgc-v1.0.0-linux-x64`,
+   `tgc-v1.0.0-macos-x64` y `tgc-v1.0.0-macos-arm64`.
    Si el tag contiene `-rc`/`-beta`, se marca `prerelease`.
 
 ## Publicar desde la UI de GitHub (tag protegido)
@@ -111,13 +116,16 @@ Nada de triggers por push a ramas ni PRs en `release.yml`.
 
 ```powershell
 python -m pip install -r packaging/requirements-build.txt   # PyInstaller (solo build)
-python scripts/build_exe.py --clean                          # dist/tgc.exe (onefile)
-python scripts/build_exe.py --onedir                         # dist/tgc/tgc.exe + zip
-python scripts/smoke_exe.py --exe dist/tgc.exe               # smoke real (incluye daemon frozen)
+python scripts/build_exe.py --clean     # artefacto versionado + .sha256 de TU plataforma
+python scripts/build_exe.py --onedir    # carpeta + zip (útil para depurar el bootloader)
+python scripts/smoke_exe.py --exe dist/tgc.exe   # Windows (en Linux/macOS: dist/tgc)
 ```
 
-El nombre versionado (`dist/tgc-1.3.1-windows-x64.exe`) y la metadata de versión
-del `.exe` salen de `telegram_cli.protocol.VERSION`; CI solo renombra al tag.
+PyInstaller **no cross-compila**: para generar los binarios de otra plataforma usa
+la matriz del workflow (o un runner/VM de ese sistema). El nombre versionado
+(`dist/tgc-1.0.0-windows-x64.exe`, `dist/tgc-1.0.0-linux-x64`,
+`dist/tgc-1.0.0-macos-arm64`, …) y el `.sha256` salen de
+`telegram_cli.protocol.VERSION`; CI solo renombra el prefijo de versión al tag.
 
 ## Troubleshooting
 
@@ -146,7 +154,15 @@ del `.exe` salen de `telegram_cli.protocol.VERSION`; CI solo renombra al tag.
 - **Caché de PyInstaller corrupta.** Usa `python scripts/build_exe.py --clean`
   (borra `build/pyinstaller` y los artefactos de ese modo). Si persiste, borra a
   mano `build/pyinstaller` y `dist/tgc*`; `--dry-run` muestra qué se limpiaría.
-- **"El daemon no arranca" solo en el EXE.** Verifica con
+- **"El daemon no arranca" solo en el binario.** Verifica con
   `python scripts/smoke_exe.py`: debe pasar `serve`, `status` y `stop`. Si falla,
   mira que `sys.frozen` esté activo y que `spawn_daemon` use
-  `tgc.exe __daemon-bootstrap` (tests: `tests/test_frozen.py`).
+  `tgc __daemon-bootstrap` (tests: `tests/test_frozen.py`).
+- **macOS bloquea el binario ("no se puede abrir").** Los binarios no están
+  firmados ni notarizados: tras descargar, `chmod +x tgc-v*-macos-*` y quita la
+  cuarentena con `xattr -d com.apple.quarantine <binario>` (o clic derecho →
+  Abrir). Con `pip install` no aplica.
+- **Linux: error de `GLIBC_2.xx` no encontrado.** El binario se compila en
+  `ubuntu-22.04` (glibc 2.35); distros más antiguas pueden no ejecutarlo. Usa una
+  distro más nueva, `pip install`, o compila en tu sistema con
+  `python scripts/build_exe.py --clean`.

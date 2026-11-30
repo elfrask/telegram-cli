@@ -64,17 +64,24 @@ pip install -e ".[full]"     # cryptography (cifrado), Pillow (QR PNG), PyYAML, 
 | `PyYAML` | specs `.yaml` de menús/formularios | usar `.json` |
 | `rich` | colores y tablas | salida ANSI simple |
 
-### Windows sin Python: EXE autocontenido
+### Binarios precompilados (Windows, Linux y macOS)
 
-Cada release publica un ejecutable autocontenido (Python + extras incluidos) en
+Cada release publica binarios autocontenidos (Python + extras incluidos) en
 [Releases](https://github.com/elfrask/telegram-cli/releases/latest):
 
-1. Descarga `tgc-vX.Y.Z-windows-x64.exe` junto a su `.sha256` y verifica el hash.
-2. Ejecuta `tgc.exe version` y usa el resto de comandos igual que con `tgc`.
-   SmartScreen puede avisar la primera vez: el binario aún no está firmado.
+| Plataforma | Asset | Notas |
+|---|---|---|
+| Windows x64 | `tgc-vX.Y.Z-windows-x64.exe` | SmartScreen puede avisar (sin firmar) |
+| Linux x64 | `tgc-vX.Y.Z-linux-x64` | `chmod +x` tras descargar |
+| macOS Intel | `tgc-vX.Y.Z-macos-x64` | `chmod +x`; Gatekeeper puede pedir permiso |
+| macOS Apple Silicon | `tgc-vX.Y.Z-macos-arm64` | `chmod +x`; Gatekeeper puede pedir permiso |
 
-El EXE lo construye PyInstaller en GitHub Actions (`scripts/build_exe.py` +
-`packaging/tgc.spec`) y **solo se publica con un tag `v*` o un dispatch manual
+Descarga el binario y su `.sha256`, verifica el hash y ejecuta `tgc version`
+(Windows: `tgc.exe version`). El resto de comandos es idéntico a la instalación
+con `pip`.
+
+Los binarios los construye PyInstaller en GitHub Actions (`scripts/build_exe.py`
++ `packaging/tgc.spec`) y **solo se publican con un tag `v*` o un dispatch manual
 aprobado**, nunca por push a una rama: ver [`docs/RELEASES.md`](docs/RELEASES.md).
 
 ---

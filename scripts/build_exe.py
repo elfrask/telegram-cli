@@ -66,12 +66,22 @@ def _platform_tag() -> str:
     }.get(machine, machine or "unknown")
     if sys.platform == "win32":
         return f"windows-{arch}"
+    if sys.platform == "darwin":
+        return f"macos-{arch}"
     system = platform.system().lower() or sys.platform
     return f"{system}-{arch}"
 
 
+def _exe_filename(name: str) -> str:
+    """Nombre del binario PyInstaller segun la plataforma (sin .exe fuera de Windows)."""
+    return f"{name}.exe" if sys.platform == "win32" else name
+
+
 def _artifact_name(name: str, *, onedir: bool) -> str:
-    suffix = ".zip" if onedir else ".exe"
+    if onedir:
+        suffix = ".zip"
+    else:
+        suffix = ".exe" if sys.platform == "win32" else ""
     return f"{name}-{VERSION}-{_platform_tag()}{suffix}"
 
 
@@ -150,7 +160,7 @@ def _clean(output_dir: Path, name: str, *, onedir: bool) -> None:
         candidates = [output_dir / name, output_dir / _artifact_name(name, onedir=True)]
     else:
         candidates = [
-            output_dir / f"{name}.exe",
+            output_dir / _exe_filename(name),
             output_dir / _artifact_name(name, onedir=False),
         ]
     for candidate in candidates:
@@ -232,7 +242,11 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = ROOT / output_dir
     output_dir = output_dir.resolve()
     onedir = bool(args.onedir)
-    exe_path = output_dir / name / f"{name}.exe" if onedir else output_dir / f"{name}.exe"
+    exe_path = (
+        output_dir / name / _exe_filename(name)
+        if onedir
+        else output_dir / _exe_filename(name)
+    )
     artifact = output_dir / _artifact_name(name, onedir=onedir)
 
     version_file: Path | None = None
@@ -358,7 +372,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[build_exe] artefacto versionado {_human(artifact)} ({_size_mb(artifact)})")
 
     digest = _sha256(artifact)
+    sha_file = artifact.with_name(artifact.name + ".sha256")
+    sha_file.write_text(f"{digest}  {artifact.name}\n", encoding="ascii")
     print(f"[build_exe] sha256 {artifact.name} {digest}")
+    print(f"[build_exe] sha256 file -> {_human(sha_file)}")
     print(f"[build_exe] smoke local: {_human(exe_path)} version --json")
     return 0
 
