@@ -1,4 +1,9 @@
-# Modo túnel / watch (v1.3)
+# Modo túnel / watch (v1.3) — ⚠️ experimental
+
+> **Aviso:** el modo túnel está en **desarrollo temprano** y **no funciona en la
+> mayoría de los casos**. Se recomienda usar el CLI (`tgc send`, `tgc ask`,
+> `tgc notify`, `tgc menu`, `tgc form`, `tgc inbox`) en lugar del túnel. Lo que
+> sigue se documenta para quien quiera probarlo o contribuir.
 
 `tgc tunnel` convierte una sesión de tu agente de código (**DeepSeek Harness**,
 **opencode** o **pi**) en algo que puedes **seguir y pilotar desde el móvil**:

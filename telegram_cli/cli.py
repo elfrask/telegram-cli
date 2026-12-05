@@ -119,7 +119,11 @@ _DESCRIPTION = (
     "tgc convierte a un agente en un bot de Telegram: envia mensajes, archivos,\n"
     "preguntas que esperan respuesta, menus encadenados, formularios y\n"
     "notificaciones. Autenticacion en dos pasos: `tgc set token` guarda el token\n"
-    "del bot (key.token) y `tgc login` vincula tu cuenta (secrets.json)."
+    "del bot (key.token) y `tgc login` vincula tu cuenta (secrets.json).\n"
+    "\n"
+    "AVISO: el modo tunel/watch (`tgc tunnel`, `/tgc-tunnel`) esta en desarrollo\n"
+    "temprano y no funciona en la mayoria de los casos; se recomienda usar el CLI\n"
+    "(`tgc send`, `tgc ask`, `tgc notify`, ...) en lugar del tunel."
 )
 
 _EPILOG = """\
@@ -1570,8 +1574,11 @@ _META: dict[str, dict[str, Any]] = {
         "json_output": {"ok": "siempre true", "version": "version de tgc", "python": "version de Python", "platform": "plataforma", "home": "directorio de datos"},
     },
     "tunnel": {
-        "summary": "Modo túnel/watch: espeja una sesión de agente en Telegram",
+        "summary": "Modo túnel/watch (experimental, falla a menudo): espeja una sesión de agente en Telegram",
         "description": (
+            "AVISO: modo en desarrollo temprano y no funciona en la mayoría de los\n"
+            "casos; se recomienda usar el CLI (`tgc send`, `tgc ask`, `tgc notify`).\n"
+            "\n"
             "Espeja en el chat del owner una sesión de un agente de código (DSH,\n"
             "opencode, pi) y permite escribirle instrucciones desde el móvil. Se abre\n"
             "con `/tgc-tunnel` dentro del agente (plugin instalado con\n"
@@ -1601,8 +1608,12 @@ _META: dict[str, dict[str, Any]] = {
         },
     },
     "plug-install": {
-        "summary": "Instala el plugin tunnel-* en DSH, opencode o pi",
+        "summary": "Instala el plugin tunnel-* en DSH, opencode o pi (modo túnel experimental)",
         "description": (
+            "AVISO: el modo túnel está en desarrollo temprano y no funciona en la\n"
+            "mayoría de los casos; se recomienda usar el CLI directamente. Este\n"
+            "comando instala su plugin de todos modos.\n"
+            "\n"
             "Copia el plugin empaquetado `tunnel-dsh`/`tunnel-opencode`/`tunnel-pi`\n"
             "(acepta alias dsh/opencode/pi) al agente correspondiente, sustituye el\n"
             "placeholder del binario y opcionalmente lo registra (DSH con --register).\n"
@@ -2638,6 +2649,9 @@ def _capabilities_payload() -> dict[str, Any]:
             "En modo JSON el progreso y los mensajes legibles van a stderr.",
             "Nunca se imprime el token; doctor lo muestra redactado.",
             "Con TGC_HOME se aisla el directorio de datos (util en tests).",
+            "El modo túnel/watch (`tunnel`, `plug-install`, `plug-list`) está en "
+            "desarrollo temprano y no funciona en la mayoría de los casos; se "
+            "recomienda usar el CLI (`send`, `ask`, `notify`, ...).",
         ],
     }
 

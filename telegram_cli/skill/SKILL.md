@@ -44,7 +44,7 @@ El resultado se decide por el **exit code** y por los campos `ok`/`status`.
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
 | Leer archivos que el usuario envía al bot | `tgc inbox list` / `tgc inbox get ID` |
-| Espejar en el móvil la sesión del agente (túnel) | `tgc plug-install tunnel-<agente>` + `/tgc-tunnel` dentro del agente |
+| Espejar en el móvil la sesión del agente (túnel; ⚠️ experimental, falla a menudo) | `tgc plug-install tunnel-<agente>` + `/tgc-tunnel` dentro del agente |
 | Ver/entrar/salir de túneles abiertos | `tgc tunnel list` / `tgc tunnel attach` / `tgc tunnel stop` |
 | Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` |
 | Probar que token y sesión funcionan de verdad | `tgc probe token --json` / `tgc probe session --json` |
@@ -445,7 +445,12 @@ en el `--file` de `notify` y en specs: `$captures`, `$inbox`, `$home`, `$logs`,
 `$runtime`, `$backups`, `$pairing` (o `${nombre}`; `$$` = `$` literal).
 Una variable desconocida es exit 2, no una ruta vacía.
 
-## 5. Modo túnel / remoto (watch)
+## 5. Modo túnel / remoto (watch) — ⚠️ experimental
+
+> **Aviso:** el modo túnel está en **desarrollo temprano** y **no funciona en la
+> mayoría de los casos**. Se recomienda usar el CLI (`tgc send`, `tgc ask`,
+> `tgc notify`, `tgc menu`, `tgc form`, `tgc inbox`) en lugar del túnel. No lo
+> instales ni lo abras salvo que el humano lo pida explícitamente.
 
 **Qué es.** Un *túnel* es un espejo **bidireccional en vivo** entre una sesión de
 agente de código (DeepSeek Harness/DSH, opencode o pi) y el chat de Telegram del

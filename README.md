@@ -14,9 +14,11 @@ hablar contigo desde Telegram:
 - 📋 **Formularios** de varias preguntas con opciones, validación y resumen
   (`tgc form --file briefing.yaml`).
 - 📥 **Recibir tus archivos** en un inbox local (`tgc inbox`).
-- 🛰️ **Modo túnel / remoto**: espeja en Telegram una sesión de **DeepSeek Harness,
-  opencode o pi**, háblale desde el móvil y maneja el harness con `/models`,
-  `/sessions`, `/compact`, `/commands` o `/h` (`tgc tunnel`, `/tgc-tunnel`).
+- 🛰️ **Modo túnel / remoto** (⚠️ experimental, falla a menudo): espeja en Telegram
+  una sesión de **DeepSeek Harness, opencode o pi**, háblale desde el móvil y maneja
+  el harness con `/models`, `/sessions`, `/compact`, `/commands` o `/h`
+  (`tgc tunnel`, `/tgc-tunnel`); en la mayoría de los casos se recomienda usar el
+  CLI (`tgc send`, `tgc ask`, `tgc notify`).
 - 📸 **Capturas de pantalla**: `tgc screenshot` guarda en `$captures` y se adjunta
   con `tgc send --file '$captures/panel.png'` (GDI en Windows, sin dependencias).
 - 🔐 **Autenticación en dos pasos** de un solo uso: `tgc set token` guarda el bot
@@ -186,7 +188,12 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 
 ---
 
-## Modo túnel / remoto (watch)
+## Modo túnel / remoto (watch) — ⚠️ experimental
+
+> **Aviso:** el modo túnel está en **desarrollo temprano** y **no funciona en la
+> mayoría de los casos**. Se recomienda usar el CLI (`tgc send`, `tgc ask`,
+> `tgc notify`, `tgc menu`, `tgc form`, `tgc inbox`) en lugar del túnel. Lo que
+> sigue se documenta para quien quiera probarlo o contribuir.
 
 Convierte tu agente de código en algo que puedes **seguir y pilotar desde el móvil**:
 el agente expone la sesión en curso y tú lees lo que hace (streaming del asistente,

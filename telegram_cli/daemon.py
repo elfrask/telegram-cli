@@ -159,6 +159,9 @@ _TEXTS: dict[str, dict[str, str]] = {
         ),
         "tunnel_help": (
             "🛰️ *Modo túnel*\n\n"
+            "⚠️ Experimental: el túnel no funciona en la mayoría de los casos y está\n"
+            "en desarrollo temprano. Se recomienda usar el CLI (`tgc send`, `tgc ask`,\n"
+            "`tgc notify`) en lugar del túnel.\n\n"
             "Escribí un mensaje para hablar con el agente.\n"
             "*Harness*: /models [n] · /sessions · /compact · /commands\n"
             "Cualquier otro comando del harness con /h <comando> (p. ej. /h /goal).\n"
@@ -225,6 +228,9 @@ _TEXTS: dict[str, dict[str, str]] = {
         ),
         "tunnel_help": (
             "🛰️ *Tunnel mode*\n\n"
+            "⚠️ Experimental: the tunnel does not work in most cases and is in early\n"
+            "development. Prefer the CLI (`tgc send`, `tgc ask`, `tgc notify`) over the\n"
+            "tunnel.\n\n"
             "Type a message to talk to the agent.\n"
             "*Harness*: /models [n] · /sessions · /compact · /commands\n"
             "Any other harness command with /h <command> (e.g. /h /goal).\n"
