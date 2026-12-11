@@ -4,12 +4,15 @@
 Comprueba lo que de verdad demuestra que el soporte ``frozen`` funciona:
 
 1. ``tgc.exe version --json`` / ``--help`` / ``capabilities --json``.
-2. ``tgc.exe serve --json`` con un ``TGC_HOME`` temporal vinculado contra la
+2. ``tgc.exe server --json`` con un ``TGC_HOME`` temporal vinculado contra la
    Bot API falsa de ``tests/``: esto **arranca el daemon real** con
    ``spawn_daemon``, que en un EXE se relanza a si mismo como
    ``tgc.exe __daemon-bootstrap`` (sin interprete Python).
-3. ``tgc.exe status --json`` responde ``running: true`` (IPC vivo).
-4. ``tgc.exe stop --json`` lo para y ``status`` vuelve a ``running: false``.
+3. ``tgc.exe status --json`` responde ``running: true`` (IPC vivo), y
+   ``tgc.exe skill``/``inbox list``/``server status`` validan los datos
+   empaquetados y la bandeja.
+4. ``tgc.exe server shutdown --json`` lo para y ``status`` vuelve a
+   ``running: false``.
 
 Uso::
 
@@ -206,22 +209,17 @@ def run(exe: Path, home: Path, timeout: float) -> int:
         help_text = str(caps)
         _check("daemon-bootstrap" not in help_text, "flag interno fuera de capabilities")
 
-        # Datos empaquetados: skill y plugins copiados junto al paquete.
-        code, out, err = _run(exe, ["skill", "--print"], env, timeout)
-        _check(code == 0 and "tgc" in out.lower(), "skill --print (SKILL.md empaquetado)")
+        # Datos empaquetados: skill copiada junto al paquete.
+        code, out, err = _run(exe, ["skill"], env, timeout)
+        _check(code == 0 and "tgc server" in out, "skill (SKILL.md empaquetado)")
+        code, out, err = _run(exe, ["skill", "--json"], env, timeout)
+        skill_json = _load_json(out) if code == 0 and out.strip() else {}
+        _check(bool(skill_json.get("content")), "skill --json devuelve el contenido")
 
-        code, out, err = _run(exe, ["plug-install", "tunnel-dsh", "--dry-run", "--json"], env, timeout)
-        planned = _load_json(out) if code == 0 and out.strip() else {}
-        _check(code == 0 and bool(planned.get("ok")), "plug-install --dry-run (plugins empaquetados)")
-
-        code, out, err = _run(exe, ["plug-list", "--json"], env, timeout)
-        listings = _load_json(out) if code == 0 and out.strip() else {}
-        _check(code == 0 and bool(listings.get("ok")), "plug-list --json ok")
-
-        # --- el punto clave: serve arranca el daemon congelado (spawn) ---------
-        code, out, err = _run(exe, ["serve", "--json"], env, max(timeout, 60.0))
+        # --- el punto clave: `server` arranca el daemon congelado (spawn) ----
+        code, out, err = _run(exe, ["server", "--json"], env, max(timeout, 60.0))
         served = _load_json(out) if code == 0 and out.strip() else {}
-        _check(code == 0 and bool(served.get("ok")), f"serve --json exit={code} (spawn frozen)")
+        _check(code == 0 and bool(served.get("ok")), f"server --json exit={code} (spawn frozen)")
         _check(bool(served.get("started")) or bool(served.get("already_running")), "daemon arrancado")
 
         deadline = time.monotonic() + max(15.0, timeout / 2)
@@ -235,9 +233,18 @@ def run(exe: Path, home: Path, timeout: float) -> int:
         _check(bool(status.get("running")), "status --json: daemon running")
         _check(_daemon_alive(home), "runtime/daemon.json con pid vivo (spawn frozen OK)")
 
+        # --- estado del servidor y bandeja de entrada ------------------------
+        code, out, err = _run(exe, ["server", "status", "--json"], env, timeout)
+        server_status = _load_json(out) if code == 0 and out.strip() else {}
+        _check(code == 0 and bool(server_status.get("running")), "server status --json running")
+        _check("unread_messages" in server_status, "server status expone unread_messages")
+        code, out, err = _run(exe, ["inbox", "list", "--json"], env, timeout)
+        inbox = _load_json(out) if code == 0 and out.strip() else {}
+        _check(code == 0 and bool(inbox.get("ok")), "inbox list --json ok")
+
         # --- parada ordenada por IPC -----------------------------------------
-        code, out, err = _run(exe, ["stop", "--json"], env, timeout)
-        _check(code == 0, f"stop --json exit={code}")
+        code, out, err = _run(exe, ["server", "shutdown", "--json"], env, timeout)
+        _check(code == 0, f"server shutdown --json exit={code}")
         deadline = time.monotonic() + max(10.0, timeout / 3)
         stopped = False
         while time.monotonic() < deadline:
@@ -247,7 +254,7 @@ def run(exe: Path, home: Path, timeout: float) -> int:
                 stopped = True
                 break
             time.sleep(0.5)
-        _check(stopped, "status --json tras stop: sin daemon")
+        _check(stopped, "status --json tras server shutdown: sin daemon")
     finally:
         _force_stop(home)
         bot.close()

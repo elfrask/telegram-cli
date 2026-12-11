@@ -65,7 +65,9 @@ Hilos:
 Estado en `state.json` (escritura atómica): `update_offset`, `msg_map`
 (`chat:mensaje → request_id` para free-text por reply), `asks` pendientes
 (persistidas para sobrevivir un reinicio), cola de respuestas de `ask_start`,
-índice de `inbox`. `secrets.json` guarda la sesión (owner=cuenta destino, bot,
+índice de `inbox` y **cola `messages[]`** con los mensajes del owner que el agente
+lee con `tgc inbox` (tope 200, dedupe por id y persistida en cada captura).
+`secrets.json` guarda la sesión (owner=cuenta destino, bot,
 método, `api_base`) y el pairing en curso; el token vive en `key.token` (0600,
 plano o cifrado); `settings.json` la configuración; la clave local AES vive en
 `key` (0600) y solo se crea si hay secretos cifrados.
@@ -84,7 +86,8 @@ getUpdates → ¿chat privado? ──no──► ignorar (o grupos si allow_grou
         │                     reply a un ask → answer
    ¿rid propio (ask)?         ask único con free_text → answer
    sí→ resolver ask           ¿trae adjuntos? → inbox/download
-   no→ push a suscriptores    (menú/formulario lo consume el CLI)
+   no→ push a suscriptores    resto → cola `messages[]` (tgc inbox)
+                              (menú/formulario lo consume el CLI)
 ```
 
 Siempre se responde `answerCallbackQuery` (aunque sea vacío) para que el botón
@@ -112,6 +115,21 @@ El resultado (`AskResult`) incluye `responses[]` con una entrada por pregunta y
 mantiene los campos `value/label/text` de la primera para compatibilidad con
 scripts de una sola pregunta.
 
+### Servidor local y recepción de mensajes (v1.4)
+
+El daemon es el **servidor local** del producto y se arranca solo con el primer
+comando (`transport.spawn_daemon`); `tgc server` lo arranca explícitamente,
+`tgc server status` consulta su estado, `tgc server restart` lo para y lo vuelve
+a arrancar conservando `state.json` (cola de mensajes, asks y `update_offset`) y
+`tgc server shutdown` lo apaga. Los alias `tgc serve`/`tgc stop` se mantienen.
+
+Lo que llega y **no** consume un comando del bot ni un `ask`/`menu` pendiente se
+guarda en la cola `messages[]` de `state.json` (texto/caption, adjuntos ya
+descargados y contexto de `reply_to` resuelto contra el historial). El agente la
+lee con `tgc inbox list/get/wait`; `message_wait` es un long-poll que bloquea en
+una `Condition` sobre `state_lock` (tope 1 h) y devuelve el mensaje más antiguo
+sin leer. Así la recepción **no depende de ningún proceso del agente**: si el
+agente no está, los mensajes esperan en la cola persistida.
 
 ## 4. Protocolo IPC
 - NDJSON UTF-8, una línea = un mensaje, máximo 1 MiB.
@@ -167,13 +185,11 @@ pasos (compatibilidad).
 | Archivos | límite de subida (`max_upload_mb`, 50 MB API pública) y descarga (`max_download_mb`), nombres saneados |
 | URI de QR (método `qr`) | secreto de 256 bits en la URL, single-use, TTL, sólo LAN |
 | Backups | `backups/<ts>/{key.token,secrets.json}` con 0600 en `--force`/`logout` |
-| Túnel | solo owner; bridge stdio efímero + socket de control loopback con secreto 0600; registro en `tunnels/` 0600; logs redactados |
 
-Lo que **no** cubre la v1.3: malware con tu sesión de usuario (podría leer
+Lo que **no** cubre el producto: malware con tu sesión de usuario (podría leer
 `key.token` si no está cifrado), teléfono comprometido, servidores de Telegram, y
 LAN hostil (el método `qr` usa HTTP en LAN: úsalo sólo en redes de confianza;
-`lan` sí va cifrado). Los plugins de agente se ejecutan con tus permisos: instala
-solo los que vengan de fuentes de confianza.
+`lan` sí va cifrado).
 
 ## 7. Fallos y recuperación
 
@@ -191,40 +207,8 @@ solo los que vengan de fuentes de confianza.
 | Foto/vídeo con formato raro | `api.send_media` degrada a `document` |
 | `ask` sin respuesta | Timeout → `AskResult(status="timeout")`, exit 3 |
 | Reinicio con asks abiertos | Se restauran desde `state.json`; si expiraron se cancelan |
-| Túnel: bridge/agente muere | El bridge cierra el túnel (aviso en Telegram) y termina; el agente sigue normal |
-| Túnel: daemon se reinicia | Los túneles se cierran con aviso; el plugin puede reabrir con `/tgc-tunnel` |
-| Túnel: plugin no instalado | `/tgc-tunnel` no existe en el agente; se resuelve con `tgc plug-install tunnel-<agente>` y recarga |
-| Túnel: evento inválido/rate | `tunnel_event` responde `error`/`dropped` sin romper el espejo |
 | Consola cp1252 | Escritura tolerante + QR ASCII; nunca `UnicodeEncodeError` |
 | Sin Pillow/PyYAML/cryptography | Degradación avisada, funcionalidad principal intacta |
-
-## 7b. Túnel / watch (v1.3)
-
-```
-agente (DSH | opencode | pi)
-  /tgc-tunnel
-      │  (plugin instalado con `tgc plug-install tunnel-<agente>`)
-      ▼
-  tgc tunnel bridge --agent A --session S      ← stdio NDJSON (eventos ↕ prompts)
-      │   ├── socket de control loopback  → `tgc tunnel attach` (terminal)
-      │   └── IPC → daemon → Bot API → tu Telegram
-      ▼
-  ~/.tgc/tunnels/<id>.json   (pid, control_port, secret; 0600)
-  ~/.tgc/logs/tunnel-<agente>-<session>.log
-```
-
-El plugin vive dentro del agente y traduce su API nativa (eventos de sesión,
-streaming del asistente, herramientas) al protocolo NDJSON del bridge; a la
-inversa, los mensajes que escribes en Telegram llegan al bridge (`prompt`) y el
-plugin los inyecta como mensaje de usuario (`followup`/`session.prompt`/
-`sendUserMessage`). El daemon centraliza el render en Telegram y el ruteo de
-respuestas, así que el plugin no necesita token ni hablar con la Bot API.
-
-Reglas de diseño: el bridge es efímero (nace y muere con la sesión), el plugin
-nunca bloquea al agente (todo en segundo plano y a prueba de fallos), el espejo
-se edita en lugar de spamear mensajes nuevos, y el único chat que ve/controla la
-sesión es el del owner.
-
 
 ## 8. Puntos de extensión
 

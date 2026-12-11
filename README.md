@@ -13,20 +13,21 @@ hablar contigo desde Telegram:
   mensaje (`tgc menu --file panel.yaml`).
 - 📋 **Formularios** de varias preguntas con opciones, validación y resumen
   (`tgc form --file briefing.yaml`).
-- 📥 **Recibir tus archivos** en un inbox local (`tgc inbox`).
-- 🛰️ **Modo túnel / remoto** (⚠️ experimental, falla a menudo): espeja en Telegram
-  una sesión de **DeepSeek Harness, opencode o pi**, háblale desde el móvil y maneja
-  el harness con `/models`, `/sessions`, `/compact`, `/commands` o `/h`
-  (`tgc tunnel`, `/tgc-tunnel`); en la mayoría de los casos se recomienda usar el
-  CLI (`tgc send`, `tgc ask`, `tgc notify`).
+- 📥 **Recibir mensajes y archivos**: el servidor local encola lo que el usuario
+  escribe (texto, respuestas a mensajes y adjuntos) y el agente lo lee con
+  `tgc inbox list|get|wait`.
+- 🛰️ **Servidor local (daemon)**: se arranca solo con cualquier comando y se
+  gestiona con `tgc server`, `tgc server restart` (seguro tras actualizar) y
+  `tgc server shutdown`.
 - 📸 **Capturas de pantalla**: `tgc screenshot` guarda en `$captures` y se adjunta
   con `tgc send --file '$captures/panel.png'` (GDI en Windows, sin dependencias).
 - 🔐 **Autenticación en dos pasos** de un solo uso: `tgc set token` guarda el bot
   en `~/.tgc/key.token` y `tgc login` fija **la cuenta a la que llegarán los
   mensajes** en `~/.tgc/secrets.json` (por token, QR, LAN/p2p en WiFi o código).
 
-Sin dependencias obligatorias (solo Python ≥ 3.10 y stdlib), sin abrir puertos,
-sin servidores propios: la Bot API de Telegram hace de puente con tu móvil.
+Sin dependencias obligatorias (solo Python ≥ 3.10 y stdlib), sin abrir puertos ni
+servidores externos: el servidor local corre en tu máquina y la Bot API de
+Telegram hace de puente con tu móvil.
 
 ```bash
 tgc set token 123456:ABC...           # bot de @BotFather → ~/.tgc/key.token
@@ -36,10 +37,9 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
 ```
 
-**Versión actual: v1.0.0** (primera release pública) — modo túnel/watch para
-DeepSeek Harness, opencode y pi, preguntas encadenadas, autenticación en dos
-pasos (`set token` + `login`), capturas de pantalla y plugins instalables con
-`tgc plug-install`.
+**Versión actual: v1.0.0** (primera release pública) — preguntas encadenadas,
+autenticación en dos pasos (`set token` + `login`), capturas de pantalla,
+servidor local con `tgc server` y bandeja de mensajes (`tgc inbox`).
 
 ---
 
@@ -171,94 +171,18 @@ Los mensajes humanos van a stderr; stdout queda limpio para el agente.
 | `tgc probe token`, `tgc probe session` | Prueba real del token (getMe) y de la sesión (envío al owner; `--no-send` lo omite) |
 | `tgc display list` | Monitores detectados (índices/nombres para `--display`) |
 | `tgc screenshot [--display N] [--offset x,y] [--size x,y] [--output nombre.png]` | Captura un monitor/región en `~/.tgc/captures` |
-| `tgc serve`, `tgc stop`, `tgc logs` | Daemon (se autogestiona) |
+| `tgc server [--foreground]`, `tgc server status`, `tgc server restart`, `tgc server shutdown` | Servidor local (arranca solo; `restart` conserva cola y offset) |
+| `tgc logs` | Log del servidor |
 | `tgc send TEXTO [--file …] [--photo …]` | Mensaje y/o adjuntos (rutas con variables: `--file '$captures/x.png'`) |
 | `tgc ask TEXTO [--option …] [--next …]` | Preguntas y **espera** tus respuestas (varias en un comando; botones, texto libre o cancelar) |
 | `tgc wait RID` / `tgc cancel RID` / `tgc pending` | Recuperar/cancelar preguntas |
 | `tgc menu --file panel.yaml` | Menú encadenado con botones |
 | `tgc form --file briefing.yaml` | Formulario multi-pregunta |
 | `tgc notify done\|error\|info\|progress TEXTO` | Notificaciones con plantilla |
-| `tgc inbox list\|get ID` | Archivos que tú le mandas al bot |
+| `tgc inbox list [--unread]`, `tgc inbox get ID`, `tgc inbox wait [--timeout S]` | Mensajes y archivos recibidos; `wait` espera el próximo mensaje sin leer |
 | `tgc history`, `tgc config`, `tgc commands` | Historial, ajustes, comandos del bot |
 | `tgc capabilities --json` | Catálogo de comandos para agentes |
-| `tgc skill --install DIR` | Instala el skill para tu agente |
-| `tgc plug-install tunnel-dsh\|tunnel-opencode\|tunnel-pi` | Instala el plugin de túnel en tu agente de código |
-| `tgc plug-list` | Lista los plugins de túnel instalados |
-| `tgc tunnel [AGENTE] [SESIÓN]` | Adjunta al túnel abierto; `list/status/attach/stop` para gestionarlos |
-
----
-
-## Modo túnel / remoto (watch) — ⚠️ experimental
-
-> **Aviso:** el modo túnel está en **desarrollo temprano** y **no funciona en la
-> mayoría de los casos**. Se recomienda usar el CLI (`tgc send`, `tgc ask`,
-> `tgc notify`, `tgc menu`, `tgc form`, `tgc inbox`) en lugar del túnel. Lo que
-> sigue se documenta para quien quiera probarlo o contribuir.
-
-Convierte tu agente de código en algo que puedes **seguir y pilotar desde el móvil**:
-el agente expone la sesión en curso y tú lees lo que hace (streaming del asistente,
-herramientas, estado) y le escribes instrucciones normales desde Telegram.
-
-### 1. Instala el plugin de tu agente (una vez)
-
-```bash
-tgc plug-install tunnel-dsh        # DeepSeek Harness
-tgc plug-install tunnel-opencode   # opencode
-tgc plug-install tunnel-pi         # pi coding agent
-```
-
-`tgc plug-install` copia el plugin a `~/.tgc/plugins/` (destinos exactos en
-[docs/TUNNEL.md](docs/TUNNEL.md)); con `--dry-run` solo muestra qué haría, con
-`--project .` lo instala en el proyecto y con `--register` intenta registrarlo en
-el perfil de DSH. **En la app de escritorio de DeepSeek Harness** el perfil lo
-gestiona la app: instala el paquete como bundle desde **Ajustes → Plugins**
-(ruta `~/.tgc/plugins/tunnel-dsh`) o con la herramienta `plugin_manager`
-(`install_bundle`); el plugin queda activo en caliente. `dsh plugin add` solo
-añade la dependencia y no selecciona el bundle. Después recarga el agente
-(opencode: recarga automática; pi: `/reload`).
-
-### 2. Abre el túnel desde el agente
-
-Dentro de la sesión del agente escribe:
-
-```
-/tgc-tunnel
-```
-
-El plugin arranca el puente, y en tu Telegram aparece:
-
-```
-🛰️ Túnel abierto · dsh · sesión 4ad477bc
-Escribe aquí para hablar con el agente; /tgc-detach para cerrar.
-```
-
-A partir de ahí cada respuesta del agente se espeja (editándose en vivo), cada
-herramienta se resume en una línea (`🔧 bash · npm test` → `✅ bash`), y lo que
-tú escribas en Telegram llega al agente como un mensaje de usuario más.
-
-### 3. Desde la terminal
-
-```bash
-tgc tunnel                     # lista los túneles abiertos
-tgc tunnel dsh 4ad477bc        # adjunta: espeja eventos y te deja escribir prompts
-tgc tunnel status              # estado y contadores
-tgc tunnel stop                # cierra el túnel más reciente (el agente recibe detach)
-```
-
-Desde Telegram: `/tgc-status`, `/tgc-cancel` (aborta el trabajo en curso),
-`/tgc-detach` (cierra el túnel), `/tgc-help`. Solo el owner puede ver/controlar
-la sesión; el puente es efímero y local (stdio + sockets loopback). También puedes
-mandar **fotos, vídeos, audio y documentos** (el plugin los inyecta en la sesión;
-el daemon los guarda en `~/.tgc/inbox/`), y el agente puede mandarte archivos:
-el túnel espeja las imágenes/archivos de los resultados de herramientas y, desde
-el propio agente, `tgc send --file …` sigue funcionando.
-
-Además, con el plugin de DSH actualizado puedes manejar el harness desde el
-móvil: `/models` (lista y `/models N` cambia de modelo), `/sessions` (sesiones
-vivas y cuál espeja el túnel), `/compact` (compacta la conversación), `/commands`
-(comandos humanos registrados) y `/h <comando>` para cualquier otro comando del
-harness (p. ej. `/h /goal`). El daemon muestra el «ejecutando…» y lo edita con el
-resultado.
+| `tgc skill [--print\|--install DIR]` | Imprime (o instala) la skill completa para tu agente |
 
 ---
 
@@ -354,19 +278,52 @@ tgc notify error "Falló el deploy" --details etapa=migraciones
 
 ---
 
+## Servidor local y recepción de mensajes
+
+`tgc` mantiene un **servidor local** (el daemon) que hace polling de Telegram,
+atiende los comandos del bot (`/start`, `/help`, `/status`, `/cancel`) y **encola
+todo lo demás que escribe el usuario**: texto, respuestas a mensajes y adjuntos.
+Así el agente no solo puede enviar: también puede **recibir**.
+
+**No hace falta arrancarlo a mano:** cualquier comando `tgc` lo arranca si no está
+corriendo. Para gestionarlo explícitamente:
+
+```bash
+tgc server                    # arranca si hace falta y muestra el estado
+tgc server status --json      # pid, puerto, uptime y mensajes sin leer
+tgc server restart --json     # reinicio seguro: conserva la cola y el offset
+tgc server shutdown --json    # lo apaga (la cola queda guardada en state.json)
+```
+
+El agente lee los mensajes con la bandeja de entrada:
+
+```bash
+tgc inbox list --unread --json          # mensajes sin leer (más archivos recibidos)
+tgc inbox get msg-42-1003 --json        # lee uno y lo marca leído
+tgc inbox wait --timeout 300 --json     # bloquea hasta el próximo mensaje (exit 3 si vence)
+```
+
+Cada mensaje trae `text`, `files[]` (con `path` al archivo descargado en
+`~/.tgc/inbox/`), `reply_to` cuando el usuario respondió a un mensaje concreto
+(con `message_id`, `text` y `direction`) y `read`/`unread`. La cola se guarda en
+`state.json` (hasta 200 mensajes) y **sobrevive a reinicios** del servidor y del
+agente. Para responder al usuario: `tgc send --reply-to <message_id> "texto"`.
+
+---
+
 ## Para agentes de IA
 
 Instala el skill en tu agente:
 
 ```bash
-tgc skill --print                          # verlo
+tgc skill                                  # imprime la skill completa
 tgc skill --install ~/.claude/skills/telegram-cli
 ```
 
 El skill ([`telegram_cli/skill/SKILL.md`](telegram_cli/skill/SKILL.md)) enseña
-cuándo avisar, cómo preguntar y esperar, cómo usar menús/formularios, el contrato
-JSON y los exit codes. `tgc capabilities --json` da el catálogo completo en
-tiempo de ejecución.
+cuándo avisar, cómo preguntar y esperar, cómo usar menús/formularios, cómo
+recibir y contestar mensajes con `tgc inbox`, el contrato JSON y los exit codes.
+`tgc capabilities --json` da el catálogo completo en tiempo de ejecución.
 
 Contrato de salida estable: un objeto JSON por comando, exit codes fijos
 (`0` ok, `2` uso, `3` timeout, `4` sin sesión/token, `5` daemon, `6` seguridad,
@@ -396,45 +353,43 @@ Detalle y modelo de amenaza: [`docs/LINKING.md`](docs/LINKING.md) y
 ## Cómo funciona
 
 ```
-agente ──tgc subcomando──► IPC local ──► DAEMON (único poller) ──► Bot API ──► tu móvil
+agente ──tgc subcomando──► IPC local ──► SERVIDOR LOCAL (único poller) ──► Bot API ──► tu móvil
 ```
 
-Un daemon mantiene una sola conexión `getUpdates` (Telegram solo permite una por
-bot) y expone primitivas por IPC local; los comandos son clientes efímeros y
-concurrentes, así que un `ask` puede esperar mientras el agente sigue enviando
-mensajes. Estado en `~/.tgc/` (`TGC_HOME`): `key.token`, `secrets.json`,
-`settings.json`, `state.json`, `history.jsonl`, `inbox/`, `logs/`, `backups/`.
+Un servidor local (daemon) mantiene una sola conexión `getUpdates` (Telegram solo
+permite una por bot) y expone primitivas por IPC local; los comandos son clientes
+efímeros y concurrentes, así que un `ask` puede esperar mientras el agente sigue
+enviando mensajes. Lo que el usuario escribe y no es un comando del bot queda en
+la **cola de mensajes** que el agente lee con `tgc inbox`. Estado en `~/.tgc/`
+(`TGC_HOME`): `key.token`, `secrets.json`, `settings.json`, `state.json`,
+`history.jsonl`, `inbox/`, `logs/`, `backups/`.
 
 ---
 
 ## Tests
 
 ```bash
-python -m pytest -q                 # 450 tests contra Bot API falsa (sin red): 446 passed, 4 skipped
+python -m pytest -q                 # suite contra Bot API falsa (sin red)
 python scripts/demo_offline.py      # demo general: set token → login → notify → ask → menú → form
-python scripts/tunnel_demo.py       # demo del modo túnel: agente simulado + espejo + prompts
 TGC_BOT_TOKEN=123:ABC python scripts/e2e_live.py   # prueba real opcional con tu móvil
 ```
 
 La suite integra CLI + daemon + Bot API falsa en localhost: autenticación en dos
 pasos y migración, vinculación one-time, seguridad de owner, envíos, archivos,
 preguntas encadenadas (botones, texto libre, cancelar, timeout), menús,
-formularios, capturas, inbox, reinicios, **modo túnel** (bridge NDJSON, espejo en
-vivo, media desde Telegram, `/tgc-*` y comandos del harness) y **plug-install**;
-los plugins se validan además con un harness Node (`tests/js/`). Evidencia en
-[`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
+formularios, capturas, bandeja de mensajes (recepción, respuestas, reinicio) y
+reinicios. Evidencia en [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
 
 ---
 
 ## Documentación
 
-- 🌐 Sitio oficial: [elfrask.github.io/telegram-cli-page](https://elfrask.github.io/telegram-cli-page/) — landing, instalación del CLI y de los plugins, prompts «pídeselo a tu agente» y guía del CLI.
+- 🌐 Sitio oficial: [elfrask.github.io/telegram-cli-page](https://elfrask.github.io/telegram-cli-page/) — landing, instalación del CLI y prompts «pídeselo a tu agente» y guía del CLI.
 - 🚀 [Notas de despliegue](https://elfrask.github.io/telegram-cli-page/deploy-notes/) — infraestructura, pipelines de CI/release y notas de la versión 1.0.0.
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC, fallos y túnel.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC y fallos.
 - [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
 - [`docs/LINKING.md`](docs/LINKING.md) — autenticación, archivos y modelo de amenaza.
-- [`docs/TUNNEL.md`](docs/TUNNEL.md) — modo túnel/watch: plugins y uso remoto.
 - [`docs/INTERACTION.md`](docs/INTERACTION.md) — esquema de menús y formularios.
 - [`docs/USAGE.md`](docs/USAGE.md) — guía de uso por casos.
 - [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — pruebas y resultados.

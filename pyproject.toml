@@ -40,7 +40,7 @@ tgc = "telegram_cli.cli:main"
 packages = ["telegram_cli"]
 
 [tool.setuptools.package-data]
-telegram_cli = ["skill/*.md", "plugins/**/*", "plugins/*/*"]
+telegram_cli = ["skill/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

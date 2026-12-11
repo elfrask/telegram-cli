@@ -68,8 +68,8 @@ telegram_cli/protocol.py     modelos y constantes (congelado)
 telegram_cli/config.py       ~/.tgc, key.token + secrets.json, migración, atomicidad
 telegram_cli/crypto.py       cifrado opcional del token, redactado
 telegram_cli/api.py          cliente Bot API (stdlib)
-telegram_cli/transport.py    IPC NDJSON + spawn del daemon
-telegram_cli/daemon.py       polling, asks, inbox, seguridad
+telegram_cli/transport.py    IPC NDJSON + spawn del servidor local (daemon)
+telegram_cli/daemon.py       polling, asks, inbox, cola de mensajes, seguridad
 telegram_cli/history.py      historial redactado
 telegram_cli/qr.py           encoder QR puro Python
 telegram_cli/linker.py       set token / login / logout / lan / qr (one-time)
@@ -77,9 +77,6 @@ telegram_cli/lanpair.py      descubrimiento UDP + canal X25519/AES-GCM
 telegram_cli/menus.py        menús encadenados y formularios
 telegram_cli/formats.py      markdown/HTML, plantillas, split
 telegram_cli/cli.py          superficie `tgc`
-telegram_cli/tunnel.py       túnel/watch: bridge NDJSON, registro, render del espejo, attach
-telegram_cli/plug_install.py instala plugins tunnel-* en DSH/opencode/pi
-telegram_cli/plugins/        fuentes de los plugins empaquetados (tunnel-dsh/opencode/pi)
 telegram_cli/screenshot.py   capturas de pantalla a $captures (GDI/PNG sin deps)
 telegram_cli/skill/SKILL.md  skill para agentes
 packaging/                   spec/launcher de PyInstaller + requirements de build (solo build)
@@ -88,7 +85,7 @@ scripts/smoke_exe.py         smoke real del EXE frozen (incluye daemon vía __da
 scripts/bump_version.py      sincroniza VERSION (protocol.py) y pyproject.toml
 .github/workflows/           ci.yml (tests) y release.yml (tag v* / dispatch, con gates)
 site/                        submódulo telegram-cli-page (landing + docs en Vite)
-tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel, RELEASES.md = releases/EXE)
+tests/, scripts/, docs/ (RELEASES.md = releases/EXE)
 ```
 
 ## Verificación antes de dar algo por terminado
@@ -97,10 +94,11 @@ tests/, scripts/, docs/ (TUNNEL.md = guía del modo túnel, RELEASES.md = releas
 python -m py_compile telegram_cli/*.py scripts/*.py
 python -m pytest -q
 python -m telegram_cli capabilities --json | ConvertFrom-Json | Out-Null
+python -m telegram_cli skill | Select-Object -First 3      # SKILL.md empaquetado
 python -m telegram_cli set token --no-verify --json   # escribe key.token
 python -m telegram_cli status --json
-python scripts/tunnel_demo.py                          # demo del modo túnel (sin red)
-python -m telegram_cli plug-install tunnel-dsh --dry-run --json
+python -m telegram_cli server status --json           # servidor local + cola
+python scripts/demo_offline.py                        # incluye recepción (bandeja)
 python scripts/build_exe.py --dry-run                  # plan del EXE (no construye)
 python scripts/bump_version.py --check                 # VERSION sincronizada
 ```

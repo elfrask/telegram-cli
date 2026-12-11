@@ -424,7 +424,7 @@ class Demo:
         return code == 0 and bool(data.get("ok"))
 
     def flow_inbox(self) -> bool:
-        _banner("7/7 - El usuario envia un archivo al bot (inbox del agente)")
+        _banner("7/7 - El usuario escribe y envia un archivo (bandeja del agente)")
         payload = b"notas del usuario para el agente\n" * 4
         self.phone_send_file(payload, "notas.txt")
         deadline = time.time() + 25
@@ -438,14 +438,19 @@ class Demo:
         if not items:
             _agent("tgc inbox list --json", '{"items": []}  <- no llego el archivo')
             return False
-        item = items[0]
+        # El mismo mensaje genera una entrada de archivo (type=file) y otra de
+        # mensaje (type=message): para el archivo usamos la entrada de archivo.
+        item = next(
+            (candidate for candidate in items if candidate.get("type") == "file"),
+            items[0],
+        )
         _, detail = self.cli_json("inbox", "get", str(item.get("id")))
         got = detail.get("item") or {}
         path = got.get("path") or got.get("local_path")
         _step("El agente ejecuta: tgc inbox list / tgc inbox get <id>")
         _agent("tgc inbox list --json", json.dumps(
             {"count": len(items),
-             "primero": {k: item.get(k) for k in ("id", "name", "kind", "size", "received_at")}},
+             "primero": {k: item.get(k) for k in ("id", "type", "name", "kind", "size", "received_at")}},
             ensure_ascii=False))
         if path:
             print(f"    ruta local: {path}")
@@ -455,7 +460,35 @@ class Demo:
                 print(f"    contenido recibido: {len(content)} bytes (original {len(payload)})")
             except OSError:
                 pass
-        return bool(path) and os.path.exists(path)
+        file_ok = bool(path) and os.path.exists(path)
+
+        # v1.4: el owner tambien puede escribir texto; el agente lo recibe por la
+        # cola persistida del servidor local (sin plugins ni procesos extra).
+        _step("El usuario escribe un mensaje de texto en Telegram")
+        message = "hola agente, revisa las notas por favor"
+        self.phone_type(message)
+        deadline = time.time() + 25
+        received: dict[str, Any] = {}
+        while time.time() < deadline:
+            _, data = self.cli_json("inbox", "list", "--unread", "--type", "messages", "--limit", "5")
+            for candidate in data.get("items") or []:
+                if message in str(candidate.get("text") or ""):
+                    received = candidate
+                    break
+            if received:
+                break
+            time.sleep(0.3)
+        if not received:
+            _agent("tgc inbox list --unread --json", '{"items": []}  <- no llego el mensaje')
+            return False
+        _, detail = self.cli_json("inbox", "get", str(received.get("id")))
+        _step("El agente ejecuta: tgc inbox list --unread / tgc inbox get <id>")
+        _agent("tgc inbox list --unread --json", json.dumps(
+            {"unread": 1,
+             "primero": {k: received.get(k) for k in ("id", "type", "text", "reply_to", "received_at")}},
+            ensure_ascii=False))
+        print(f"    mensaje recibido: {received.get('text')!r}")
+        return file_ok and bool((detail.get("item") or {}).get("read"))
 
     # -- ciclo de vida ------------------------------------------------------
     def run(self) -> int:
@@ -482,7 +515,7 @@ class Demo:
                     ok = False
                 results.append((name, ok))
         finally:
-            self.cli("stop", "--json", timeout=30)
+            self.cli("server", "shutdown", "--json", timeout=30)
             self.fake.close()
         _banner("Resumen de la demo")
         for name, ok in results:

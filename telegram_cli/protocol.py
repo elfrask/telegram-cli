@@ -114,35 +114,14 @@ DEFAULT_LINK_TIMEOUT = 600.0
 IPC_MAX_LINE = 1 << 20  # 1 MiB por linea JSON de IPC
 QUEUE_MAX = 64
 
-# Túnel / watch (v1.3)
-TUNNEL_MAX_OPEN = 3            # túneles abiertos a la vez (por daemon)
-TUNNEL_INPUT_TIMEOUT = 25.0    # long-poll máximo de `tunnel_input`
-TUNNEL_EVENT_RATE_PER_MIN = 180  # eventos aceptados por minuto y túnel
-TUNNEL_MAX_MIRROR_CHARS = 12000  # texto máximo espejado por mensaje/turno
-TUNNEL_EDIT_INTERVAL = 1.2     # segundos mínimos entre ediciones de un mensaje
-TUNNEL_IDLE_CLOSE = 4 * 3600.0  # cierre automático por inactividad (4 h)
-TUNNEL_SLASH_PREFIX = "/tgc-"  # comandos del owner dentro de un túnel
-
-# Comandos del harness (v1.4): el plugin los ejecuta contra el agente y devuelve
-# el texto. `/h <línea>` reenvía cualquier comando humano del harness.
-TUNNEL_HARNESS_COMMANDS: tuple[str, ...] = (
-    "/models", "/model", "/modelos",
-    "/sessions", "/sesiones",
-    "/compact", "/compactar",
-    "/commands", "/comandos",
-)
-TUNNEL_HARNESS_PREFIXES: tuple[str, ...] = ("/h", "/harness")
-TUNNEL_BOT_COMMANDS: tuple[str, ...] = ("/start", "/help", "/status", "/cancel")
-TUNNEL_COMMAND_MAX_CHARS = 6000  # texto máximo de un resultado de comando
-TUNNEL_COMMAND_TIMEOUT = 90.0    # espera máxima a un `command_result`
-
-# Adjuntos (v1.5): el túnel acepta fotos/vídeos/audio/documentos del owner y
-# puede espejar archivos producidos por el agente.
-TUNNEL_MEDIA_KINDS: tuple[str, ...] = (
-    "photo", "video", "audio", "voice", "animation", "document",
-)
-TUNNEL_MEDIA_MAX_MB = 20        # límite de descarga de la Bot API para bots
-TUNNEL_MEDIA_SEND_MAX_MB = 48   # margen bajo el límite de subida (50 MB)
+# Cola de mensajes del owner (v1.4): el servidor local encola cada mensaje que
+# llega (texto, adjuntos y contexto de respuesta) y el agente lo recibe con
+# `tgc inbox list/get/wait`; no hace falta ningún proceso del agente.
+MESSAGE_QUEUE_MAX = 200          # entradas retenidas en state.json
+MESSAGE_TEXT_MAX = 4000          # texto guardado por mensaje (se trunca)
+MESSAGE_FILE_MAX = 20            # adjuntos guardados por mensaje
+MESSAGE_WAIT_MAX = 3600.0        # espera maxima de `tgc inbox wait` (1 h)
+MESSAGE_WAIT_DEFAULT = 60.0      # espera por defecto de `tgc inbox wait`
 
 # Codigos de salida documentados (estables, el skill los usa)
 EXIT_OK = 0
@@ -189,12 +168,8 @@ class Op:
     HISTORY = "history"
     SET_COMMANDS = "set_commands"
     SHUTDOWN = "shutdown"
-    # v1.3: modo túnel / watch (mirror de una sesión de agente en Telegram)
-    TUNNEL_OPEN = "tunnel_open"
-    TUNNEL_EVENT = "tunnel_event"
-    TUNNEL_CLOSE = "tunnel_close"
-    TUNNEL_LIST = "tunnel_list"
-    TUNNEL_INPUT = "tunnel_input"
+    # v1.4: cola de mensajes del owner (recepción sin proceso del agente)
+    MESSAGE_WAIT = "message_wait"
 
 
 # Nombres de eventos dentro de un stream IPC

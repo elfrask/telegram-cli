@@ -198,3 +198,17 @@ def test_form_and_menu_spec_kind_mismatch(linked_ctx: TgcContext) -> None:
     assert result.code == 2, f"{result.code}\n{result.stdout}\n{result.stderr}"
     result = linked_ctx.run("form", "--inline", json.dumps(MENU, ensure_ascii=False), "--json")
     assert result.code == 2, f"{result.code}\n{result.stdout}\n{result.stderr}"
+
+
+def test_spec_file_missing_uses_usage_error(linked_ctx: TgcContext, tmp_path) -> None:
+    """Regresión: `--file` resolvía la ruta con un ``ctx`` inexistente (NameError).
+
+    Debe ser exit 2 (uso) con el error de spec faltante, nunca exit 1 por
+    ``NameError``.
+    """
+    missing = tmp_path / "no-existe.yaml"
+    for command in ("menu", "form"):
+        result = linked_ctx.run(command, "--file", str(missing), "--json")
+        assert result.code == 2, f"{command}: {result.code}\n{result.stdout}\n{result.stderr}"
+        assert "NameError" not in result.output
+        assert "no existe" in result.output.lower() or "no encontrado" in result.output.lower()

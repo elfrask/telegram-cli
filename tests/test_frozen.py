@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from telegram_cli import cli, plug_install, transport
+from telegram_cli import cli, transport
 
 FAKE_EXE = r"C:\fake\dist\tgc.exe"
 
@@ -101,35 +101,3 @@ def test_internal_flag_hidden_from_help_and_capabilities() -> None:
         transport.DAEMON_BOOTSTRAP_ARG not in str(command)
         for command in payload["commands"]
     )
-
-
-# ---------------------------------------------------------------------------
-# C) Binario de tgc para los plugins (plug_install)
-# ---------------------------------------------------------------------------
-def test_tgc_bin_frozen_is_the_exe_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    _freeze(monkeypatch)
-
-    def fail_which(_name: str) -> str:
-        raise AssertionError("frozen no debe consultar PATH")
-
-    monkeypatch.setattr(plug_install.shutil, "which", fail_which)
-    argv, warnings = plug_install._tgc_bin()
-    assert argv == [str(Path(FAKE_EXE).resolve())]
-    assert "-m" not in argv
-    assert warnings == []
-
-
-def test_tgc_bin_python_normal_keeps_module_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    _unfreeze(monkeypatch)
-    monkeypatch.setattr(plug_install.shutil, "which", lambda _name: None)
-    argv, warnings = plug_install._tgc_bin()
-    assert argv == [str(Path(sys.executable).resolve()), "-m", "telegram_cli"]
-    assert warnings and "PATH" in warnings[0]
-
-
-def test_tgc_bin_python_normal_prefers_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    _unfreeze(monkeypatch)
-    monkeypatch.setattr(plug_install.shutil, "which", lambda _name: FAKE_EXE)
-    argv, warnings = plug_install._tgc_bin()
-    assert argv == [str(Path(FAKE_EXE).resolve())]
-    assert warnings == []

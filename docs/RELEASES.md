@@ -15,7 +15,7 @@ Archivos que participan:
 | `scripts/bump_version.py` | Sincroniza `telegram_cli/protocol.py` (`VERSION`) y `pyproject.toml` (`version`). |
 | `scripts/build_exe.py` | Build local/CI con PyInstaller (onefile u onedir), artefacto versionado por plataforma y su `.sha256`. |
 | `packaging/tgc.spec` + `packaging/tgc_launcher.py` | Empaquetado real: módulos, `skill/`, `plugins/` y metadata de versión de Windows. |
-| `scripts/smoke_exe.py` | Smoke end-to-end del binario: arranca el daemon real (`__daemon-bootstrap`) y valida `status`/`stop`. |
+| `scripts/smoke_exe.py` | Smoke end-to-end del binario: arranca el servidor real (`__daemon-bootstrap`) y valida `server`/`status`/`server shutdown`, `skill` e `inbox`. |
 | `packaging/requirements-build.txt` | Dependencia **solo de build** (`pyinstaller`); el runtime sigue siendo stdlib. |
 
 ## Flujo de una release (camino recomendado)
@@ -154,8 +154,9 @@ la matriz del workflow (o un runner/VM de ese sistema). El nombre versionado
 - **Caché de PyInstaller corrupta.** Usa `python scripts/build_exe.py --clean`
   (borra `build/pyinstaller` y los artefactos de ese modo). Si persiste, borra a
   mano `build/pyinstaller` y `dist/tgc*`; `--dry-run` muestra qué se limpiaría.
-- **"El daemon no arranca" solo en el binario.** Verifica con
-  `python scripts/smoke_exe.py`: debe pasar `serve`, `status` y `stop`. Si falla,
+- **"El servidor no arranca" solo en el binario.** Verifica con
+  `python scripts/smoke_exe.py`: debe pasar `server`, `status` y
+  `server shutdown`. Si falla,
   mira que `sys.frozen` esté activo y que `spawn_daemon` use
   `tgc __daemon-bootstrap` (tests: `tests/test_frozen.py`).
 - **macOS bloquea el binario ("no se puede abrir").** Los binarios no están

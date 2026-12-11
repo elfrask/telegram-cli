@@ -22,12 +22,11 @@ producen.
 5. [Comandos, uno a uno](#5-comandos-uno-a-uno)
 6. [Recetas por caso de uso](#6-recetas-por-caso-de-uso)
 7. [Menús encadenados y formularios](#7-menús-encadenados-y-formularios)
-8. [Túnel / watch (v1.3)](#8-túnel--watch-v13)
-9. [Configuración](#9-configuración)
-10. [Diagnóstico y problemas frecuentes](#10-diagnóstico-y-problemas-frecuentes)
-11. [Seguridad y privacidad](#11-seguridad-y-privacidad)
-12. [Integración con agentes de IA](#12-integración-con-agentes-de-ia)
-13. [Referencia rápida](#13-referencia-rápida)
+8. [Configuración](#8-configuración)
+9. [Diagnóstico y problemas frecuentes](#9-diagnóstico-y-problemas-frecuentes)
+10. [Seguridad y privacidad](#10-seguridad-y-privacidad)
+11. [Integración con agentes de IA](#11-integración-con-agentes-de-ia)
+12. [Referencia rápida](#12-referencia-rápida)
 
 ---
 
@@ -109,22 +108,24 @@ tgc link --token 123456:ABC... --method code
 
 ---
 
-## 3. Conceptos: daemon, home, owner y modo JSON
+## 3. Conceptos: servidor local, home, owner y modo JSON
 
-### Daemon
+### Servidor local (daemon)
 
 Telegram solo permite **una** conexión `getUpdates` por bot. Por eso `tgc` tiene
-un proceso local, el **daemon**, que hace el polling y atiende a todos los
-comandos por un canal IPC en `127.0.0.1`. Los comandos `tgc` son clientes
+un proceso local, el **servidor** (daemon), que hace el polling, atiende a todos
+los comandos por un canal IPC en `127.0.0.1` y **encola los mensajes del owner**
+para que el agente los lea con `tgc inbox`. Los comandos `tgc` son clientes
 efímeros: se conectan, piden la operación, imprimen el resultado y salen.
 
 - Cualquier comando lo **auto-arranca** si no está en marcha (`actions.auto_start_daemon`).
-- `tgc serve` lo arranca explícitamente; `tgc stop` lo para.
-- `--no-daemon` **desactiva el auto-arranque** (útil en tests); si no hay daemon
+- `tgc server` lo arranca explícitamente y muestra el estado; `tgc server restart`
+  lo reinicia sin perder la cola (`state.json`); `tgc server shutdown` lo apaga.
+- `--no-daemon` **desactiva el auto-arranque** (útil en tests); si no hay servidor
   el comando falla con exit 5.
-- `tgc serve --foreground` lo ejecuta en primer plano (útil para depurar; imprime
+- `tgc server --foreground` lo ejecuta en primer plano (útil para depurar; imprime
   NDJSON `{"ok":true,"event":"started"...}` y `{"ok":true,"event":"stopped"...}`
-  con `--json`).
+  con `--json`). Los alias `tgc serve` / `tgc stop` siguen funcionando.
 
 ### Home (`~/.tgc`)
 
@@ -136,16 +137,13 @@ Directorio de datos. Precedencia: `--home DIR` › `TGC_HOME` › `~/.tgc`
 | `key.token` | **token del bot**: texto plano 0600 o blob AES-256-GCM (`{"v":1,...}`) | `tgc set token` |
 | `secrets.json` | **sesión**: owner (cuenta destino), bot, api_base, pairing; **nunca el token** | `tgc login` |
 | `settings.json` | configuración (`tgc config`) | CLI |
-| `state.json` | offset de updates, asks pendientes, índice de inbox | daemon |
+| `state.json` | offset de updates, asks pendientes, índice de inbox y cola `messages[]` | daemon |
 | `key` | clave local 32 B del cifrado (0600) | crypto |
 | `history.jsonl` | historial redactado | daemon/CLI |
 | `inbox/<fecha>/` | archivos recibidos del owner | daemon |
 | `pairing/` | QR PNG efímeros | linker |
 | `runtime/daemon.json` | pid/puerto/secreto del daemon | daemon |
 | `logs/daemon.log` | log del daemon | daemon |
-| `tunnels/<id>.json` | registro local de túneles abiertos (efímero, 0600) | bridge |
-| `logs/tunnel-<agente>-<sesión>.log` | log del bridge por túnel | bridge |
-| `plugins/` | plugins tunnel-* empaquetados/copiados + registro de instalaciones | plug-install |
 | `backups/<UTC>/` | copias de `key.token` + `secrets.json` (login --force / logout) | linker/config |
 | `link.json` | **layout v1.0 legacy**: se migra solo y se renombra `link.json.migrated` | — |
 
@@ -338,7 +336,8 @@ tgc set api-base http://127.0.0.1:8081           # solo api_base
 ```
 
 `tgc set api-base URL` guarda `api_base` en `secrets.json` sin tocar token ni
-sesión. Se aplica al reiniciar el daemon (`tgc stop` y el siguiente comando lo
+sesión. Se aplica al reiniciar el servidor (`tgc server restart` y el siguiente
+comando lo
 arranca).
 
 ---
@@ -418,7 +417,7 @@ Sin daemon:
   Home: C:\Users\tu_usuario\.tgc
   Token: C:\Users\tu_usuario\.tgc\key.token
   Sesion: C:\Users\tu_usuario\.tgc\secrets.json
-  Pista: `tgc serve` lo arranca (o cualquier comando lo auto-arranca).
+  Pista: `tgc server` lo arranca (o cualquier comando lo auto-arranca).
 ```
 
 ```json
@@ -505,20 +504,24 @@ Exit codes: 0 si la prueba pasa; 4 si falta token o sesión; 7 si la Bot API
 rechaza el token o no puede enviar al owner; 1 si token y sesión no coinciden.
 Ninguna salida contiene el token, solo el fingerprint.
 
-### 5.10 `tgc serve` / `tgc stop`
+### 5.10 `tgc server` (status / restart / shutdown)
 
 ```bash
-tgc serve            # arranca en segundo plano (idempotente)
-tgc serve --foreground   # en primer plano, logs en la terminal
-tgc stop             # lo para
+tgc server                     # arranca si hace falta (idempotente) y muestra el estado
+tgc server status --json       # {"running":true,"pid":...,"port":...,"uptime":...,"unread_messages":N}
+tgc server restart --json      # reinicio seguro: conserva cola y offset
+tgc server shutdown --json     # lo apaga (la cola queda en state.json)
+tgc server --foreground        # primer plano, logs en la terminal
 ```
 
 ```json
 {"ok": true, "started": true, "already_running": false,
- "pid": 32140, "port": 55123, "version": "1.3.0", "home": "..."}
+ "pid": 32140, "port": 55123, "version": "1.0.0", "home": "..."}
 ```
 
-`stop`: `{"ok": true, "stopped": true}` (`false` si no había ninguno).
+`restart`: `{"ok":true,"restarted":true,"was_running":true,"stopped":true,"pid":...}`.
+`shutdown`: `{"ok":true,"stopped":true,"was_running":true,"pid":...}`.
+Alias compat: `tgc serve` (arranca) y `tgc stop` (apaga).
 
 ### 5.11 `tgc logs`
 
@@ -736,23 +739,40 @@ tgc notify progress "Paso 3/5" --duration 45
 repetible, `--duration` va en segundos y se muestra como `5m 12s`, `--file`
 adjunta un archivo con el texto como pie.
 
-### 5.18 `tgc inbox list` / `tgc inbox get`
+### 5.18 `tgc inbox list` / `tgc inbox get` / `tgc inbox wait`
 
-Todo lo que el owner envía al bot se descarga a `<home>/inbox/<fecha>/` y se
-indexa.
+La bandeja contiene los **mensajes del owner** (texto, respuestas y adjuntos) y
+los **archivos** descargados a `<home>/inbox/<fecha>/`.
 
 ```bash
-tgc inbox list --limit 20
-tgc inbox get 20260101-3f2a1b
+tgc inbox list --limit 20                 # mensajes + archivos
+tgc inbox list --unread --json            # solo mensajes sin leer
+tgc inbox list --type messages --limit 50
+tgc inbox get msg-424242-1003 --json      # lee un mensaje y lo marca leído
+tgc inbox get 20260101-3f2a1b             # detalle de un archivo
+tgc inbox wait --timeout 300 --json       # bloquea hasta el próximo mensaje sin leer
 ```
 
 ```json
-{"ok": true, "items": [{"id": "20260101-3f2a1b", "message_id": 1010,
- "chat_id": 424242, "kind": "document", "name": "datos.xlsx",
- "path": "C:\\...\\inbox\\20260101\\...-datos.xlsx", "size": 18432,
- "mime": "application/vnd...", "received_at": 1764000000.0,
- "from_id": 424242, "from_username": "tu_usuario"}], "count": 1}
+{"ok": true, "items": [{"id": "msg-424242-1003", "type": "message",
+ "kind": "message", "message_id": 1003, "chat_id": 424242,
+ "text": "hola, ¿cómo va?", "truncated": false, "files": [],
+ "reply_to": {"message_id": 1001, "text": "Migración completada", "direction": "out"},
+ "received_at": 1764000000.0, "from_username": "tu_usuario", "read": false,
+ "unread": true}], "count": 1, "unread": 1, "messages": 1, "files": 0}
 ```
+
+- Cada mensaje lleva `type:"message"`; los archivos `type:"file"` (misma forma que
+  antes: `id`, `kind`, `name`, `path`, `size`, `mime`, ...).
+- `reply_to` aparece cuando el usuario respondió a un mensaje concreto (por
+  ejemplo a un `tgc send`): trae `message_id`, `text` y `direction`.
+- `inbox get` y `inbox wait` marcan leído. `inbox wait` devuelve
+  `{"ok":true,"timed_out":false,"item":{...}}` (exit 0) o
+  `{"ok":true,"timed_out":true,"item":null}` (exit 3 si vence `--timeout`; por
+  defecto 60 s, máximo 1 h). La cola se guarda en `state.json` (200 mensajes) y
+  sobrevive a reinicios.
+- Los mensajes que consumen un `ask`/`menu` pendiente o que son comandos del bot
+  (`/start`, `/help`, `/status`, `/cancel`) **no** entran en la bandeja.
 
 ### 5.19 `tgc history`
 
@@ -814,7 +834,7 @@ tgc capabilities --json
 ```
 
 ```json
-{"ok": true, "name": "tgc", "version": "1.3.0", "count": 33,
+{"ok": true, "name": "tgc", "version": "1.3.0",
  "command_names": ["set", "login", "logout", "link", "unlink", "status", "..."],
  "commands": [{"name": "tgc set", "command": "set",
                "summary": "Autenticacion (paso 1)...",
@@ -853,54 +873,7 @@ tgc version --json
 {"ok": true, "version": "1.3.0", "python": "3.13.9", "platform": "win32", "home": "..."}
 ```
 
-### 5.25 `tgc tunnel` (modo túnel/watch)
-
-Espeja una sesión de agente en Telegram y permite escribirle desde el móvil.
-Capítulo completo: [§8](#8-túnel--watch-v13).
-
-```bash
-tgc tunnel                          # lista (sin args)
-tgc tunnel list [--json]
-tgc tunnel status [ID|AGENTE] [--json]
-tgc tunnel dsh [SESION]             # = attach
-tgc tunnel attach [ID] [--json]     # NDJSON con --json
-tgc tunnel stop [ID] [--json]
-tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR]   # plugins
-```
-
-Exit: 0 lista/estado/attach normal, 4 túnel no encontrado, 5 daemon caído.
-
-### 5.26 `tgc plug-install`
-
-Instala el plugin tunnel-* en DSH/opencode/pi:
-
-```bash
-tgc plug-install tunnel-dsh --register --json
-tgc plug-install tunnel-opencode --project . --json
-tgc plug-install tunnel-pi --dry-run --json
-```
-
-```json
-{"ok": true, "agent": "tunnel-dsh", "files": ["...index.js", "...cordis.patch.yml"],
- "registered": true, "restart_required": true, "warnings": [], "instructions": ["Reinicia DSH..."]}
-```
-
-Aliases: `dsh`, `opencode`, `pi`. Agente desconocido → exit 2; fallo de registro
-DSH → exit 7 con instrucciones manuales.
-
-### 5.27 `tgc plug-list`
-
-```bash
-tgc plug-list --json
-```
-
-```json
-{"ok": true, "items": [{"agent": "tunnel-opencode", "path": "C:\\...\\tgc-tunnel.js",
- "files": ["..."], "origin": "global", "registered": false,
- "restart_required": false, "version": "1.3.0"}], "count": 1}
-```
-
-### 5.28 `tgc screenshot`
+### 5.25 `tgc screenshot`
 
 Captura un monitor (o una región) y la guarda en `<home>/captures`. Sin
 dependencias obligatorias: GDI en Windows; PNG y BMP con `zlib`/`struct`;
@@ -936,7 +909,7 @@ Exit 0 si guarda; 2 si `--offset`/`--size`/`--display`/`--output` son inválidos
 **opcionales**: sin `--display` se usa el monitor principal, sin `--offset` se
 empieza en `(0,0)` y sin `--size` se captura hasta la esquina inferior derecha.
 
-### 5.29 `tgc display list`
+### 5.26 `tgc display list`
 
 Pregunta al sistema cuántos monitores hay. `tgc display` sin subcomando hace
 lo mismo.
@@ -1236,135 +1209,7 @@ editable; al confirmar, `FormResult.responses` trae las respuestas por `id`.
 
 ---
 
-## 8. Túnel / watch (v1.3)
-
-Un **túnel** es un espejo **bidireccional en vivo** entre una sesión de agente de
-código (DeepSeek Harness/DSH, opencode o pi) y tu chat de Telegram: ves en el
-móvil lo que hace el agente (streaming del asistente, herramientas, estado) y le
-**escribes instrucciones** que llegan al agente como mensajes de usuario. Es el
-modo «watch/remoto» para tareas largas; para avisos puntuales sigue siendo mejor
-`tgc notify`/`tgc send` y para decisiones `tgc ask`.
-
-Requisitos: bot vinculado y daemon funcionando (`tgc status --json`), y el
-**plugin del agente** instalado. El túnel se abre **desde dentro del agente**
-con `/tgc-tunnel`; el plugin lanza `tgc tunnel bridge` y habla con el daemon.
-
-### 8.1 Instalar el plugin (una vez por agente)
-
-```bash
-tgc plug-install tunnel-dsh --register --json      # DSH (registra en el perfil)
-tgc plug-install tunnel-opencode --json            # opencode global
-tgc plug-install tunnel-opencode --project . --json  # solo este proyecto
-tgc plug-install tunnel-pi --json                  # pi global
-tgc plug-install tunnel-pi --project . --json        # solo este proyecto
-tgc plug-list --json                                # comprobar instalaciones
-```
-
-| Agente | Destino por defecto | Registro | Recarga |
-|---|---|---|---|
-| DSH | `~/.tgc/plugins/tunnel-dsh` + `dsh plugin add` | solo con `--register` (si falla el CLI `dsh`: exit 7 e instrucciones) | reiniciar/recargar DSH |
-| opencode | `~/.config/opencode/plugins/tgc-tunnel.js` (o `<proyecto>/.opencode/plugins/`) | automático | recarga automática |
-| pi | `~/.pi/agent/extensions/tgc-tunnel/index.ts` (o `<proyecto>/.pi/extensions/…`) | automático | `/reload` |
-
-Opciones: `--dir DEST` fuerza un destino exacto (útil para probar sin tocar las
-rutas reales), `--dry-run` muestra lo que haría sin escribir, `--force`
-sobreescribe con backup `.bak`, `--register`/`--no-register` (solo DSH).
-Aliases: `dsh`, `opencode`, `pi`.
-
-```json
-{"ok": true, "agent": "tunnel-dsh", "files": ["C:\\Users\\tu\\.tgc\\plugins\\tunnel-dsh\\index.js", "..."],
- "registered": true, "restart_required": true,
- "warnings": [], "instructions": ["Reinicia DSH para que cargue el plugin."]}
-```
-
-`tgc plug-list --json` → `{"ok":true,"items":[{"agent","path","files","origin","registered","restart_required","version"}],"count":1}`.
-
-### 8.2 Abrir y seguir el túnel
-
-Dentro del agente:
-
-```text
-/tgc-tunnel
-```
-
-A partir de ahí, todo lo que haga el agente se espeja en Telegram y lo que
-escribas en el chat le llega como prompt. Desde la terminal puedes ver/gestionar
-los túneles sin pasar por el móvil:
-
-```bash
-tgc tunnel                      # lista túneles abiertos (registro local)
-tgc tunnel list --json          # {"ok":true,"items":[...],"count":N}
-tgc tunnel status [ID|AGENTE]   # + estado del daemon; sin ID: todos
-tgc tunnel status dsh --json
-tgc tunnel dsh [SESION]         # adjunta al túnel de ese agente/sesión
-tgc tunnel attach [ID]          # adjunto explícito; escribe líneas → prompts
-tgc tunnel stop [ID]            # cierra el túnel (o el más reciente)
-```
-
-`tgc tunnel AGENTE [SESION]` es un atajo de `tgc tunnel attach AGENTE [SESION]`.
-Sin túneles abiertos, `tgc tunnel`/`tunnel list` salen **0** con lista vacía.
-
-`tgc tunnel attach` muestra los eventos por stdout y permite **escribir prompts**
-por stdin (cada línea, Enter). Con `--json` emite **NDJSON**, una línea por
-evento, y al final cierra:
-
-```json
-{"ok": true, "event": {"type": "assistant_delta", "id": "a1", "text": "Ejecutando tests…"}}
-{"ok": true, "event": {"type": "tool_start", "id": "t1", "name": "bash", "summary": "npm test"}}
-{"ok": true, "closed": true, "tunnel_id": "ab12cd34", "reason": "closed"}
-```
-
-`tgc tunnel stop --json` → `{"ok":true,"stopped":true,"tunnel_id":"ab12cd34","tunnel":{...}}`.
-
-### 8.3 Qué puede hacer el humano desde Telegram
-
-Mientras hay un túnel abierto, los mensajes del owner se enrutan al túnel más
-reciente de ese chat:
-
-- **Texto normal** → se convierte en prompt del agente (no se duplica como
-  mensaje del bot).
-- **`/tgc-status`** → estado del túnel; **`/tgc-cancel`** → cancela el trabajo
-  actual del agente; **`/tgc-detach`** → cierra el túnel; **`/tgc-help`**.
-- **Solo texto**: fotos/adjuntos se rechazan con un mensaje claro (v1.3).
-- El resto de comandos (`/start`, `/status`, `/cancel`, `/help`) siguen su curso
-  normal cuando no hay túnel.
-
-### 8.4 Flujo completo por agente
-
-1. `tgc plug-install tunnel-<agente>` (ver [§8.1](#81-instalar-el-plugin-una-vez-por-agente)).
-2. Recarga/reinicia el agente.
-3. `tgc serve` (si el daemon no está corriendo) y comprueba `tgc status --json`.
-4. Dentro del agente: `/tgc-tunnel`.
-5. En el móvil: lee el espejo y escribe instrucciones.
-6. Al terminar: `/tgc-detach` en Telegram, o `tgc tunnel stop` en la terminal.
-
-### 8.5 Troubleshooting
-
-| Síntoma | Causa probable | Solución |
-|---|---|---|
-| `/tgc-tunnel` «no existe» | plugin no instalado o agente sin recargar | `tgc plug-install tunnel-<agente>` y reinicia/recarga |
-| `tgc tunnel` vacío tras abrir | bridge cerró (daemon/link) o sesión distinta | `tgc status --json`; revisa `~/.tgc/logs/tunnel-<agente>-<sesión>.log` |
-| exit 5 en `tunnel status/attach` | daemon caído | `tgc serve` |
-| exit 4 al adjuntar | no hay túnel para ese agente/sesión | `/tgc-tunnel` dentro del agente; `tgc tunnel list` |
-| `plug-install` exit 7 | `--register` DSH falló (CLI `dsh` no disponible) | los archivos están copiados; ejecuta el comando de `instructions` a mano y reinicia DSH |
-| `plug-install` exit 2 | agente desconocido o `--dir`+`--project` juntos | usa `tunnel-dsh|tunnel-opencode|tunnel-pi` y una sola opción de destino |
-| Mensajes del móvil no llegan al agente | túnel cerrado/otra sesión, o adjunto rechazado | `/tgc-status`; envía solo texto |
-| El agente no ve el prompt | plugin antiguo o bridge caído | reinstala con `--force`, recarga el agente y revisa el log |
-
-### 8.6 Seguridad y límites
-
-- Solo el **owner** puede usar el túnel; los mensajes se enrutan al túnel de su
-  chat. El daemon mantiene el bot; el bridge habla por **loopback** con secreto
-  efímero (el control no sale de la máquina).
-- El registro `~/.tgc/tunnels/<id>.json` es local (0600) y **efímero**: se poda
-  al cerrar o si el proceso muere.
-- Límites v1.3: solo texto desde Telegram, un túnel por sesión de agente,
-  `TUNNEL_MAX_OPEN` túneles simultáneos, rate limit de eventos, cierre por
-  inactividad y al parar el daemon. El espejo **no** sustituye a `send`/`ask`.
-
----
-
-## 9. Configuración
+## 8. Configuración
 
 `settings.json` se gestiona con `tgc config`; los cambios se aplican en el
 siguiente comando (el daemon los recarga al arrancar/operar).
@@ -1418,7 +1263,7 @@ Variables de entorno (no sustituyen a la config, la complementan):
 
 ---
 
-## 10. Diagnóstico y problemas frecuentes
+## 9. Diagnóstico y problemas frecuentes
 
 Empieza siempre por:
 
@@ -1433,7 +1278,7 @@ tgc logs --lines 100
 | Problema | Diagnóstico | Solución |
 |---|---|---|
 | exit 4 `not_linked` | `status.session.token_present=false` o `logged_in=false` | falta `tgc set token` o `tgc login` (según el caso) |
-| exit 5 `daemon` | `status.running=false`; `tgc logs` | `tgc serve`; quita `--no-daemon`; revisa `logs/daemon.log` |
+| exit 5 `daemon` | `status.running=false`; `tgc logs` | `tgc server`; quita `--no-daemon`; revisa `logs/daemon.log` |
 | exit 7 `telegram`/`bad_token` | `doctor` check `token` falla | token revocado/cambiado → `tgc set token`; bot bloqueado → desbloquearlo en Telegram |
 | exit 9 `already_linked` | ya hay sesión | `tgc logout` + `tgc login`, o `login --force` (backup previo) |
 | exit 3 `timeout`/`cancelled` | el usuario no respondió o canceló | subir `--timeout`; no reintentar en bucle; `tgc pending`/`tgc cancel` |
@@ -1441,7 +1286,7 @@ tgc logs --lines 100
 | `doctor` avisa `token_file` texto plano | token sin cifrar | `tgc set token --encrypt` |
 | `doctor` avisa `session` | falta token o falta login | `tgc set token` y/o `tgc login` |
 | QR ilegible | terminal cp1252 | `tgc login --method code --no-qr` |
-| `409 Conflict` | dos daemons sobre el mismo bot | `tgc stop` en la otra máquina; `tgc login lan` transfiere la sesión |
+| `409 Conflict` | dos daemons sobre el mismo bot | `tgc server shutdown` en la otra máquina; `tgc login lan` transfiere la sesión |
 | archivos que no llegan al inbox | `security.auto_download`/`max_download_mb` | ajusta con `tgc config set` |
 | `UnicodeEncodeError` en consola | consola cp1252 | ya se tolera (`errors=replace`); si usas `--json`, redirige stdout a un fichero UTF-8 |
 | tras actualizar desde v1.0 no veo sesión | layout antiguo | `tgc status` migra `link.json` solo; comprueba `key.token`/`secrets.json` y `link.json.migrated` |
@@ -1452,7 +1297,7 @@ prueba al owner salvo que se use `--no-send`.
 
 ---
 
-## 11. Seguridad y privacidad
+## 10. Seguridad y privacidad
 
 - **Dos archivos, dos propósitos**:
   - `key.token` (0600): solo el token del bot. Texto plano por diseño (como
@@ -1483,7 +1328,7 @@ prueba al owner salvo que se use `--no-send`.
 
 ---
 
-## 12. Integración con agentes de IA
+## 11. Integración con agentes de IA
 
 1. Instala la skill en el directorio que use tu agente:
 
@@ -1525,7 +1370,7 @@ tgc_json notify done "Tarea terminada" --details id=42 >/dev/null
 
 ---
 
-## 13. Referencia rápida
+## 12. Referencia rápida
 
 ```text
 # autenticación en dos pasos
@@ -1543,7 +1388,8 @@ tgc link lan --serve [--yes] [--code X]  |  tgc link lan --join [--code X] [--pe
 tgc unlink [--keep-token] [--yes]
 
 tgc status | tgc doctor
-tgc serve [--foreground] | tgc stop | tgc logs [--follow] [--lines N]
+tgc server [--foreground] | tgc server status | tgc server restart | tgc server shutdown
+tgc logs [--follow] [--lines N]
 tgc send [TEXTO] [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
          [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]
 tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
@@ -1554,21 +1400,15 @@ tgc menu [--file SPEC|--inline JSON] [--start NODE] [--timeout S]
 tgc form [--file SPEC|--inline JSON] [--timeout S]
 tgc notify done|error|info|progress TEXTO [--title T] [--details K=V ...]
          [--duration S] [--file P]
-tgc inbox list [--limit N] | tgc inbox get ID
+tgc inbox list [--limit N] [--type all|messages|files] [--unread]
+tgc inbox get ID
+tgc inbox wait [--timeout S]
 tgc history [--limit N]
 tgc config show | tgc config get CLAVE | tgc config set CLAVE VALOR
 tgc commands
 tgc capabilities [--json]
 tgc skill [--print|--install DIR]
 tgc version
-
-# túnel / watch (v1.3)
-tgc tunnel [AGENTE] [SESION] | tgc tunnel list | tgc tunnel status [ID|AGENTE]
-tgc tunnel attach [ID] | tgc tunnel stop [ID]
-tgc tunnel bridge --agent A --session S [--title T] [--cwd DIR]
-tgc plug-install tunnel-dsh|tunnel-opencode|tunnel-pi [--dir DEST] [--project DIR]
-                [--register|--no-register] [--force] [--dry-run]
-tgc plug-list
 ```
 
 Opciones globales (en cualquier posición): `--json`, `--home DIR`,
@@ -1582,10 +1422,10 @@ Exit codes:
 | 1 | error | error genérico |
 | 2 | usage | argumentos inválidos |
 | 3 | timeout | sin respuesta o cancelado por el usuario |
-| 4 | not_linked | sin token / sin sesión (falta `set token` o `login`) o túnel no encontrado |
+| 4 | not_linked | sin token / sin sesión (falta `set token` o `login`) |
 | 5 | daemon | daemon no disponible / error IPC |
 | 6 | denied | denegado por seguridad |
-| 7 | telegram | error de la Bot API / token inválido / fallo de registro del plugin |
+| 7 | telegram | error de la Bot API / token inválido |
 | 8 | qr | QR no representable |
 | 9 | conflict | conflicto (ya logueado, etc.) |
 | 130 | interrupted | Ctrl+C |
