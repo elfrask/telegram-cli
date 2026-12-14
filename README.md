@@ -325,6 +325,13 @@ cuándo avisar, cómo preguntar y esperar, cómo usar menús/formularios, cómo
 recibir y contestar mensajes con `tgc inbox`, el contrato JSON y los exit codes.
 `tgc capabilities --json` da el catálogo completo en tiempo de ejecución.
 
+> **Para agentes:** antes de desistir de `tgc`, o si es la primera vez que lo usás,
+> ejecutá `tgc status --json`. Las credenciales viven en `~/.tgc`
+> (`key.token` + `secrets.json`), **no** en variables de entorno: que no haya
+> `TGC_*` configuradas no significa que `tgc` no funcione. Si `logged_in` es
+> `true`, seguí; solo si es `false` pedile al humano `tgc set token` y
+> `tgc login`. `tgc --help` y la skill imprimen este mismo aviso.
+
 Contrato de salida estable: un objeto JSON por comando, exit codes fijos
 (`0` ok, `2` uso, `3` timeout, `4` sin sesión/token, `5` daemon, `6` seguridad,
 `7` Bot API, `9` conflicto). El token nunca aparece en salidas ni logs.

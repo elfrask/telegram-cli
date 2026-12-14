@@ -140,6 +140,14 @@ ejemplos:
   tgc logout --all                                     cierra sesion y borra el token
   tgc link                                             atajo v1.0: set token + login
 
+para agentes:
+  Si es la primera vez que usas tgc, o antes de dar por hecho que no esta
+  configurado, ejecuta `tgc status --json`. Las credenciales viven en ~/.tgc
+  (key.token + secrets.json), NO en variables de entorno: que no haya TGC_*
+  configuradas no significa que tgc no funcione. Mira linked/logged_in; si son
+  true, segui usandolo. Solo si son false pedile al humano `tgc set token` y
+  `tgc login`.
+
 salida:
   Con --json (o TGC_JSON=1) stdout lleva SOLO el JSON de resultado y los
   mensajes humanos van a stderr. Codigos de salida: 0 ok, 1 error, 2 uso,
@@ -1209,7 +1217,13 @@ _META: dict[str, dict[str, Any]] = {
     },
     "status": {
         "summary": "Estado del daemon y de la autenticacion",
-        "description": "Consulta el daemon; si no esta en ejecucion informa 'sin daemon' sin fallar (exit 0).",
+        "description": (
+            "Consulta el daemon y la autenticacion; si no esta en ejecucion informa\n"
+            "'sin daemon' sin fallar (exit 0). Para agentes: si es la primera vez que\n"
+            "usas tgc o antes de dar por hecho que no esta configurado, ejecuta\n"
+            "`tgc status --json`: las credenciales viven en ~/.tgc y no en variables\n"
+            "de entorno (mirar linked/logged_in)."
+        ),
         "usage": "tgc status",
         "examples": ["tgc status", "tgc status --json"],
         "json_output": {
@@ -2550,6 +2564,10 @@ def _capabilities_payload() -> dict[str, Any]:
             "Los mensajes del owner (texto, respuestas y adjuntos) quedan en una cola "
             "local; el agente los recibe con `tgc inbox list`, `tgc inbox get ID` o "
             "`tgc inbox wait`.",
+            "Agentes: si es la primera vez que usas tgc o antes de asumir que no esta "
+            "configurado, ejecuta `tgc status --json`. Las credenciales viven en "
+            "~/.tgc (key.token + secrets.json), no en variables de entorno: la "
+            "ausencia de TGC_* no significa que tgc no funcione; mira linked/logged_in.",
         ],
     }
 

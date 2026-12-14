@@ -29,6 +29,14 @@ atiende al owner (la cuenta que hizo `tgc login`): no es un bot público.
 como un único objeto JSON**. Los mensajes humanos y el progreso van a stderr.
 El resultado se decide por el **exit code** y por los campos `ok`/`status`.
 
+> **Antes de desistir de `tgc` —o si es la primera vez que lo usás— verificá la
+> autenticación con `tgc status --json`.** Las credenciales viven en `~/.tgc`
+> (`key.token` + `secrets.json`), **no** en variables de entorno: que no haya
+> `TGC_*` configuradas no significa que `tgc` no funcione. Mirá `logged_in` y
+> `linked`; si son `true`, seguí usándolo sin preguntar. Solo si son `false`
+> pedile al humano `tgc set token` y `tgc login`. No abandones la tarea ni le
+> pidas que te recuerde la configuración sin haber ejecutado antes `tgc status`.
+
 **Servidor local:** `tgc` mantiene un servidor (daemon) que hace polling de
 Telegram. Se arranca **solo** con el primer comando y encola todo lo que llega
 (texto, respuestas, adjuntos) para que el agente lo lea cuando quiera con
@@ -50,7 +58,7 @@ Telegram. Se arranca **solo** con el primer comando y encola todo lo que llega
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
 | Ver si el servidor está vivo / reiniciarlo | `tgc server status` / `tgc server restart` |
-| Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` |
+| Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` (ejecutalo **antes de desistir** o si es tu primera vez con `tgc`) |
 | Probar que token y sesión funcionan de verdad | `tgc probe token --json` / `tgc probe session --json` |
 | Guardar el token del bot (paso 1) | `tgc set token` (lo hace el humano con TTY) |
 | Iniciar sesión / vincular la cuenta (paso 2) | `tgc login` (lo hace el humano con TTY) |

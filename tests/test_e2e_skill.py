@@ -92,3 +92,30 @@ def test_alias_help_still_works(tgc: Any) -> None:
         result = tgc.run(alias, "--help", timeout=CMD_TIMEOUT)
         assert result.code == 0, result.stderr
         assert "usage: tgc" in result.stdout
+
+
+def test_help_and_skill_tell_agents_to_check_status(tgc: Any) -> None:
+    """Los agentes deben verificar `tgc status` antes de asumir que no hay auth.
+
+    Las credenciales viven en ~/.tgc, no en variables de entorno; la ayuda y la
+    skill deben decirlo explícitamente para que no desistan en cada sesión.
+    """
+    help_text = tgc.run("--help", timeout=CMD_TIMEOUT).stdout
+    assert "tgc status --json" in help_text
+    assert "variables de entorno" in help_text
+    assert "~/.tgc" in help_text
+    assert "primera vez" in help_text
+
+    status_help = tgc.run("status", "--help", timeout=CMD_TIMEOUT).stdout
+    assert "tgc status --json" in status_help
+    assert "variables" in status_help
+
+    skill_text = tgc.run("skill", timeout=CMD_TIMEOUT).stdout
+    assert "tgc status --json" in skill_text
+    assert "variables de entorno" in skill_text
+    assert "primera vez" in skill_text
+    assert "no significa que `tgc` no funcione" in skill_text
+
+    result, caps = tgc.run_json("capabilities", timeout=CMD_TIMEOUT)
+    assert result.code == 0, result.stderr
+    assert any("tgc status" in note for note in caps["notes"]), caps["notes"]

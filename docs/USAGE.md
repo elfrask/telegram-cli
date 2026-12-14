@@ -395,7 +395,14 @@ Si no había sesión ni token: `unlinked: false` y exit 0.
 ### 5.7 `tgc status`
 
 Estado del daemon y de la autenticación. **No arranca** el daemon y **no falla**
-si no lo hay (exit 0):
+si no lo hay (exit 0).
+
+> **Para agentes:** ejecutá `tgc status --json` si es tu primera vez con `tgc` o
+> antes de dar por hecho que no está configurado. Las credenciales viven en
+> `~/.tgc` (`key.token` + `secrets.json`), **no** en variables de entorno: que no
+> haya `TGC_*` configuradas no significa que `tgc` no funcione. Si `linked` y
+> `logged_in` son `true`, seguí usándolo; solo si son `false` pedile al humano
+> `tgc set token` y `tgc login`.
 
 ```bash
 tgc status
