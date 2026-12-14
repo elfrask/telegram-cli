@@ -41,10 +41,10 @@ Archivos que participan:
    `macos-15-intel` (macos-x64) y `macos-15` (macos-arm64).
 6. **Aprobación humana**: el job `publish` usa `environment: release`; si el
    repo tiene required reviewers, la release queda esperando aprobación.
-7. Al aprobar, se crea o actualiza la Release `v1.0.0` con los 4 binarios y sus
+7. Al aprobar, se crea o actualiza la Release `v1.1.0` con los 4 binarios y sus
    `.sha256` (`--generate-notes`):
-   `tgc-v1.0.0-windows-x64.exe`, `tgc-v1.0.0-linux-x64`,
-   `tgc-v1.0.0-macos-x64` y `tgc-v1.0.0-macos-arm64`.
+   `tgc-v1.1.0-windows-x64.exe`, `tgc-v1.1.0-linux-x64`,
+   `tgc-v1.1.0-macos-x64` y `tgc-v1.1.0-macos-arm64`.
    Si el tag contiene `-rc`/`-beta`, se marca `prerelease`.
 
 ## Publicar desde la UI de GitHub (tag protegido)
@@ -123,8 +123,8 @@ python scripts/smoke_exe.py --exe dist/tgc.exe   # Windows (en Linux/macOS: dist
 
 PyInstaller **no cross-compila**: para generar los binarios de otra plataforma usa
 la matriz del workflow (o un runner/VM de ese sistema). El nombre versionado
-(`dist/tgc-1.0.0-windows-x64.exe`, `dist/tgc-1.0.0-linux-x64`,
-`dist/tgc-1.0.0-macos-arm64`, …) y el `.sha256` salen de
+(`dist/tgc-1.1.0-windows-x64.exe`, `dist/tgc-1.1.0-linux-x64`,
+`dist/tgc-1.1.0-macos-arm64`, …) y el `.sha256` salen de
 `telegram_cli.protocol.VERSION`; CI solo renombra el prefijo de versión al tag.
 
 ## Troubleshooting

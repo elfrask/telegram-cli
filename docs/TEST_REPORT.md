@@ -2,7 +2,7 @@
 
 Fecha de cierre: **2026-12-10** (America/Caracas) · Entorno: **Windows 11** ·
 **Python 3.13.9** · **pytest 9.1.1** · `cryptography` 49, `Pillow` 12, `PyYAML` 6
-disponibles. Versión del producto verificada: **1.0.0** (servidor local
+disponibles. Versión del producto verificada: **1.1.0** (servidor local
 `tgc server`, bandeja de mensajes `tgc inbox`, `tgc skill`; el modo túnel/watch
 ya **no existe**).
 

@@ -523,7 +523,7 @@ tgc server --foreground        # primer plano, logs en la terminal
 
 ```json
 {"ok": true, "started": true, "already_running": false,
- "pid": 32140, "port": 55123, "version": "1.0.0", "home": "..."}
+ "pid": 32140, "port": 55123, "version": "1.1.0", "home": "..."}
 ```
 
 `restart`: `{"ok":true,"restarted":true,"was_running":true,"stopped":true,"pid":...}`.

@@ -37,9 +37,10 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
 ```
 
-**Versión actual: v1.0.0** (primera release pública) — preguntas encadenadas,
-autenticación en dos pasos (`set token` + `login`), capturas de pantalla,
-servidor local con `tgc server` y bandeja de mensajes (`tgc inbox`).
+**Versión actual: v1.1.0** — servidor local (`tgc server`, `tgc server restart`,
+`tgc server shutdown`) y bandeja de mensajes (`tgc inbox list/get/wait`) sin modo
+túnel; preguntas encadenadas, autenticación en dos pasos (`set token` + `login`),
+capturas de pantalla y `tgc skill` completo.
 
 ---
 
@@ -392,7 +393,7 @@ reinicios. Evidencia en [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md).
 ## Documentación
 
 - 🌐 Sitio oficial: [elfrask.github.io/telegram-cli-page](https://elfrask.github.io/telegram-cli-page/) — landing, instalación del CLI y prompts «pídeselo a tu agente» y guía del CLI.
-- 🚀 [Notas de despliegue](https://elfrask.github.io/telegram-cli-page/deploy-notes/) — infraestructura, pipelines de CI/release y notas de la versión 1.0.0.
+- 🚀 [Notas de despliegue](https://elfrask.github.io/telegram-cli-page/deploy-notes/) — infraestructura, pipelines de CI/release y notas de las versiones 1.0.0 y 1.1.0.
 - [`PLAN.md`](PLAN.md) — plan de desarrollo, fases, riesgos y criterios.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — diseño, IPC y fallos.
 - [`docs/INTERFACES.md`](docs/INTERFACES.md) — contrato congelado entre módulos.
