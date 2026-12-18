@@ -7,7 +7,8 @@ Guía para agentes de IA que mantengan o usen `telegram-cli`.
 `tgc` convierte a un agente en un bot de Telegram: mensajes/archivos, preguntas
 con espera, menús encadenados, formularios, notificaciones e inbox. Autenticación
 en **dos pasos** (`tgc set token` → `~/.tgc/key.token`, `tgc login` →
-`~/.tgc/secrets.json`), daemon local con polling + IPC.
+`~/.tgc/secrets.json`), daemon local con polling + IPC y una **mini app opcional**
+(tercer paso `tgc setup-app`) para publicar formularios web con `tgc webform`.
 
 ## Documentos que mandan
 
@@ -23,6 +24,9 @@ en **dos pasos** (`tgc set token` → `~/.tgc/key.token`, `tgc login` →
 |---|---|---|
 | `key.token` | token del bot (texto plano 0600; blob AES-GCM si empieza por `{`) | `tgc set token [--encrypt]` |
 | `secrets.json` | sesión: `owner` (cuenta destino), `bot`, `api_base`, pairing; **nunca el token** | `tgc login` |
+| `miniapp.json` | asociación de la mini app: `available`, IPv6/IP, puerto, URL, TLS | `tgc setup-app` / verificación |
+| `tls/` | certificado HTTPS automático (Let's Encrypt/ACME), clave privada, cuenta ACME y `meta.json` (0600) | `tgc setup-app --https` / daemon |
+| `form/<id>/` | definición, estado, assets y respuestas de formularios web | `tgc webform` y el servidor web |
 | `settings.json`, `state.json`, `history.jsonl`, `key`, `inbox/`, `logs/`, `runtime/`, `backups/` | configuración/estado | daemon y CLI |
 
 `tgc link` = atajo `set token` + `login`. `tgc logout` borra la sesión y conserva
@@ -78,6 +82,10 @@ telegram_cli/menus.py        menús encadenados y formularios
 telegram_cli/formats.py      markdown/HTML, plantillas, split
 telegram_cli/cli.py          superficie `tgc`
 telegram_cli/screenshot.py   capturas de pantalla a $captures (GDI/PNG sin deps)
+telegram_cli/miniapp.py      mini app: IPv6/DNS, verificación y servidor HTTP(S)
+telegram_cli/acme.py         HTTPS automático: ACME v2 HTTP-01 (Let's Encrypt)
+telegram_cli/webform.py      definición/validación/estado de formularios web y HTML
+telegram_cli/webform_assets.py CSS/JS embebidos de las páginas
 telegram_cli/skill/SKILL.md  skill para agentes
 packaging/                   spec/launcher de PyInstaller + requirements de build (solo build)
 scripts/build_exe.py         construye dist/tgc.exe (onefile/onedir) local y en CI

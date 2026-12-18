@@ -155,6 +155,10 @@ class Paths:
         self.lock_file: Path = self.root / "tgc.lock"
         self.daemon_info_file: Path = self.runtime_dir / "daemon.json"
         self.log_file: Path = self.logs_dir / "daemon.log"
+        # -- mini app (v1.2) ---------------------------------------------------
+        self.miniapp_file: Path = self.root / "miniapp.json"
+        self.forms_dir: Path = self.root / "form"
+        self.tls_dir: Path = self.root / "tls"
 
     # -- utilidades ---------------------------------------------------------
     def __repr__(self) -> str:  # pragma: no cover - trivial
@@ -173,6 +177,8 @@ class Paths:
             self.runtime_dir,
             self.pairing_dir,
             self.backups_dir,
+            self.forms_dir,
+            self.tls_dir,
         )
         for directory in dirs:
             mkdir_private(directory)

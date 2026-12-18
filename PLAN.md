@@ -4,7 +4,8 @@
 > Telegram capaz de hablar contigo de forma **segura, rápida y privada**: enviar
 > reportes, mensajes, archivos, fotos y vídeos; avisar de que ha terminado una
 > tarea; preguntar y **esperar tu respuesta**; construir **menús encadenados** y
-> **formularios** de varias preguntas con opciones; y recibir tus archivos.
+> **formularios** de varias preguntas con opciones; recibir tus archivos; y,
+> opcionalmente, publicar una **mini app** para desplegar formularios web.
 >
 > **Filosofía**: cero dependencias obligatorias (stdlib), un solo binario/servicio
 > local, vinculación **de un solo uso**, y una superficie `--json` estable que
@@ -55,6 +56,8 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600
 tgc send "Informe semanal" --file reporte.pdf --format markdown
 tgc menu --file deploy.yaml --json
 tgc form --file briefing.yaml --json
+tgc setup-app                      # mini app opcional: enlace + código
+tgc webform --json-input form.json --json
 ```
 
 ---
@@ -135,6 +138,13 @@ tgc ask TEXTO [--option VAL[,LABEL]]... [--free-text] [--multi] [--timeout S] [-
 tgc wait RID | tgc cancel RID | tgc pending
 tgc menu [--file SPEC|--inline JSON] [--start NODE]
 tgc form [--file SPEC|--inline JSON]
+tgc setup-app [--host IP] [--port N] [--dns-provider auto|sslip.io|nip.io|none]
+              [--public-host HOST] [--https [--acme-email EMAIL]]
+              [--tls-cert CERT --tls-key KEY] [--scheme http|https]
+              [--force] [--wait] [--timeout S]
+tgc webform [--id ID] [--json-input JSON|ARCHIVO|-] [--uses N]
+            [--field JSON|id:type:label]... [--markdown T]... [--image P]...
+            [--audio P]... [--asset P]... [--cancel]
 tgc notify done|error|info|progress TEXTO [--title T] [--details K=V] [--file P]
 tgc inbox list|get ID
 tgc history [--limit N]
@@ -304,6 +314,38 @@ poder **encadenar varias en un solo comando**, cada una con sus opciones, y
 - **v2.0**: modo webhook (servidor público TLS), transporte multiplataforma P2P
   (sin depender de LAN), panel TUI, integración como *tool* MCP/nativa para
   frameworks de agentes.
+
+### Mini app y formularios web (tercer paso opcional)
+
+Petición explícita del usuario: sumar una **mini app local** que el agente pueda
+usar para desplegar formularios e interfaces web más ricas.
+
+- `tgc setup-app` lee la IPv6 pública **estable** de la máquina, arma un enlace con
+  `sslip.io`/`nip.io`, levanta el servidor web dentro del daemon y muestra un
+  código de 4 dígitos. El owner ingresa el código en `/`; al verificarse,
+  `~/.tgc/miniapp.json` queda `available: true`. `tgc status --json` expone
+  `app` (available, usable, url, server_running, forms_count).
+- `tgc webform` crea/reutiliza formularios HTML en `/form/<id>` a partir de JSON
+  (`--json-input`) o flags; envía al chat el enlace con botón de URL y, si es
+  HTTPS, botón `web_app`. Soporta campos de texto, números, selectores,
+  multiselectores, archivos, imágenes, audio, video, cámara, movimiento,
+  ubicación, firma y contenido markdown/imágenes/audio.
+- Estados por formulario en `~/.tgc/form/<id>/`: `json-form`, `manifest.json`,
+  `state.json` (usos, available, cancelled), `responses/`, `assets/` y token
+  privado para `/responses/*`. `--id` reabre un formulario cancelado/agotado y
+  conserva las respuestas; `submission_id` hace idempotente el envío y el
+  navegador reconecta con borrador local y polling de `state.json`.
+- `tgc setup-app --https` obtiene/renueva un certificado Let's Encrypt por ACME
+  HTTP-01 (puerto 80) y habilita URLs HTTPS para BotFather y el botón `web_app`;
+  también sirve para captura en vivo de cámara/micrófono y geolocalización. Se
+  puede usar un certificado propio con `--tls-cert`/`--tls-key`. HTTP sigue
+  siendo válido para formularios con carga de archivos.
+- Después de registrar la URL en BotFather, tgc no recibe aviso (BotFather no
+  expone API para eso). Al abrir la Mini App desde Telegram, el `initData`
+  firmado se valida en `POST /api/telegram-init` (HMAC-SHA-256 con el token del
+  bot, owner y `auth_date` reciente) y la app se marca `available: true` sola.
+  El código de 4 dígitos queda como respaldo para navegadores; si el daemon se
+  reinicia, el servidor web se reabre configurado aunque esté pendiente.
 
 ---
 

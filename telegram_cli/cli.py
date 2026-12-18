@@ -122,14 +122,17 @@ _DESCRIPTION = (
     "preguntas que esperan respuesta, menus encadenados, formularios y\n"
     "notificaciones; y recibe lo que el usuario responde. Autenticacion en dos\n"
     "pasos: `tgc set token` guarda el token del bot (key.token) y `tgc login`\n"
-    "vincula tu cuenta (secrets.json). El servidor local se arranca solo y encola\n"
-    "los mensajes entrantes; el agente los lee con `tgc inbox`."
+    "vincula tu cuenta (secrets.json); `tgc setup-app` es un tercer paso opcional\n"
+    "que publica una mini app para formularios web. El servidor local se arranca\n"
+    "solo y encola los mensajes entrantes; el agente los lee con `tgc inbox`."
 )
 
 _EPILOG = """\
 ejemplos:
   tgc set token                                        guarda el token del bot oculto
   tgc login                                            vincula tu cuenta (codigo + QR)
+  tgc setup-app                                        mini app opcional: enlace + codigo de 4 digitos
+  tgc webform --title "Briefing" --field nombre:text:Nombre --json
   tgc login lan --join --code ABCDEFGH                 recibe la sesion de otro equipo
   tgc screenshot --display 0 --size 1280,720 --output panel.png
   tgc send --file '$captures/panel.png' 'Estado del panel'
@@ -1169,6 +1172,61 @@ _META: dict[str, dict[str, Any]] = {
             "backup": "ruta del backup (o null)",
         },
     },
+    "setup-app": {
+        "summary": "Mini app (paso 3 opcional): genera enlace, código de 4 dígitos y levanta el servidor web",
+        "description": (
+            "Tercer paso opcional de la autenticación. Publica la IPv6 global de\n"
+            "esta máquina con un nombre sslip.io/nip.io (legible por el chat),\n"
+            "arranca el servidor web dentro del daemon y muestra un código de 4\n"
+            "dígitos. El owner abre el enlace, ingresa el código y tgc marca la\n"
+            "mini app como disponible en ~/.tgc/miniapp.json. Sin --wait el comando\n"
+            "termina inmediatamente (el servidor sigue abierto en el daemon);\n"
+            "consultá `tgc status --json` para ver si ya quedó disponible.\n"
+            "También podés inicializarla automáticamente: después de registrar la\n"
+            "URL en BotFather, abrí la mini app desde Telegram; el initData firmado\n"
+            "del owner se valida con el token del bot y la marca available=true sin\n"
+            "necesidad de ingresar el código (el código sigue funcionando desde un\n"
+            "navegador). BotFather no avisa a tgc del registro; la inicialización\n"
+            "ocurre al abrir la mini app desde Telegram después de registrarla.\n"
+            "Con --https obtiene/renueva un certificado de Let's Encrypt por HTTP-01\n"
+            "(necesita el puerto 80 y acepta sus términos) para que BotFather y el\n"
+            "botón mini app de Telegram acepten la URL; sin --https podés pasar\n"
+            "--tls-cert/--tls-key con un certificado propio."
+        ),
+        "usage": (
+            "tgc setup-app [--host IP] [--port N] [--dns-provider auto|sslip.io|nip.io|none] "
+            "[--public-host HOST] [--https [--acme-email EMAIL] | "
+            "--tls-cert CERT --tls-key KEY] [--scheme http|https] [--force] [--wait] "
+            "[--timeout S]"
+        ),
+        "examples": [
+            "tgc setup-app",
+            "tgc setup-app --https",
+            "tgc setup-app --wait --timeout 600",
+            "tgc setup-app --host 127.0.0.1 --port 0 --dns-provider none",
+            "tgc setup-app --https --acme-email yo@example.com",
+            "tgc setup-app --force --scheme https --tls-cert cert.pem --tls-key key.pem",
+        ],
+        "json_output": {
+            "ok": "true si se inició la asociación",
+            "available": "true cuando la mini app ya está verificada",
+            "verified": "igual que available",
+            "already_available": "true si ya estaba asociada y no se pidió --force",
+            "url": "enlace público (sslip.io/nip.io o --public-host)",
+            "local_url": "enlace local para verificar desde esta máquina",
+            "host": "IP publicada",
+            "port": "puerto web real",
+            "scheme": "http|https",
+            "https": "true si la URL es HTTPS",
+            "tls_auto": "true si el certificado lo gestiona tgc con Let's Encrypt",
+            "cert_expires_at": "timestamp de vencimiento del certificado TLS automático",
+            "dns_provider": "sslip.io|nip.io|none|custom",
+            "code": "código de 4 dígitos mientras falta verificar",
+            "expires_at": "timestamp en que vence el código",
+            "warnings": "avisos no fatales (firewall, DNS, TLS/HTTP)",
+            "app": "estado completo de la mini app (igual que en tgc status)",
+        },
+    },
     "link": {
         "summary": "Atajo compat: set token + login en un paso",
         "description": (
@@ -1232,6 +1290,7 @@ _META: dict[str, dict[str, Any]] = {
             "linked": "sesion iniciada (owner + token)",
             "logged_in": "igual que linked (sesion en secrets.json)",
             "session": "resumen: bot, owner, method, logged_in_at, api_base, token_present, token_encrypted...",
+            "app": "estado de la mini app: configured, available, usable, pending_initialization, url, scheme, https, tls_auto, cert_expires_at, server_running, pending_verification, forms_count...",
             "paths": "{home, token_file, secrets_file}",
             "daemon": "DaemonStatus (running, pid, port, uptime, bot_username, owner_username, pending...)",
             "home": "directorio de datos",
@@ -1394,7 +1453,7 @@ _META: dict[str, dict[str, Any]] = {
     "send": {
         "summary": "Envia un mensaje y/o archivos",
         "description": "Envia texto, archivos, fotos, videos, audio o documentos al owner.",
-        "usage": "tgc send [TEXTO] [--file P ...] [--photo P] [--video P] [--audio P] [--document P] [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]",
+        "usage": "tgc send [TEXTO] [--text-file P] [--file P ...] [--photo P] [--video P] [--audio P] [--document P] [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]",
         "examples": [
             "tgc send 'Despliegue terminado'",
             "tgc send 'Informe semanal' --file reporte.pdf --format markdown",
@@ -1469,11 +1528,19 @@ _META: dict[str, dict[str, Any]] = {
             "(--option/--options/--free-text/--no-free-text/--multi/--timeout/\n"
             "--header) aplican a esa pregunta. El texto libre esta ACTIVO por defecto\n"
             "y cada pregunta tiene 'Otra respuesta' y 'Cancelar' (--no-cancel los quita).\n"
+            "Cada pregunta tambien ofrece 'Responder con varias respuestas': junta\n"
+            "varios mensajes/opciones (editando el mismo mensaje) y los envia todos\n"
+            "juntos al tocar 'Aceptar y enviar'; 'Volver a modo seleccion o respuesta\n"
+            "unica' descarta las respuestas juntadas (con aviso si habia alguna).\n"
+            "Se puede responder citando la pregunta o, si hay una sola abierta,\n"
+            "citando cualquier otro mensaje del chat; tambien vale el caption.\n"
+            "Con --text-file ARCHIVO se lee el texto de la primera pregunta de un\n"
+            "archivo UTF-8 (util para preguntas multilinea y leyendas).\n"
             "Devuelve status answered|timeout|cancelled y responses[] con una entrada\n"
             "por pregunta. Con --no-wait devuelve request_id (recuperable con `tgc wait`)."
         ),
         "usage": (
-            "tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options 'a,b,c'] "
+            "tgc ask [TEXTO|--text-file ARCHIVO] [--option VAL[,ETIQUETA]]... [--options 'a,b,c'] "
             "[--next TEXTO [flags...]]... [--free-text|--no-free-text] [--multi] "
             "[--no-cancel] [--timeout S] [--total-timeout S] [--header T] [--no-wait]"
         ),
@@ -1483,6 +1550,7 @@ _META: dict[str, dict[str, Any]] = {
             "tgc ask '¿Despliego?' --option si --option no --next '¿Aviso al equipo?' --options 'si,no' --next '¿Notas?'",
             "tgc ask '¿Sigo?' --option si --option no --next '¿Comentario? (texto libre)' --total-timeout 300",
             "tgc ask --json '¿Sigo?' --option si --option no --no-wait",
+            "tgc ask --text-file pregunta.txt --option si --option no --timeout 86400",
         ],
         "json_output": {
             "ok": "true solo si status=answered (todas respondidas)",
@@ -1494,7 +1562,7 @@ _META: dict[str, dict[str, Any]] = {
             "value": "compat v1.1: valor de la primera pregunta",
             "label": "compat v1.1: etiqueta de la primera pregunta",
             "text": "compat v1.1: texto libre de la primera pregunta",
-            "values": "valores multi de la primera pregunta",
+            "values": "valores multi de la primera pregunta; en modo respuestas multiples trae TODAS las respuestas en orden",
             "elapsed": "segundos hasta terminar la cadena",
             "questions": "solo con --no-wait: [{text,index,id}]",
         },
@@ -1552,6 +1620,59 @@ _META: dict[str, dict[str, Any]] = {
         "usage": "tgc form [--file SPEC|--inline JSON] [--timeout S]",
         "examples": ["tgc form --file briefing.yaml --json", "tgc form --file briefing.json"],
         "json_output": {"ok": "true si status=completed", "status": "completed|cancelled|timeout|error", "form": "nombre", "responses": "respuestas por id de pregunta", "elapsed": "segundos", "error": "detalle si fallo"},
+    },
+    "webform": {
+        "summary": "Despliega un formulario web avanzado y envía el enlace por Telegram",
+        "description": (
+            "Crea o reutiliza un formulario servido por la mini app en\n"
+            "/form/<id>. Acepta una definición JSON (--json-input, preferida para\n"
+            "no gastar tokens) o flags de construcción (--field, --markdown,\n"
+            "--text, --legend, --image, --audio). Campos: text, textarea, number,\n"
+            "email, url, tel, password, select, radio, multiselect, checkbox,\n"
+            "date, time, datetime-local, range, rating, color, file(s), image(s),\n"
+            "audio, video, camera, motion, location y signature. Cada formulario\n"
+            "vive en ~/.tgc/form/<id>/ con json-form, manifest.json, state.json,\n"
+            "responses/ y assets/. Por defecto es de un solo uso. Con --id se\n"
+            "reutiliza o se reabre un formulario cancelado/agotado. Al crear,\n"
+            "actualizar o reutilizar envía al chat un botón de URL (y uno de mini\n"
+            "app si el enlace es HTTPS)."
+        ),
+        "usage": (
+            "tgc webform [--id ID] [--json-input JSON|ARCHIVO|-] [--name N] [--title T] "
+            "[--description MD|--description-file P] [--uses N] [--field JSON|id:type:label]... "
+            "[--markdown T]... [--text T]... [--legend T]... [--image P]... [--audio P]... "
+            "[--asset P]... [--cancel]"
+        ),
+        "examples": [
+            "tgc webform --title 'Briefing' --field nombre:text:Nombre --field foto:camera:Foto --json",
+            "tgc webform --title 'Detalles' --markdown '## Instrucciones' --image '$captures/panel.png'",
+            "tgc webform --json-input form.json",
+            "tgc webform --json-input - < form.json",
+            "tgc webform --id encuesta --uses 3",
+            "tgc webform --id encuesta --cancel",
+        ],
+        "json_output": {
+            "ok": "siempre true",
+            "form_id": "id del formulario (uuid o --id)",
+            "name": "nombre lógico",
+            "title": "título visible",
+            "url": "enlace público /form/<id>",
+            "local_url": "enlace local",
+            "json_url": "ruta /form/<id>/json-form",
+            "manifest_url": "ruta /form/<id>/manifest.json",
+            "state_url": "ruta /form/<id>/state.json",
+            "responses_url": "ruta /form/<id>/responses con token privado",
+            "form_dir": "directorio del formulario en ~/.tgc/form/<id>",
+            "uses_remaining": "usos disponibles en el ciclo actual",
+            "uses_used": "usos usados en el ciclo actual",
+            "status": "available|cancelled|completed",
+            "created|updated|reused|reopened": "banderas de la operación",
+            "message_ids": "ids del mensaje/enlace enviado a Telegram",
+            "sent_at": "timestamp del envío",
+            "webapp_button": "true si se incluyó botón de mini app (HTTPS)",
+            "telegram_text": "texto del mensaje enviado",
+            "action": "create|update|reuse|cancel",
+        },
     },
     "notify": {
         "summary": "Notificacion 'tarea terminada' (done/error/info/progress)",
@@ -1671,6 +1792,7 @@ _LEAF_ORDER: list[str] = [
     "set",
     "login",
     "logout",
+    "setup-app",
     "link",
     "unlink",
     "status",
@@ -1687,6 +1809,7 @@ _LEAF_ORDER: list[str] = [
     "pending",
     "menu",
     "form",
+    "webform",
     "notify",
     "inbox list",
     "inbox get",
@@ -1724,6 +1847,9 @@ _ENV_DOCS: dict[str, str] = {
     "TGC_BOT_TOKEN": "token del bot para `tgc set token`/`tgc link` sin prompt",
     "TGC_LEGACY_HOME": "home v1.0 a migrar (por defecto ~/.telegram-cli)",
     "TGC_LOG_LEVEL": "nivel de log del daemon: debug|info|warning|error",
+    "TGC_APP_HOST": "IP por defecto para `tgc setup-app` (alternativa a --host)",
+    "TGC_ACME_DIRECTORY": "directorio ACME (por defecto Let's Encrypt producción; staging para pruebas)",
+    "TGC_ACME_EMAIL": "email opcional de la cuenta Let's Encrypt para HTTPS automático",
 }
 
 _REGISTRY: dict[str, argparse.ArgumentParser] = {}
@@ -1870,6 +1996,35 @@ class _AskTextAction(argparse.Action):
             questions[0]["text"] = text
             return
         raise argparse.ArgumentError(self, "has indicado dos veces el texto de la primera pregunta")
+
+
+class _AskTextFileAction(argparse.Action):
+    """``--text-file ARCHIVO``: texto de la primera pregunta desde UTF-8."""
+
+    def __call__(self, parser, namespace, values, option_string=None):  # type: ignore[override]
+        raw = str(values or "").strip()
+        if not raw:
+            raise argparse.ArgumentError(self, "--text-file requiere un archivo")
+        path = Path(raw).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8-sig").strip()
+        except OSError as exc:
+            raise argparse.ArgumentError(
+                self, f"no se pudo leer --text-file {raw}: {exc.strerror or exc}"
+            ) from None
+        if not text:
+            raise argparse.ArgumentError(
+                self, f"el archivo de --text-file esta vacio: {raw}"
+            )
+        questions = _ask_questions(namespace)
+        if not questions:
+            questions.append(_new_ask_question(text))
+            return
+        if questions[0].get("text"):
+            raise argparse.ArgumentError(
+                self, "has indicado dos veces el texto de la primera pregunta"
+            )
+        questions[0]["text"] = text
 
 
 class _AskNextAction(argparse.Action):
@@ -2173,6 +2328,67 @@ def build_parser() -> argparse.ArgumentParser:
     logout.add_argument("--all", action="store_true", help="borrar tambien key.token (sesion + token)")
     logout.add_argument("--yes", action="store_true", help="no pedir confirmacion")
 
+    # -- mini app: tercer paso opcional de la autenticacion ----------------
+    setup_app = _add_sub(subparsers, "setup-app", parents)
+    setup_app.add_argument(
+        "--host",
+        metavar="IP",
+        help="IP a publicar/enlazar (por defecto se detecta la IPv6 pública global)",
+    )
+    setup_app.add_argument(
+        "--port",
+        type=int,
+        metavar="N",
+        help=f"puerto web de tgc (por defecto {8787}; 0 elige uno libre)",
+    )
+    setup_app.add_argument(
+        "--dns-provider",
+        choices=["auto", "sslip.io", "nip.io", "none"],
+        help="DNS wildcard para el enlace (por defecto auto: sslip.io o nip.io)",
+    )
+    setup_app.add_argument(
+        "--public-host",
+        metavar="HOST",
+        help="nombre público explícito (reemplaza al DNS wildcard)",
+    )
+    setup_app.add_argument("--tls-cert", metavar="CERT", help="certificado PEM para servir HTTPS")
+    setup_app.add_argument("--tls-key", metavar="KEY", help="clave PEM para servir HTTPS")
+    setup_app.add_argument(
+        "--scheme",
+        choices=["http", "https"],
+        help="esquema del enlace; https sin --tls-cert/--tls-key usa Let's Encrypt automático",
+    )
+    setup_app.add_argument(
+        "--https",
+        action="store_true",
+        help=(
+            "servir HTTPS; si no pasás --tls-cert/--tls-key obtiene un certificado "
+            "automático de Let's Encrypt (HTTP-01, aceptando sus términos). "
+            "Necesario para el botón mini app de Telegram/BotFather."
+        ),
+    )
+    setup_app.add_argument(
+        "--acme-email",
+        metavar="EMAIL",
+        help="email opcional para la cuenta de Let's Encrypt",
+    )
+    setup_app.add_argument(
+        "--force",
+        action="store_true",
+        help="volver a asociar la mini app con un código nuevo aunque ya esté disponible",
+    )
+    setup_app.add_argument(
+        "--wait",
+        action="store_true",
+        help="quedarse esperando hasta que el código sea verificado",
+    )
+    setup_app.add_argument(
+        "--timeout",
+        type=float,
+        metavar="S",
+        help="segundos máximos de espera con --wait (por defecto 600)",
+    )
+
     # -- vinculacion (compat v1.0 = set token + login) ---------------------
     link = _add_sub(subparsers, "link", parents)
     link.add_argument(
@@ -2231,6 +2447,11 @@ def build_parser() -> argparse.ArgumentParser:
     # -- envios ------------------------------------------------------------
     send = _add_sub(subparsers, "send", parents)
     send.add_argument("text", nargs="?", help="texto del mensaje (opcional si envias archivos)")
+    send.add_argument(
+        "--text-file",
+        metavar="ARCHIVO",
+        help="lee el texto del mensaje de un archivo UTF-8 (util para multilinea)",
+    )
     send.add_argument("--file", action="append", default=[], metavar="P", help="archivo a enviar (repetible; tipo autodetectado)")
     send.add_argument("--photo", action="append", default=[], metavar="P", help="foto (repetible)")
     send.add_argument("--video", action="append", default=[], metavar="P", help="video (repetible)")
@@ -2268,6 +2489,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=_AskTextAction,
         metavar="TEXTO",
         help="texto de la pregunta (la primera; usa --next para encadenar mas)",
+    )
+    ask.add_argument(
+        "--text-file",
+        action=_AskTextFileAction,
+        dest="ask_text_file",
+        metavar="ARCHIVO",
+        help="lee el texto de la primera pregunta de un archivo UTF-8 (multilinea)",
     )
     ask.add_argument(
         "--option",
@@ -2364,6 +2592,89 @@ def build_parser() -> argparse.ArgumentParser:
     form_source.add_argument("--file", metavar="SPEC", help="spec JSON/YAML del formulario")
     form_source.add_argument("--inline", metavar="JSON", help="spec del formulario en JSON inline")
     form.add_argument("--timeout", type=float, metavar="S", help=f"segundos de espera (por defecto {int(DEFAULT_FORM_TIMEOUT)})")
+
+    # -- formularios web desplegados por la mini app -----------------------
+    webform = _add_sub(subparsers, "webform", parents)
+    webform.add_argument(
+        "--id",
+        dest="form_id",
+        metavar="ID",
+        help="id del formulario; si ya existe lo reutiliza y lo reabre si hace falta",
+    )
+    webform.add_argument(
+        "--json-input",
+        metavar="JSON|ARCHIVO",
+        help="definición del formulario: JSON inline, ruta de archivo o '-' (stdin)",
+    )
+    webform.add_argument("--name", metavar="NOMBRE", help="nombre lógico del formulario")
+    webform.add_argument("--title", metavar="TITULO", help="título visible")
+    webform.add_argument("--description", metavar="TEXTO", help="descripción markdown")
+    webform.add_argument(
+        "--description-file",
+        metavar="ARCHIVO",
+        help="lee la descripción markdown de un archivo UTF-8",
+    )
+    webform.add_argument(
+        "--uses",
+        type=int,
+        metavar="N",
+        help="usos permitidos (por defecto 1; 0 = ilimitados)",
+    )
+    webform.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="JSON|id:type:label",
+        help="campo del formulario (objeto JSON o atajo id:type:label; repetible)",
+    )
+    webform.add_argument(
+        "--text",
+        dest="blocks_text",
+        action="append",
+        default=[],
+        metavar="TEXTO",
+        help="bloque de texto plano adjunto al formulario (repetible)",
+    )
+    webform.add_argument(
+        "--markdown",
+        action="append",
+        default=[],
+        metavar="TEXTO",
+        help="bloque markdown adjunto al formulario (repetible)",
+    )
+    webform.add_argument(
+        "--legend",
+        action="append",
+        default=[],
+        metavar="TEXTO",
+        help="leyenda o nota adjunta al formulario (repetible)",
+    )
+    webform.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        metavar="ARCHIVO",
+        help="adjunta una imagen al formulario (repetible)",
+    )
+    webform.add_argument(
+        "--audio",
+        action="append",
+        default=[],
+        metavar="ARCHIVO",
+        help="adjunta un audio al formulario (repetible)",
+    )
+    webform.add_argument(
+        "--asset",
+        action="append",
+        default=[],
+        metavar="ARCHIVO",
+        help="archivo para referencias asset://NOMBRE del JSON (repetible)",
+    )
+    webform.add_argument(
+        "--cancel",
+        action="store_true",
+        help="cancela el formulario existente indicado con --id",
+    )
 
     notify = _add_sub(subparsers, "notify", parents)
     notify.add_argument("kind", choices=["done", "error", "info", "progress"], help="tipo de notificacion")
@@ -2564,6 +2875,10 @@ def _capabilities_payload() -> dict[str, Any]:
             "Los mensajes del owner (texto, respuestas y adjuntos) quedan en una cola "
             "local; el agente los recibe con `tgc inbox list`, `tgc inbox get ID` o "
             "`tgc inbox wait`.",
+            "La mini app es un paso 3 opcional: `tgc setup-app --https` obtiene "
+            "un certificado Let's Encrypt (HTTP-01, puerto 80), genera enlace + "
+            "código de 4 dígitos y `tgc webform` despliega formularios HTML en "
+            "/form/<id>; consultá `tgc status --json` → `app`.",
             "Agentes: si es la primera vez que usas tgc o antes de asumir que no esta "
             "configurado, ejecuta `tgc status --json`. Las credenciales viven en "
             "~/.tgc (key.token + secrets.json), no en variables de entorno: la "
@@ -3543,12 +3858,29 @@ def _cmd_status(ctx: _Ctx, args: argparse.Namespace) -> int:
     session = _session_summary(ctx)
     logged_in = bool(session.get("logged_in", status_data.get("linked", getattr(link, "is_linked", False))))
     paths_info = _paths_info(ctx)
+    app_info: dict[str, Any] | None = None
+    if isinstance(status_data.get("app"), Mapping):
+        app_info = dict(status_data["app"])
+    else:
+        miniapp = _optional_module("miniapp")
+        if miniapp is not None:
+            try:
+                app_info = miniapp.summarize(paths, server_running=running)
+            except Exception as exc:
+                app_info = {
+                    "configured": False,
+                    "available": False,
+                    "last_error": _redact(exc),
+                }
+    if app_info is None:
+        app_info = {}
     payload = {
         "ok": True,
         "running": bool(running),
         "linked": bool(status_data.get("linked", getattr(link, "is_linked", False))),
         "logged_in": logged_in,
         "session": session or None,
+        "app": app_info,
         "paths": paths_info,
         "daemon": status_data,
         "home": str(paths.root),
@@ -3585,6 +3917,24 @@ def _cmd_status(ctx: _Ctx, args: argparse.Namespace) -> int:
             if token_present:
                 detail += " (hay token guardado pero falta `tgc login`)"
             _out_line(f"  Logueado: {detail}")
+        app = payload.get("app") or {}
+        if app.get("available"):
+            if app.get("server_running"):
+                _out_line(f"  Mini app: disponible — {app.get('url')}")
+            else:
+                _out_line(
+                    f"  Mini app: configurada — {app.get('url')} "
+                    "(servidor web detenido; se inicia con `tgc server`)"
+                )
+        elif app.get("pending_verification"):
+            _out_line(f"  Mini app: verificación pendiente — {app.get('url')}")
+        elif app.get("configured") and app.get("server_running"):
+            _out_line(
+                f"  Mini app: pendiente de inicialización — {app.get('url')} "
+                "(abrí desde Telegram tras registrarla en BotFather, o ejecutá `tgc setup-app --https`)"
+            )
+        else:
+            _out_line("  Mini app: no asociada (opcional: `tgc setup-app`)")
         pending = payload["daemon"].get("pending")
         if pending:
             _out_line(f"  Preguntas pendientes: {pending}")
@@ -3817,6 +4167,37 @@ def _cmd_doctor(ctx: _Ctx, args: argparse.Namespace) -> int:
                 )
         except Exception as exc:
             add("daemon", "warn", f"no se pudo comprobar: {_redact(exc)}")
+
+    # Mini app (tercer paso opcional)
+    miniapp = _optional_module("miniapp")
+    if miniapp is None:
+        add("miniapp", "warn", "modulo miniapp no disponible")
+    else:
+        try:
+            app = miniapp.load_config(paths)
+            if app.available:
+                add(
+                    "miniapp",
+                    "ok",
+                    f"disponible en {app.public_url or '(sin url)'}"
+                    + (f" · puerto {app.port}" if app.port else ""),
+                )
+            elif app.host:
+                add(
+                    "miniapp",
+                    "warn",
+                    "configurada pero pendiente de verificación",
+                    "Abrí el enlace de `tgc setup-app` e ingresá el código, o ejecutalo de nuevo.",
+                )
+            else:
+                add(
+                    "miniapp",
+                    "warn",
+                    "no asociada (paso opcional)",
+                    "Ejecutá `tgc setup-app` si querés desplegar formularios web.",
+                )
+        except Exception as exc:
+            add("miniapp", "warn", f"no se pudo comprobar: {_redact(exc)}")
 
     # QR
     qr_module = _optional_module("qr")
@@ -4501,6 +4882,21 @@ def _build_files(ctx: _Ctx, args: argparse.Namespace) -> list[dict[str, Any]]:
 def _cmd_send(ctx: _Ctx, args: argparse.Namespace) -> int:
     files = _build_files(ctx, args)
     text = getattr(args, "text", None)
+    text_file = getattr(args, "text_file", None)
+    if text_file:
+        if text:
+            raise UsageError("Usa TEXTO o --text-file, no ambos.")
+        path = _resolve_user_path(ctx, str(text_file))
+        if not path.is_file():
+            raise UsageError(f"No existe el archivo de texto: {text_file}")
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            raise UsageError(
+                f"No se pudo leer el archivo de texto {text_file}: {exc.strerror or exc}"
+            ) from None
+        if not text.strip():
+            raise UsageError(f"El archivo de texto esta vacio: {text_file}")
     if not text and not files:
         raise UsageError(
             "Nada que enviar: escribe un texto o usa --file/--photo/--video/--audio/--document."
@@ -4806,6 +5202,447 @@ def _cmd_form(ctx: _Ctx, args: argparse.Namespace) -> int:
         except Exception:
             pass
     return _emit_interaction_result(ctx, result, "form")
+
+
+# ---------------------------------------------------------------------------
+# Comandos: mini app y formularios web
+# ---------------------------------------------------------------------------
+def _setup_app_instructions(payload: Mapping[str, Any], *, early: bool = False) -> list[str]:
+    lines: list[str] = []
+    url = payload.get("url")
+    local_url = payload.get("local_url")
+    if payload.get("available"):
+        lines.append(f"Mini app disponible: {url}")
+        if local_url:
+            lines.append(f"  URL local: {local_url}")
+        return lines
+    lines.append("Mini app pendiente de verificación")
+    if url:
+        lines.append(f"  URL: {url}")
+    if local_url:
+        lines.append(f"  URL local: {local_url}")
+    code = payload.get("code")
+    if code:
+        lines.append(f"  Código de 4 dígitos: {code}")
+    if url and str(url).startswith("https://"):
+        lines.append(
+            "  BotFather: registrá esa URL y abrí la mini app desde Telegram; "
+            "también se inicializa automáticamente con tu cuenta."
+        )
+    if early:
+        lines.append("  Abrí la URL e ingresá el código para asociarla.")
+        lines.append("  El servidor sigue abierto aunque cierres este comando; consultá `tgc status`.")
+    return lines
+
+
+def _print_setup_instructions(ctx: _Ctx, payload: Mapping[str, Any], *, early: bool = False) -> None:
+    lines = _setup_app_instructions(payload, early=early)
+    if ctx.json_mode:
+        # En --json el stdout queda reservado para el objeto final; el agente
+        # que usa --wait igualmente ve el enlace/código por stderr.
+        for line in lines:
+            ctx.progress(line)
+        return
+    for line in lines:
+        _out_line(line)
+
+
+def _cmd_setup_app(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    params: dict[str, Any] = {}
+    for attr, key in (
+        ("host", "host"),
+        ("port", "port"),
+        ("dns_provider", "dns_provider"),
+        ("public_host", "public_host"),
+        ("tls_cert", "tls_cert"),
+        ("tls_key", "tls_key"),
+        ("scheme", "scheme"),
+    ):
+        value = getattr(args, attr, None)
+        if value not in (None, ""):
+            params[key] = value
+    if bool(params.get("tls_cert")) != bool(params.get("tls_key")):
+        raise UsageError("Para HTTPS indicá --tls-cert y --tls-key juntos.")
+    tls_pair = bool(params.get("tls_cert")) and bool(params.get("tls_key"))
+    if getattr(args, "https", False):
+        if params.get("scheme") == "http":
+            raise UsageError("--https no se combina con --scheme http.")
+        params["scheme"] = "https"
+        if not tls_pair:
+            params["auto_tls"] = True
+    acme_email = getattr(args, "acme_email", None)
+    if acme_email:
+        if not params.get("auto_tls"):
+            raise UsageError(
+                "--acme-email solo se usa con HTTPS automático (`tgc setup-app --https`)."
+            )
+        email = str(acme_email).strip()
+        if "@" not in email or any(ch.isspace() for ch in email):
+            raise UsageError("--acme-email no parece un email válido.")
+        params["acme_email"] = email
+    if getattr(args, "force", False):
+        params["force"] = True
+    timeout_value = getattr(args, "timeout", None)
+    wait = bool(getattr(args, "wait", False))
+    if timeout_value is not None and not wait:
+        raise UsageError("--timeout solo se usa junto con --wait.")
+    if timeout_value is not None:
+        timeout_value = float(timeout_value)
+        if timeout_value <= 0:
+            raise UsageError("--timeout debe ser mayor que 0.")
+    ctx.progress("Preparando la mini app...")
+    data = _ipc_call(ctx, Op.APP_SETUP, params, timeout=240.0)
+    if wait and not data.get("available"):
+        _print_setup_instructions(ctx, data, early=True)
+        wait_timeout = timeout_value if timeout_value is not None else 600.0
+        result = _ipc_call(
+            ctx,
+            Op.APP_WAIT,
+            {"timeout": wait_timeout},
+            timeout=wait_timeout + 15.0,
+            retries=0,
+        )
+        if not result.get("verified"):
+            message = str(
+                result.get("message")
+                or "No se verificó la mini app a tiempo. Volvé a ejecutar `tgc setup-app`."
+            )
+            raise CliError("timeout", message, EXIT_TIMEOUT)
+        result["waited"] = True
+        data = result
+    elif wait:
+        data["waited"] = False
+
+    def human() -> None:
+        lines = _setup_app_instructions(data, early=not data.get("available"))
+        for line in lines:
+            _out_line(line)
+        warnings = data.get("warnings")
+        if isinstance(warnings, list):
+            for warning in warnings:
+                _out_line(f"  Aviso: {warning}")
+        if data.get("available"):
+            _out_line("  Los formularios se despliegan con `tgc webform`.")
+
+    _emit(ctx, data, human)
+    return EXIT_OK
+
+
+def _webform_field_from_arg(raw: str) -> dict[str, Any]:
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            value = json.loads(text)
+        except ValueError as exc:
+            raise UsageError(f"--field no es un JSON válido: {exc}") from None
+        if not isinstance(value, dict):
+            raise UsageError("--field en JSON debe ser un objeto.")
+        return value
+    parts = text.split(":", 2)
+    if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
+        raise UsageError(
+            "--field espera un objeto JSON o el atajo id:type:label (por ejemplo nombre:text:Nombre)."
+        )
+    field: dict[str, Any] = {"id": parts[0].strip(), "type": parts[1].strip()}
+    if len(parts) == 3 and parts[2].strip():
+        field["label"] = parts[2].strip()
+    return field
+
+
+def _webform_read_json_input(
+    ctx: _Ctx, raw: str
+) -> tuple[Path, Any, bool]:
+    """Devuelve ``(archivo_json, spec, temporal)`` para pasarlo por IPC."""
+    runtime = Path(ctx.paths.runtime_dir)
+    runtime.mkdir(parents=True, exist_ok=True)
+    temp: Path | None = None
+    text: str | None = None
+    source: Path | None = None
+    if raw == "-":
+        try:
+            text = sys.stdin.read()
+        except (OSError, UnicodeError) as exc:
+            raise UsageError(f"No se pudo leer el JSON de stdin: {_redact(exc)}") from None
+    else:
+        stripped = raw.strip()
+        if stripped.startswith(("{", "[")):
+            text = raw
+        else:
+            candidate_raw = raw[1:] if raw.startswith("@") else raw
+            candidate = _resolve_user_path(ctx, candidate_raw)
+            if candidate.is_file():
+                source = candidate
+                try:
+                    text = candidate.read_text(encoding="utf-8-sig")
+                except OSError as exc:
+                    raise UsageError(f"No se pudo leer {candidate}: {_redact(exc)}") from None
+            else:
+                raise UsageError(
+                    f"El JSON de --json-input no existe o no es válido: {raw!r}. "
+                    "Pasá JSON inline, una ruta de archivo o '-' para stdin."
+                )
+    if text is None or not str(text).strip():
+        raise UsageError("El JSON de --json-input está vacío.")
+    try:
+        parsed = json.loads(str(text))
+    except ValueError as exc:
+        raise UsageError(f"El JSON de --json-input no es válido: {exc}") from None
+    if not isinstance(parsed, (dict, list)):
+        raise UsageError("El JSON de --json-input debe ser un objeto o una lista de campos.")
+    if source is not None:
+        return source.resolve(), parsed, False
+    temp = runtime / f"webform-input-{os.getpid()}-{time.time_ns()}.json"
+    try:
+        temp.write_text(str(text), encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"No se pudo preparar el JSON para el servidor: {_redact(exc)}") from None
+    return temp.resolve(), parsed, True
+
+
+def _webform_path_arg(ctx: _Ctx, raw: Any, *, label: str) -> str:
+    path = _resolve_user_path(ctx, str(raw))
+    if not path.is_file():
+        raise UsageError(f"{label} no encontrado: {raw}")
+    return str(path.resolve())
+
+
+def _webform_send_to_chat(
+    ctx: _Ctx, info: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    webform = _require_module("webform")
+    text = webform.telegram_form_message(info)
+    markup = webform.telegram_form_markup(info)
+    ctx.progress("Enviando el enlace del formulario al chat...")
+    try:
+        sent = _ipc_call(
+            ctx,
+            Op.SEND,
+            {"text": text, "reply_markup": markup},
+            timeout=max(120.0, _request_timeout(ctx) * 2.0),
+        )
+    except Exception as exc:
+        raise CliError(
+            "telegram",
+            f"El formulario {info.get('form_id')} se creó ({info.get('url')}), "
+            f"pero no se pudo enviar al chat: {_redact(exc)}. "
+            f"Reintentá con `tgc webform --id {info.get('form_id')}`.",
+            EXIT_TELEGRAM,
+        ) from exc
+    message_ids = sent.get("message_ids")
+    if not isinstance(message_ids, list):
+        single = sent.get("message_id")
+        message_ids = [single] if single is not None else []
+    result = dict(info)
+    result.update(
+        {
+            "sent": True,
+            "sent_at": sent.get("sent_at"),
+            "message_ids": message_ids,
+            "message_id": message_ids[-1] if message_ids else None,
+            "telegram_text": text,
+            "webapp_button": any(
+                isinstance(button, Mapping) and "web_app" in button
+                for row in markup.get("inline_keyboard", [])
+                for button in row
+            ),
+        }
+    )
+    return result, markup, bool(result["webapp_button"])
+
+
+def _cmd_webform(ctx: _Ctx, args: argparse.Namespace) -> int:
+    _require_linked(ctx)
+    form_id = getattr(args, "form_id", None)
+    json_input = getattr(args, "json_input", None)
+    cancel = bool(getattr(args, "cancel", False))
+    field_args = list(getattr(args, "field", []) or [])
+    markdown_blocks = list(getattr(args, "markdown", []) or [])
+    text_blocks = list(getattr(args, "blocks_text", []) or [])
+    legend_blocks = list(getattr(args, "legend", []) or [])
+    image_args = list(getattr(args, "image", []) or [])
+    audio_args = list(getattr(args, "audio", []) or [])
+    asset_args = list(getattr(args, "asset", []) or [])
+    description = getattr(args, "description", None)
+    description_file = getattr(args, "description_file", None)
+    name = getattr(args, "name", None)
+    title = getattr(args, "title", None)
+    uses = getattr(args, "uses", None)
+    spec_flags = bool(
+        field_args
+        or markdown_blocks
+        or text_blocks
+        or legend_blocks
+        or image_args
+        or audio_args
+        or description is not None
+        or description_file is not None
+        or name is not None
+        or title is not None
+    )
+
+    if cancel:
+        if not form_id:
+            raise UsageError("--cancel requiere --id del formulario.")
+        if json_input is not None or spec_flags or uses is not None or asset_args:
+            raise UsageError("--cancel no se combina con la definición ni con --uses/--asset.")
+        ctx.progress(f"Cancelando formulario {form_id}...")
+        info = _ipc_call(
+            ctx,
+            Op.WEBFORM,
+            {"action": "cancel", "id": str(form_id)},
+            timeout=60.0,
+        )
+
+        def human_cancel() -> None:
+            _out_line(f"Formulario cancelado: {info.get('form_id')}")
+            _out_line(f"  URL: {info.get('url')}")
+
+        _emit(ctx, info, human_cancel)
+        return EXIT_OK
+
+    if json_input is not None:
+        if field_args or markdown_blocks or text_blocks or legend_blocks or image_args or audio_args:
+            raise UsageError(
+                "No combines --json-input con --field/--markdown/--text/--legend/--image/--audio; "
+                "esos bloques van dentro del JSON."
+            )
+        if description_file is not None:
+            raise UsageError(
+                "Con --json-input la descripción va dentro del JSON o con --description."
+            )
+        if description is not None and description_file is not None:
+            raise UsageError("Usá --description o --description-file, no ambos.")
+    elif description is not None and description_file is not None:
+        raise UsageError("Usá --description o --description-file, no ambos.")
+
+    params: dict[str, Any] = {}
+    temp_path: Path | None = None
+    try:
+        if json_input is not None:
+            json_path, _parsed, is_temp = _webform_read_json_input(ctx, str(json_input))
+            temp_path = json_path if is_temp else None
+            params["action"] = "create"
+            params["spec_path"] = str(json_path)
+            if form_id:
+                params["id"] = str(form_id)
+            if name is not None:
+                params["name"] = str(name)
+            if title is not None:
+                params["title"] = str(title)
+            if description is not None:
+                params["description"] = str(description)
+            if uses is not None:
+                params["uses"] = uses
+        elif spec_flags:
+            if description_file is not None:
+                path = _resolve_user_path(ctx, str(description_file))
+                if not path.is_file():
+                    raise UsageError(f"No existe la descripción: {description_file}")
+                try:
+                    description = path.read_text(encoding="utf-8-sig")
+                except OSError as exc:
+                    raise UsageError(
+                        f"No se pudo leer la descripción: {_redact(exc)}"
+                    ) from None
+            spec: dict[str, Any] = {}
+            if name is not None:
+                spec["name"] = str(name)
+            if title is not None:
+                spec["title"] = str(title)
+            if description is not None:
+                spec["description"] = str(description)
+            if uses is not None:
+                spec["max_uses"] = uses
+            fields = [_webform_field_from_arg(value) for value in field_args]
+            if fields:
+                spec["fields"] = fields
+            content: list[dict[str, str]] = []
+            for value in text_blocks:
+                content.append({"type": "text", "text": str(value)})
+            for value in markdown_blocks:
+                content.append({"type": "markdown", "text": str(value)})
+            for value in legend_blocks:
+                content.append({"type": "legend", "text": str(value)})
+            if content:
+                spec["content"] = content
+            params["action"] = "create"
+            params["spec"] = spec
+            if form_id:
+                params["id"] = str(form_id)
+            media: list[dict[str, str]] = []
+            for value in image_args:
+                media.append(
+                    {"kind": "image", "path": _webform_path_arg(ctx, value, label="Imagen")}
+                )
+            for value in audio_args:
+                media.append(
+                    {"kind": "audio", "path": _webform_path_arg(ctx, value, label="Audio")}
+                )
+            if media:
+                params["media_files"] = media
+        else:
+            if not form_id:
+                raise UsageError(
+                    "Indicá --id de un formulario existente o construí uno con "
+                    "--json-input/--field/--markdown/--image/... ."
+                )
+            params["action"] = "reuse"
+            params["id"] = str(form_id)
+            if uses is not None:
+                params["uses"] = uses
+
+        if asset_args:
+            assets: list[dict[str, str]] = []
+            for value in asset_args:
+                path_text = _webform_path_arg(ctx, value, label="Asset")
+                assets.append({"name": Path(path_text).name, "path": path_text})
+            params["asset_files"] = assets
+
+        ctx.progress("Desplegando el formulario web...")
+        info = _ipc_call(ctx, Op.WEBFORM, params, timeout=90.0)
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+    result, _markup, webapp_button = _webform_send_to_chat(ctx, info)
+
+    def human() -> None:
+        action = result.get("action") or "create"
+        if action == "update":
+            lead = "Formulario actualizado y reabierto"
+        elif result.get("reused"):
+            lead = "Formulario reutilizado" + (" (reabierto)" if result.get("reopened") else "")
+        else:
+            lead = "Formulario desplegado"
+        _out_line(f"{_paint(ctx, '✅', 'green')} {lead}: {result.get('form_id')}")
+        _out_line(f"  URL: {result.get('url')}")
+        if result.get("local_url"):
+            _out_line(f"  URL local: {result.get('local_url')}")
+        state = result.get("state") if isinstance(result.get("state"), Mapping) else {}
+        if state.get("max_uses") == 0:
+            _out_line("  Usos: ilimitados")
+        else:
+            _out_line(
+                f"  Usos disponibles: {state.get('uses_remaining')} de {state.get('max_uses')}"
+            )
+        _out_line(f"  JSON: {result.get('json_url')}")
+        _out_line(f"  Respuestas: {result.get('responses_url')}")
+        _out_line(f"  Directorio: {result.get('form_dir')}")
+        ids = result.get("message_ids") or []
+        _out_line(
+            f"  Enviado a Telegram: {len(ids)} mensaje(s)"
+            + (f" (id {ids[-1]})" if ids else "")
+            + (" · botón de mini app incluido" if webapp_button else "")
+        )
+        if result.get("reopened"):
+            _out_line("  El ciclo de usos se reinició y las respuestas anteriores se conservan.")
+
+    _emit(ctx, result, human)
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
@@ -5291,6 +6128,7 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "set": _cmd_set,
     "login": _cmd_login,
     "logout": _cmd_logout,
+    "setup-app": _cmd_setup_app,
     "link": _cmd_link,
     "unlink": _cmd_unlink,
     "status": _cmd_status,
@@ -5309,6 +6147,7 @@ _HANDLERS: dict[str, Callable[[_Ctx, argparse.Namespace], int]] = {
     "pending": _cmd_pending,
     "menu": _cmd_menu,
     "form": _cmd_form,
+    "webform": _cmd_webform,
     "notify": _cmd_notify,
     "inbox": _cmd_inbox,
     "history": _cmd_history,

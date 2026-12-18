@@ -66,6 +66,11 @@ __all__ = [
     "ASK_INDEX_CANCEL",
     "ASK_INDEX_TEXT",
     "ASK_INDEX_DONE",
+    "ASK_INDEX_MULTI",
+    "ASK_INDEX_ACCEPT",
+    "ASK_INDEX_BACK",
+    "ASK_INDEX_DISCARD",
+    "ASK_INDEX_STAY",
     "MenuOption",
     "MenuNode",
     "MenuSpec",
@@ -87,7 +92,7 @@ __all__ = [
     "now",
 ]
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Configuracion por entorno
@@ -170,6 +175,10 @@ class Op:
     SHUTDOWN = "shutdown"
     # v1.4: cola de mensajes del owner (recepción sin proceso del agente)
     MESSAGE_WAIT = "message_wait"
+    # mini app / formularios web (v1.2): asociacion y despliegue
+    APP_SETUP = "app_setup"
+    APP_WAIT = "app_wait"
+    WEBFORM = "webform"
 
 
 # Nombres de eventos dentro de un stream IPC
@@ -415,6 +424,11 @@ class Settings:
 ASK_INDEX_CANCEL = -1   # "✖ Cancelar": aborta la cadena y devuelve lo respondido
 ASK_INDEX_TEXT = -2     # "✍️ Otra respuesta": el siguiente texto libre es la respuesta
 ASK_INDEX_DONE = -3     # "✅ Listo": cierra una pregunta multi-seleccion
+ASK_INDEX_MULTI = -4    # "➕ Responder con varias respuestas": entra en modo multi
+ASK_INDEX_ACCEPT = -5   # "✅ Aceptar y enviar": envia todas las respuestas juntadas
+ASK_INDEX_BACK = -6     # "↩️ Volver al modo normal": sale de respuestas multiples
+ASK_INDEX_DISCARD = -7  # "🗑️ Descartar y volver": confirma el descarte
+ASK_INDEX_STAY = -8     # "↩️ Seguir respondiendo": cancela el descarte
 
 
 @dataclass

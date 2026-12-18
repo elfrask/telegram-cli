@@ -12,7 +12,9 @@ Responsabilidades:
   respuesta" ``-2`` + "Cancelar" ``-1``; en ``multi`` tambien "Listo" ``-3``),
   se responde por boton o por texto libre, y al responder se edita ESE mensaje y
   se envia la siguiente. Hay ``ask_start`` / ``ask_result`` con cola persistida
-  para ``tgc wait``.
+  para ``tgc wait``. Una pregunta tambien admite el modo "responder con varias
+  respuestas": junta varios textos/opciones y los envia juntos al tocar "Aceptar
+  y enviar", editando siempre el mismo mensaje.
 * Callbacks de rids ajenos (menus/formularios) se reenvian a las conexiones
   suscritas y siempre se responde ``answerCallbackQuery``.
 * Cola de envio con worker (textos largos partidos, captions truncadas), inbox
@@ -61,7 +63,12 @@ from .protocol import (
     QUEUE_MAX,
     VERSION,
     ASK_INDEX_CANCEL,
+    ASK_INDEX_ACCEPT,
+    ASK_INDEX_BACK,
+    ASK_INDEX_DISCARD,
     ASK_INDEX_DONE,
+    ASK_INDEX_MULTI,
+    ASK_INDEX_STAY,
     ASK_INDEX_TEXT,
     AskOption,
     AskQuestion,
@@ -125,6 +132,35 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_text_hint": "Para responder escribí tu respuesta (o tocá «✍️ Otra respuesta»).",
         "ask_option_only": "Esta pregunta se responde con una de las opciones.",
         "ask_cancel_unavailable": "No disponible",
+        "ask_multi_button": "➕ Responder con varias respuestas",
+        "ask_multi_accept": "✅ Aceptar y enviar",
+        "ask_multi_back": "↩️ Volver a modo selección o respuesta única",
+        "ask_multi_discard": "🗑️ Descartar y volver",
+        "ask_multi_stay": "↩️ Seguir respondiendo",
+        "ask_multi_state": "📝 Estado: respuestas múltiples",
+        "ask_multi_empty": (
+            "Todavía no hay respuestas. Respondé con mensajes (idealmente "
+            "citando este mensaje) o elegí opciones."
+        ),
+        "ask_multi_count": "Respuestas recibidas ({count}):",
+        "ask_multi_hint": (
+            "Podés responder con varios mensajes o elegir opciones; tocá "
+            "«Aceptar y enviar» cuando termines."
+        ),
+        "ask_multi_entered": "Modo respuestas múltiples activado.",
+        "ask_multi_accept_hint": "Agregá al menos una respuesta antes de aceptar.",
+        "ask_multi_back_confirm": (
+            "⚠️ Se descartarán {count} respuestas si volvés al modo normal."
+        ),
+        "ask_multi_back_no_answers": "Modo normal restaurado.",
+        "ask_multi_discarded": "Respuestas descartadas.",
+        "ask_multi_stay_hint": "Seguimos en respuestas múltiples.",
+        "ask_multi_confirm_state": (
+            "⚠️ Se descartarán {count} respuestas guardadas."
+        ),
+        "ask_multi_confirm_hint": (
+            "Tocá «Descartar y volver» para confirmar o «Seguir respondiendo»."
+        ),
     },
     "en": {
         "start": (
@@ -162,6 +198,35 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ask_text_hint": "To answer, type your reply (or tap «✍️ Other answer»).",
         "ask_option_only": "This question is answered with one of the options.",
         "ask_cancel_unavailable": "Not available",
+        "ask_multi_button": "➕ Answer with multiple responses",
+        "ask_multi_accept": "✅ Accept and send",
+        "ask_multi_back": "↩️ Back to selection or single answer",
+        "ask_multi_discard": "🗑️ Discard and go back",
+        "ask_multi_stay": "↩️ Keep answering",
+        "ask_multi_state": "📝 State: multiple responses",
+        "ask_multi_empty": (
+            "No responses yet. Reply with messages (ideally quoting this "
+            "message) or choose options."
+        ),
+        "ask_multi_count": "Responses received ({count}):",
+        "ask_multi_hint": (
+            "You can reply with several messages or choose options; tap "
+            "«Accept and send» when finished."
+        ),
+        "ask_multi_entered": "Multiple responses mode enabled.",
+        "ask_multi_accept_hint": "Add at least one response before accepting.",
+        "ask_multi_back_confirm": (
+            "⚠️ {count} responses will be discarded if you go back to normal mode."
+        ),
+        "ask_multi_back_no_answers": "Normal mode restored.",
+        "ask_multi_discarded": "Responses discarded.",
+        "ask_multi_stay_hint": "Still in multiple responses mode.",
+        "ask_multi_confirm_state": (
+            "⚠️ {count} saved responses will be discarded."
+        ),
+        "ask_multi_confirm_hint": (
+            "Tap «Discard and go back» to confirm or «Keep answering»."
+        ),
     },
 }
 
@@ -312,6 +377,9 @@ class _AskSlot:
     deadline: float = 0.0
     answered_at: float | None = None
     values: list[str] = field(default_factory=list)
+    # Modo "responder con varias respuestas" (single | multi | confirm)
+    mode: str = "single"
+    answers: list[str] = field(default_factory=list)
     awaiting_text: bool = False
     hint_sent: bool = False
     result: AskResult | None = None
@@ -451,6 +519,10 @@ class Daemon:
         self._asks_lock = threading.RLock()
         self._asks: dict[str, _AskChain] = {}
         self._results: dict[str, dict[str, Any]] = {}
+        # Mini app (v1.2): servidor web opcional dentro del daemon.
+        self._app_lock = threading.RLock()
+        self._app_server: Any = None
+        self._app_error: str | None = None
 
         self._send_queue: queue.Queue[_SendJob | None] = queue.Queue(maxsize=QUEUE_MAX)
         # v1.4: cola de mensajes del owner (recepción sin proceso del agente).
@@ -477,6 +549,9 @@ class Daemon:
             Op.INBOX_LIST: self._op_inbox_list,
             Op.INBOX_GET: self._op_inbox_get,
             Op.MESSAGE_WAIT: self._op_message_wait,
+            Op.APP_SETUP: self._op_app_setup,
+            Op.APP_WAIT: self._op_app_wait,
+            Op.WEBFORM: self._op_webform,
             Op.HISTORY: self._op_history,
             Op.SET_COMMANDS: self._op_set_commands,
             Op.SHUTDOWN: self._op_shutdown,
@@ -557,6 +632,7 @@ class Daemon:
             self._refresh_identity()
             self._prepare_webhook()
             self._load_ask_state()
+            self._start_configured_app()
             self._start_threads()
             self._started = True
             log.info(
@@ -646,6 +722,7 @@ class Daemon:
         specs = (
             ("tgc-poll", self._poll_loop),
             ("tgc-send", self._worker_loop),
+            ("tgc-app-renew", self._app_renew_loop),
         )
         for name, target in specs:
             thread = threading.Thread(target=target, name=name, daemon=True)
@@ -984,7 +1061,7 @@ class Daemon:
         if inbound.command:
             self._handle_command(inbound)
             return
-        if inbound.text and self._resolve_ask_by_text(inbound):
+        if (inbound.text or inbound.caption) and self._resolve_ask_by_text(inbound):
             return
         # v1.4: lo que no consumió un ask/menu/comando se encola para el agente.
         self._capture_inbound_message(inbound)
@@ -1268,6 +1345,36 @@ class Daemon:
     def _compose_question(
         self, chain: _AskChain, slot: _AskSlot
     ) -> tuple[str, dict[str, Any]]:
+        body = self._question_body(chain, slot)
+        return body, self._question_keyboard(chain, slot)
+
+    def _answer_display(self, slot: _AskSlot, value: str) -> str:
+        """Etiqueta visible de una respuesta guardada (opción o texto)."""
+        for option in slot.question.options:
+            if option.resolved_value() == value:
+                return option.display()
+        return value
+
+    def _answers_block(self, slot: _AskSlot) -> list[str]:
+        locale = self.settings.ui.locale
+        lines: list[str] = []
+        if slot.mode == "multi":
+            lines.append(_t(locale, "ask_multi_state"))
+            if slot.answers:
+                lines.append(_t(locale, "ask_multi_count", count=len(slot.answers)))
+                for number, value in enumerate(slot.answers, start=1):
+                    lines.append(f"{number}. {self._answer_display(slot, value)}")
+            else:
+                lines.append(_t(locale, "ask_multi_empty"))
+            lines.append(_t(locale, "ask_multi_hint"))
+        elif slot.mode == "confirm":
+            lines.append(
+                _t(locale, "ask_multi_confirm_state", count=len(slot.answers))
+            )
+            lines.append(_t(locale, "ask_multi_confirm_hint"))
+        return lines
+
+    def _question_body(self, chain: _AskChain, slot: _AskSlot) -> str:
         question = slot.question
         lines: list[str] = []
         if chain.total > 1:
@@ -1292,10 +1399,14 @@ class Daemon:
                 hints.append("Respondé con un mensaje de texto.")
             else:
                 hints.append("Tocá «✍️ Otra respuesta» para escribirla.")
-        if hints:
+        if hints and slot.mode == "single":
             lines.extend(hints)
-        body = "\n".join(lines).strip()
-        return body, self._question_keyboard(chain, slot)
+        state_lines = self._answers_block(slot)
+        if state_lines:
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.extend(state_lines)
+        return "\n".join(lines).strip()
 
     def _question_keyboard(
         self,
@@ -1304,7 +1415,34 @@ class Daemon:
         *,
         selected: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        selected_values = list(selected or [])
+        locale = self.settings.ui.locale
+        if slot.mode == "confirm":
+            return {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": _t(locale, "ask_multi_discard"),
+                            "callback_data": (
+                                f"{CALLBACK_PREFIX}:{chain.request_id}:"
+                                f"{ASK_INDEX_DISCARD}"
+                            ),
+                        }
+                    ],
+                    [
+                        {
+                            "text": _t(locale, "ask_multi_stay"),
+                            "callback_data": (
+                                f"{CALLBACK_PREFIX}:{chain.request_id}:"
+                                f"{ASK_INDEX_STAY}"
+                            ),
+                        }
+                    ],
+                ]
+            }
+        if slot.mode == "multi":
+            selected_values = list(selected if selected is not None else slot.answers)
+        else:
+            selected_values = list(selected or [])
         rows: list[list[dict[str, str]]] = []
         for index, option in enumerate(slot.question.options):
             prefix = "✅ " if option.resolved_value() in selected_values else ""
@@ -1316,11 +1454,53 @@ class Daemon:
                     }
                 ]
             )
+        if slot.mode == "multi":
+            rows.append(
+                [
+                    {
+                        "text": _t(locale, "ask_multi_accept"),
+                        "callback_data": (
+                            f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_ACCEPT}"
+                        ),
+                    }
+                ]
+            )
+            rows.append(
+                [
+                    {
+                        "text": _t(locale, "ask_multi_back"),
+                        "callback_data": (
+                            f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_BACK}"
+                        ),
+                    }
+                ]
+            )
+            if slot.allow_cancel:
+                rows.append(
+                    [
+                        {
+                            "text": "✖ Cancelar",
+                            "callback_data": (
+                                f"{CALLBACK_PREFIX}:{chain.request_id}:"
+                                f"{ASK_INDEX_CANCEL}"
+                            ),
+                        }
+                    ]
+                )
+            return {"inline_keyboard": rows}
         rows.append(
             [
                 {
                     "text": "✍️ Otra respuesta",
                     "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_TEXT}",
+                }
+            ]
+        )
+        rows.append(
+            [
+                {
+                    "text": _t(locale, "ask_multi_button"),
+                    "callback_data": f"{CALLBACK_PREFIX}:{chain.request_id}:{ASK_INDEX_MULTI}",
                 }
             ]
         )
@@ -1651,6 +1831,40 @@ class Daemon:
             slot.awaiting_text = False
             slot.event.set()
         return True
+
+    def _multi_answers_result(
+        self, chain: _AskChain, slot: _AskSlot, event: CallbackEvent
+    ) -> AskResult:
+        """``AskResult`` de una pregunta respondida con varias respuestas."""
+        with chain.lock:
+            answers = list(slot.answers)
+        question = slot.question
+        labels = {option.resolved_value(): option.label for option in question.options}
+        only_options = bool(answers) and all(item in labels for item in answers)
+        return AskResult(
+            status="answered",
+            request_id=chain.request_id,
+            value=",".join(answers),
+            label=(
+                ",".join(labels[item] for item in answers) if only_options else None
+            ),
+            text=(
+                "\n".join(answers)
+                if answers and not question.options
+                else None
+            ),
+            values=answers,
+            by_user_id=event.from_id,
+            by_username=event.from_username,
+            message_id=slot.message_id,
+            started_at=slot.started_at,
+            answered_at=now(),
+            elapsed=max(0.0, now() - slot.started_at),
+            question=question.text,
+            question_id=question.id or None,
+            index=slot.index,
+            total=chain.total,
+        )
 
     def _request_chain_cancel(
         self,
@@ -2008,6 +2222,8 @@ class Daemon:
                         "message_id": slot.message_id,
                         "status": slot.status,
                         "values": list(slot.values),
+                        "mode": slot.mode,
+                        "answers": list(slot.answers),
                         "index": slot.index,
                     }
                 )
@@ -2099,6 +2315,90 @@ class Daemon:
                 event.callback_query_id, _t(locale, "already_answered")
             )
             return
+        if index == ASK_INDEX_MULTI or action in ("multi", "multi_answers", "varias"):
+            if slot.mode != "single":
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "invalid_option")
+                )
+                return
+            with chain.lock:
+                slot.mode = "multi"
+                slot.answers = []
+                slot.awaiting_text = False
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "ask_multi_entered")
+            )
+            self._refresh_slot_state(chain, slot)
+            return
+        if index == ASK_INDEX_ACCEPT or action in ("accept", "accept_send"):
+            if slot.mode != "multi":
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "invalid_option")
+                )
+                return
+            with chain.lock:
+                answers = list(slot.answers)
+            if not answers:
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "ask_multi_accept_hint")
+                )
+                return
+            self._answer_callback_safe(event.callback_query_id, "✅")
+            result = self._multi_answers_result(chain, slot, event)
+            self._slot_answered(chain, slot, result)
+            return
+        if index == ASK_INDEX_BACK or action in ("back", "volver"):
+            if slot.mode != "multi":
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "invalid_option")
+                )
+                return
+            with chain.lock:
+                count = len(slot.answers)
+                if count:
+                    slot.mode = "confirm"
+                else:
+                    slot.mode = "single"
+            if count:
+                self._answer_callback_safe(
+                    event.callback_query_id,
+                    _t(locale, "ask_multi_back_confirm", count=count),
+                    show_alert=True,
+                )
+            else:
+                self._answer_callback_safe(
+                    event.callback_query_id,
+                    _t(locale, "ask_multi_back_no_answers"),
+                )
+            self._refresh_slot_state(chain, slot)
+            return
+        if index == ASK_INDEX_DISCARD or action in ("discard", "descartar"):
+            if slot.mode != "confirm":
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "invalid_option")
+                )
+                return
+            with chain.lock:
+                slot.answers = []
+                slot.mode = "single"
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "ask_multi_discarded")
+            )
+            self._refresh_slot_state(chain, slot)
+            return
+        if index == ASK_INDEX_STAY or action in ("stay", "seguir"):
+            if slot.mode != "confirm":
+                self._answer_callback_safe(
+                    event.callback_query_id, _t(locale, "invalid_option")
+                )
+                return
+            with chain.lock:
+                slot.mode = "multi"
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "ask_multi_stay_hint")
+            )
+            self._refresh_slot_state(chain, slot)
+            return
         if action in ("done", "send", "listo") or index == ASK_INDEX_DONE:
             if not slot.question.multi:
                 self._answer_callback_safe(
@@ -2157,6 +2457,26 @@ class Daemon:
             )
             return
         option = slot.question.options[index]
+        if slot.mode == "multi":
+            with chain.lock:
+                resolved = option.resolved_value()
+                if resolved in slot.answers:
+                    slot.answers.remove(resolved)
+                    selected = False
+                else:
+                    slot.answers.append(resolved)
+                    selected = True
+            self._answer_callback_safe(
+                event.callback_query_id,
+                _t(locale, "selected" if selected else "deselected", label=option.display()),
+            )
+            self._refresh_slot_state(chain, slot)
+            return
+        if slot.mode == "confirm":
+            self._answer_callback_safe(
+                event.callback_query_id, _t(locale, "invalid_option")
+            )
+            return
         if slot.question.multi:
             with chain.lock:
                 resolved = option.resolved_value()
@@ -2205,8 +2525,29 @@ class Daemon:
             self._question_keyboard(chain, slot, selected=selected),
         )
 
+    def _refresh_slot_state(self, chain: _AskChain, slot: _AskSlot) -> None:
+        """Reedita el mensaje de la pregunta con el estado actual (mismo mensaje)."""
+        if slot.message_id is None:
+            return
+        with chain.lock:
+            body, keyboard = self._compose_question(chain, slot)
+            slot.body = body
+        try:
+            self.api.edit_message_text(
+                chain.chat_id,
+                int(slot.message_id),
+                body[:MAX_MESSAGE_LEN],
+                parse_mode=None,
+                reply_markup=keyboard,
+            )
+        except errors.TgcError as exc:
+            log.debug(
+                "no se pudo actualizar el estado de la pregunta: %s",
+                crypto.redact(str(exc)),
+            )
+
     def _resolve_ask_by_text(self, inbound: InboundMessage) -> bool:
-        raw_text = (inbound.text or "").strip()
+        raw_text = (inbound.text or inbound.caption or "").strip()
         if not raw_text:
             return False
         normalized = raw_text.lower()
@@ -2240,16 +2581,28 @@ class Daemon:
         target_chain: _AskChain | None = None
         target_slot: _AskSlot | None = None
         if inbound.reply_to_message_id:
+            matched_chain: _AskChain | None = None
+            matched_slot: _AskSlot | None = None
             for chain in chains:
                 slot = chain.slot_by_message(inbound.reply_to_message_id)
-                if (
-                    slot is not None
-                    and slot.status == "pending"
-                    and slot.index == chain.index
-                ):
-                    target_chain, target_slot = chain, slot
+                if slot is not None:
+                    matched_chain, matched_slot = chain, slot
                     break
-            if target_chain is None:
+            if matched_chain is not None:
+                current = matched_chain.current_slot()
+                if current is None:
+                    return False
+                # Citar la pregunta abierta (o, si hay una sola cadena activa,
+                # citar cualquiera de sus mensajes) responde la pregunta actual.
+                if matched_slot is current or len(chains) == 1:
+                    target_chain, target_slot = matched_chain, current
+            elif len(chains) == 1:
+                # Con una sola pregunta abierta, citar cualquier otro mensaje del
+                # chat tambien vale como respuesta (el usuario puede responder
+                # desde un informe, una captura o un mensaje anterior).
+                target_chain = chains[0]
+                target_slot = target_chain.current_slot()
+            if target_chain is None or target_slot is None:
                 return False
         elif len(chains) == 1:
             chain = chains[0]
@@ -2261,6 +2614,21 @@ class Daemon:
             return False
         if target_chain is None or target_slot is None:
             return False
+        if target_slot.mode == "confirm":
+            # Mientras se confirma el descarte solo valen los botones (o cancelar).
+            return True
+        if target_slot.mode == "multi":
+            with target_chain.lock:
+                if (
+                    target_chain.done
+                    or target_chain.finalizing
+                    or target_slot.status != "pending"
+                ):
+                    return False
+                target_slot.answers.append(raw_text)
+                target_slot.awaiting_text = False
+            self._refresh_slot_state(target_chain, target_slot)
+            return True
         allowed = target_slot.question.allow_free_text or target_slot.awaiting_text
         if not allowed:
             with target_chain.lock:
@@ -2777,11 +3145,19 @@ class Daemon:
         except (TypeError, ValueError):
             raise errors.UsageError(f"chat_id inválido: {value!r}") from None
 
-    def _answer_callback_safe(self, callback_id: str, text: str | None) -> None:
+    def _answer_callback_safe(
+        self,
+        callback_id: str,
+        text: str | None,
+        *,
+        show_alert: bool = False,
+    ) -> None:
         if not callback_id:
             return
         try:
-            self.api.answer_callback_query(callback_id, text=text)
+            self.api.answer_callback_query(
+                callback_id, text=text, show_alert=show_alert
+            )
         except errors.TgcError as exc:
             log.debug("answerCallbackQuery falló: %s", crypto.redact(str(exc)))
 
@@ -2826,7 +3202,440 @@ class Daemon:
     def _op_status(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
         payload = to_dict(self.status())
         payload["unread_messages"] = self._unread_count()
+        payload["app"] = self._app_status()
         return payload
+
+    # ------------------------------------------------------------------
+    # Mini app (v1.2): servidor web y formularios
+    # ------------------------------------------------------------------
+    def _start_configured_app(self) -> None:
+        """Arranca el servidor web si ``miniapp.json`` tiene una configuracion.
+
+        Aunque la mini app aun no este verificada, mantener el servidor abierto
+        permite que al abrir la URL desde Telegram (despues de registrarla en
+        BotFather) el ``initData`` firmado la inicialice automaticamente. El
+        codigo de 4 digitos en memoria no sobrevive al reinicio; en ese caso el
+        owner puede volver a ejecutar ``tgc setup-app`` o abrir desde Telegram.
+        """
+        try:
+            from . import miniapp
+        except Exception as exc:  # pragma: no cover - paquete incompleto
+            self._app_error = crypto.redact(str(exc))
+            return
+        try:
+            cfg = miniapp.load_config(self.paths)
+            if not cfg.configured:
+                return
+            with self._app_lock:
+                if self._app_server is not None and self._app_server.started:
+                    return
+                if cfg.scheme == "https" and cfg.tls_auto:
+                    cert_warnings = self._provision_auto_certificate(
+                        cfg, renew_days=20.0
+                    )
+                    if cert_warnings:
+                        log.warning(
+                            "certificado HTTPS de la mini app: %s",
+                            "; ".join(cert_warnings),
+                        )
+                server = self._new_app_server(cfg)
+                server.start()
+                self._app_server = server
+                self._app_error = None
+                try:
+                    miniapp.save_config(self.paths, server.config)
+                except Exception as exc:  # pragma: no cover - disco
+                    log.warning("no se pudo guardar miniapp.json: %s", exc)
+                if server.config.available:
+                    log.info("mini app disponible en %s", server.config.public_url)
+                else:
+                    log.info(
+                        "servidor de mini app pendiente de inicializacion en %s",
+                        server.config.public_url,
+                    )
+        except Exception as exc:
+            self._app_error = crypto.redact(str(exc))
+            log.warning("no se pudo iniciar la mini app: %s", self._app_error)
+
+    def _stop_app_server(self) -> None:
+        with self._app_lock:
+            server = self._app_server
+            self._app_server = None
+            if server is not None:
+                try:
+                    server.stop()
+                except Exception:  # pragma: no cover - cierre best effort
+                    log.debug("error cerrando la mini app", exc_info=True)
+
+    def _app_telegram_token(self) -> str | None:
+        """Token del bot (descifrado en memoria) para validar initData de Telegram."""
+        if self.link is None or not self.link.token_enc:
+            return None
+        try:
+            return crypto.decrypt_secret(self.paths, self.link.token_enc)
+        except Exception:
+            log.warning(
+                "no se pudo obtener el token del bot para la inicializacion de la mini app",
+                exc_info=True,
+            )
+            return None
+
+    def _app_owner_user_id(self) -> int | None:
+        owner = self.link.owner if self.link is not None else None
+        if owner is None or owner.user_id is None:
+            return None
+        try:
+            return int(owner.user_id)
+        except (TypeError, ValueError):
+            return None
+
+    def _new_app_server(self, cfg: Any, **kwargs: Any) -> Any:
+        from . import miniapp
+
+        return miniapp.MiniAppServer(
+            self.paths,
+            cfg,
+            settings=self.settings,
+            bot_token_provider=self._app_telegram_token,
+            owner_user_id=self._app_owner_user_id(),
+            **kwargs,
+        )
+
+    def _provision_auto_certificate(
+        self,
+        cfg: Any,
+        *,
+        email: str | None = None,
+        renew_days: float = 30.0,
+    ) -> list[str]:
+        """Obtiene/reutiliza el certificado ACME y actualiza ``cfg`` en memoria."""
+        from . import acme
+
+        info = acme.ensure_certificate(
+            self.paths,
+            cfg.public_host,
+            email=email,
+            renew_days=renew_days,
+        )
+        cfg.tls_cert = str(info["cert"])
+        cfg.tls_key = str(info["key"])
+        cfg.cert_expires_at = info.get("not_after")
+        cfg.updated_at = now()
+        return [str(item) for item in info.get("warnings") or []]
+
+    def _app_renew_loop(self) -> None:
+        # La renovación real solo ocurre cuando faltan <=20 días; el resto de
+        # las pasadas es una lectura de metadatos sin red.
+        while not self._stop.wait(12 * 3600):
+            try:
+                self._renew_auto_certificate()
+            except Exception:
+                log.warning("falló la revisión del certificado HTTPS de la mini app", exc_info=True)
+
+    def _renew_auto_certificate(self) -> None:
+        from . import acme, miniapp
+
+        with self._app_lock:
+            cfg = miniapp.load_config(self.paths)
+            if not (
+                cfg.available
+                and cfg.scheme == "https"
+                and cfg.tls_auto
+                and cfg.public_host
+            ):
+                return
+            current = acme.certificate_info(cfg.tls_cert) if cfg.tls_cert else None
+            if current is not None and float(current.get("days_left") or 0.0) > 20.0:
+                return
+            old_server = self._app_server
+            old_cfg = (
+                old_server.config.copy()
+                if old_server is not None
+                else cfg.copy()
+            )
+            if old_server is not None:
+                self._app_server = None
+                old_server.stop()
+            try:
+                cert_warnings = self._provision_auto_certificate(cfg, renew_days=20.0)
+                if cert_warnings:
+                    log.warning(
+                        "certificado HTTPS de la mini app: %s",
+                        "; ".join(cert_warnings),
+                    )
+                miniapp.save_config(self.paths, cfg)
+                server = self._new_app_server(cfg)
+                server.start()
+                self._app_server = server
+                self._app_error = None
+                log.info("certificado HTTPS de la mini app vigente/renovado")
+            except Exception as exc:
+                self._app_error = crypto.redact(str(exc))
+                log.warning(
+                    "no se pudo renovar el certificado HTTPS de la mini app: %s",
+                    self._app_error,
+                )
+                if old_cfg.available:
+                    try:
+                        restored = self._new_app_server(old_cfg)
+                        restored.start()
+                        self._app_server = restored
+                    except Exception:
+                        self._app_server = None
+                        log.warning(
+                            "no se pudo restaurar la mini app tras fallo de renovación",
+                            exc_info=True,
+                        )
+
+    def _app_status(self) -> dict[str, Any]:
+        from . import miniapp
+
+        server = self._app_server
+        info = server.verification_info() if server is not None else {}
+        return miniapp.summarize(
+            self.paths,
+            server_running=bool(server is not None and server.started),
+            pending=bool(info.get("pending")),
+            pending_expires_at=info.get("expires_at"),
+            last_error=self._app_error,
+        )
+
+    def _app_setup_payload(
+        self, server: Any, *, already_available: bool = False
+    ) -> dict[str, Any]:
+        cfg = server.config
+        info = server.verification_info()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "already_available": bool(already_available),
+            "available": bool(cfg.available),
+            "verified": bool(cfg.available),
+            "url": cfg.public_url or None,
+            "local_url": cfg.local_url or None,
+            "host": cfg.host or None,
+            "bind_host": cfg.bind_host or None,
+            "port": cfg.port,
+            "scheme": cfg.scheme,
+            "https": bool(cfg.scheme == "https"),
+            "tls_auto": bool(cfg.tls_auto),
+            "cert_expires_at": cfg.cert_expires_at,
+            "dns_provider": cfg.dns_provider,
+            "public_host": cfg.public_host or None,
+            "warnings": list(cfg.warnings or []),
+            "app": self._app_status(),
+        }
+        if not cfg.available:
+            payload["code"] = server.verification_code
+            payload["expires_at"] = info.get("expires_at")
+            payload["verification"] = {
+                "pending": bool(info.get("pending")),
+                "expires_at": info.get("expires_at"),
+                "attempts_left": info.get("attempts_left"),
+                "max_attempts": info.get("max_attempts"),
+            }
+        return payload
+
+    def _op_app_setup(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        from . import miniapp
+
+        payload = dict(params or {})
+        reconfig_keys = (
+            "host",
+            "port",
+            "tls_cert",
+            "tls_key",
+            "auto_tls",
+            "dns_provider",
+            "public_host",
+            "scheme",
+        )
+        changing = any(payload.get(key) not in (None, "") for key in reconfig_keys)
+        force = bool(payload.get("force"))
+        with self._app_lock:
+            existing = miniapp.load_config(self.paths)
+            if existing.available and not force and not changing:
+                if self._app_server is None or not self._app_server.started:
+                    server = None
+                    try:
+                        server = self._new_app_server(existing)
+                        server.start()
+                        miniapp.save_config(self.paths, server.config)
+                        self._app_server = server
+                        self._app_error = None
+                    except Exception as exc:
+                        if server is not None:
+                            try:
+                                server.stop()
+                            except Exception:  # pragma: no cover
+                                log.debug("error deteniendo servidor web fallido", exc_info=True)
+                        self._app_error = crypto.redact(str(exc))
+                        raise miniapp.MiniAppError(
+                            f"no se pudo iniciar la mini app: {self._app_error}"
+                        ) from exc
+                return self._app_setup_payload(
+                    self._app_server, already_available=True
+                )
+
+            cfg, warnings = miniapp.prepare_setup(payload, existing=existing)
+            old_server = self._app_server
+            old_cfg = old_server.config.copy() if old_server is not None else None
+            if old_server is not None:
+                self._app_server = None
+                old_server.stop()
+            server = None
+            try:
+                if cfg.scheme == "https" and cfg.tls_auto:
+                    cert_warnings = self._provision_auto_certificate(
+                        cfg,
+                        email=str(payload.get("acme_email") or "") or None,
+                        renew_days=30.0,
+                    )
+                    warnings.extend(cert_warnings)
+                cfg.warnings = list(warnings)
+                server = self._new_app_server(cfg, verification=True)
+                server.start()
+                miniapp.save_config(self.paths, server.config)
+            except Exception as exc:
+                if server is not None:
+                    try:
+                        server.stop()
+                    except Exception:  # pragma: no cover
+                        log.debug("error deteniendo servidor web fallido", exc_info=True)
+                self._app_error = crypto.redact(str(exc))
+                # Si habia una mini app disponible y el nuevo bind fallo, se
+                # restaura la anterior para no dejar sin servicio al owner.
+                if old_server is not None and old_cfg is not None and old_cfg.configured:
+                    try:
+                        restored = self._new_app_server(old_cfg)
+                        restored.start()
+                        miniapp.save_config(self.paths, restored.config)
+                        self._app_server = restored
+                    except Exception:
+                        self._app_server = None
+                        log.warning(
+                            "no se pudo restaurar la mini app anterior", exc_info=True
+                        )
+                if isinstance(exc, errors.TgcError):
+                    raise
+                raise miniapp.MiniAppError(
+                    f"no se pudo iniciar la mini app: {self._app_error}"
+                ) from exc
+            self._app_server = server
+            self._app_error = None
+            return self._app_setup_payload(server)
+
+    def _op_app_wait(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        from . import miniapp
+
+        try:
+            timeout = float(params.get("timeout") or 600.0)
+        except (TypeError, ValueError):
+            raise errors.UsageError("timeout inválido") from None
+        timeout = max(0.0, min(3600.0, timeout))
+        with self._app_lock:
+            server = self._app_server
+        if server is None:
+            raise miniapp.MiniAppError(
+                "No hay una verificación pendiente de la mini app.",
+                hint="ejecutá `tgc setup-app` para generar un enlace y un código",
+            )
+        if server.config.available:
+            return self._app_setup_payload(server, already_available=True)
+        info = server.verification_info()
+        if not info.get("pending"):
+            return {
+                "ok": True,
+                "verified": False,
+                "timed_out": True,
+                "expired": bool(info.get("expired")),
+                "available": False,
+                "url": server.config.public_url or None,
+                "message": (
+                    "El código de verificación expiró; ejecutá `tgc setup-app` de nuevo."
+                    if info.get("expired")
+                    else "No hay una verificación pendiente."
+                ),
+            }
+        verified = server.wait_verified(timeout)
+        if verified:
+            return self._app_setup_payload(server)
+        info = server.verification_info()
+        return {
+            "ok": True,
+            "verified": False,
+            "timed_out": True,
+            "expired": bool(info.get("expired")),
+            "available": bool(server.config.available),
+            "url": server.config.public_url or None,
+            "local_url": server.config.local_url or None,
+            "expires_at": info.get("expires_at"),
+            "message": (
+                "El código de verificación expiró; ejecutá `tgc setup-app` de nuevo."
+                if info.get("expired")
+                else "No se verificó la mini app a tiempo."
+            ),
+        }
+
+    def _app_server_for_webform(self) -> Any:
+        from . import miniapp
+
+        with self._app_lock:
+            server = self._app_server
+            if server is not None and server.started and server.config.available:
+                return server
+        self._start_configured_app()
+        with self._app_lock:
+            server = self._app_server
+            if server is not None and server.started and server.config.available:
+                return server
+        cfg = miniapp.load_config(self.paths)
+        if not cfg.available:
+            if self._app_server is not None:
+                hint = "Verificá primero con el enlace de `tgc setup-app`."
+            else:
+                hint = "Ejecutá `tgc setup-app` y verificá el código de 4 dígitos."
+            raise miniapp.MiniAppError(
+                f"La mini app no está asociada todavía. {hint}"
+            )
+        raise miniapp.MiniAppError(
+            f"La mini app está asociada pero no se pudo iniciar: {self._app_error or 'error desconocido'}",
+            hint="revisá `tgc logs` o volvé a ejecutar `tgc setup-app`",
+        )
+
+    def _op_webform(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
+        from . import webform
+
+        server = self._app_server_for_webform()
+        try:
+            result = webform.deploy_form(
+                self.paths,
+                dict(params or {}),
+                public_url=server.config.public_url,
+                local_url=server.config.local_url,
+            )
+        except errors.TgcError:
+            raise
+        except Exception as exc:
+            log.exception("error desplegando formulario web")
+            raise errors.TgcError(f"no se pudo desplegar el formulario: {exc}") from exc
+        result["app_url"] = server.config.public_url
+        if result.get("action") in {"create", "update"}:
+            self._append_history(
+                HistoryRecord(
+                    ts=now(),
+                    direction="out",
+                    kind="webform",
+                    request_id=result.get("form_id"),
+                    text=str(result.get("title") or result.get("name") or ""),
+                    ok=True,
+                    meta={
+                        "action": result.get("action"),
+                        "form_id": result.get("form_id"),
+                        "status": result.get("status"),
+                    },
+                )
+            )
+        return result
 
     def _op_send(self, params: Mapping[str, Any], conn: Any) -> dict[str, Any]:  # noqa: ARG002
         job = _SendJob(params=dict(params or {}))
@@ -3345,6 +4154,10 @@ class Daemon:
             self._send_queue.put_nowait(None)
         except queue.Full:  # pragma: no cover
             pass
+        try:
+            self._stop_app_server()
+        except Exception:  # pragma: no cover
+            log.debug("error cerrando la mini app", exc_info=True)
         server = self.server
         self.server = None
         if server is not None:

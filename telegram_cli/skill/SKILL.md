@@ -8,10 +8,13 @@ description: >
   **recibe y lee los mensajes del usuario** (incluidas sus respuestas) con el
   servidor local y `tgc inbox`; y autentica en dos pasos (token del bot en
   ~/.tgc/key.token → login de la cuenta destino en ~/.tgc/secrets.json) por
-  código, QR o LAN. Úsala cuando el usuario pida notificaciones o avisos por
+  código, QR o LAN. Tiene un tercer paso opcional (`tgc setup-app`) que asocia
+  una mini app para desplegar formularios web complejos con `tgc webform`.
+  Úsala cuando el usuario pida notificaciones o avisos por
   Telegram, aprobar decisiones desde el móvil, preguntar antes de una acción
   destructiva, enviar reportes/logs/diffs/adjuntos, pedir datos con menús o
-  formularios, recibir instrucciones desde el chat, configurar el token del bot
+  formularios, formulario web, mini app, webform, setup-app, recibir
+  instrucciones desde el chat, configurar el token del bot
   o iniciar sesión. Triggers: telegram, bot, tgc, set token, login, logout,
   notifícame, avísame, aviso al móvil, pregunta al usuario, varias preguntas,
   preguntas encadenadas, espera respuesta, menú de opciones, formulario, envía
@@ -49,6 +52,7 @@ Telegram. Se arranca **solo** con el primer comando y encola todo lo que llega
 | Avisar de que una tarea terminó (o falló) | `tgc notify done\|error "texto"` |
 | Preguntar una decisión y esperar la respuesta | `tgc ask "¿...?" --option si --option no` |
 | Varias decisiones en un solo comando | `tgc ask "¿A?" --option si --option no --next "¿B?" --next "¿C?"` |
+| Responder una pregunta con varios mensajes/opciones | botón «Responder con varias respuestas» → «Aceptar y enviar» (el JSON trae `values[]`) |
 | Preguntar sin bloquear la ejecución | `tgc ask --no-wait` + `tgc wait RID` |
 | Enviar informe/log/diff/foto/vídeo | `tgc send "texto" --file reporte.pdf` |
 | Recibir/leer mensajes que escribe el usuario | `tgc inbox list` / `tgc inbox get ID` / `tgc inbox wait` |
@@ -57,6 +61,9 @@ Telegram. Se arranca **solo** con el primer comando y encola todo lo que llega
 | Capturar la pantalla y enviarla | `tgc screenshot --output panel.png` + `tgc send --file '$captures/panel.png'` |
 | Decisión guiada de varios pasos (despliegues) | `tgc menu --file spec.json` |
 | Recoger datos con validación (briefing, ticket) | `tgc form --file spec.json` |
+| Desplegar un formulario web avanzado (archivos, cámara, audio, markdown) | `tgc webform --json-input form.json` (ver §4.11) |
+| Asociar la mini app local (paso 3 opcional) | `tgc setup-app --https` para Telegram/BotFather (el owner verifica un código de 4 dígitos) |
+| Ver si la mini app está disponible | `tgc status --json` → `app.available` / `app.server_running` |
 | Ver si el servidor está vivo / reiniciarlo | `tgc server status` / `tgc server restart` |
 | Ver si hay token y sesión activos | `tgc status --json` / `tgc doctor --json` (ejecutalo **antes de desistir** o si es tu primera vez con `tgc`) |
 | Probar que token y sesión funcionan de verdad | `tgc probe token --json` / `tgc probe session --json` |
@@ -133,6 +140,27 @@ tgc probe session --json   # valida owner + envía mensaje de prueba; --no-send 
 
 `probe session` **sí escribe en Telegram**: envía un mensaje de prueba al owner.
 Usa `--no-send` si solo quieres comprobar la sesión sin molestar al usuario.
+
+### 2.1 Mini app: tercer paso opcional
+
+Después de `tgc login` se puede asociar una mini app local (no es obligatoria):
+
+```bash
+tgc setup-app --https --json   # IPv6 estable + HTTPS Let's Encrypt + código de 4 dígitos
+```
+
+Guardá `url` y `code` del JSON y **mostráselos al owner**. El owner puede abrir
+la URL en un navegador e ingresar el código, o registrarla en BotFather y abrir
+la Mini App desde Telegram: en ese caso Telegram adjunta `initData` firmado y
+tgc la asocia sola con `available:true` (ver §4.11). BotFather no avisa a tgc
+del registro; la inicialización automática ocurre al abrir la app desde
+Telegram. Después consultá `tgc status --json` (`app.available`,
+`app.pending_initialization` y `app.server_running`).
+Sin `--wait`, `setup-app` vuelve enseguida y el servidor sigue abierto en el
+daemon; con `--wait` queda esperando la verificación. **BotFather exige HTTPS**:
+usá `--https`, que obtiene/renueva un certificado de Let's Encrypt por ACME
+HTTP-01 (necesita el puerto 80 accesible y acepta sus términos). Para flags y
+detalles ver §4.11 y `tgc setup-app --help`.
 
 ## 3. Contrato JSON y exit codes
 
@@ -264,6 +292,20 @@ tgc ask "¿Despliego a producción?" --option si --option no --timeout 600 --jso
 - `--timeout S` (por defecto 300 s). Sin opciones, la pregunta es de texto libre.
 - `--next TEXTO` encadena otra pregunta (ver [4.3](#43-varias-decisiones-en-un-solo-comando-ask-encadenado)).
 - `--total-timeout S` acota toda la cadena.
+- `--text-file ARCHIVO` lee el texto de la primera pregunta de un archivo
+  UTF-8 (útil para preguntas multilínea o con leyendas; no lo combines con el
+  `TEXTO` posicional).
+- **«Responder con varias respuestas»**: cada pregunta trae ese botón. La
+  pregunta pasa a estado *respuestas múltiples*; el menú cambia a
+  *Aceptar y enviar* / *Volver a modo selección o respuesta única*. Mientras
+  tanto el usuario puede mandar varios mensajes y marcar opciones; todo se ve
+  editando el mismo mensaje (tgc no manda mensajes extra). Al aceptar, el JSON
+  trae todas las respuestas en `values[]`, en orden. Si se vuelve con al menos
+  una respuesta se avisa y se confirma el descarte.
+- **Responder citando mensajes**: si hay una sola pregunta abierta, el usuario
+  puede responder citando *cualquier* otro mensaje del chat (no solo el de la
+  pregunta); también cuenta el caption de una foto/documento. Con varias
+  preguntas abiertas, citar el mensaje de la pregunta desambigua.
 
 Interpretación: exit **0** + `status=answered` → usar `value` (o `text` si es
 texto libre). Exit **3** con `status=timeout` → el usuario no contestó; con
@@ -407,6 +449,7 @@ tgc send "Informe semanal" --file reporte.pdf --format markdown --json
 tgc send --photo captura.png --caption "Estado de la UI" --json
 tgc send --video demo.mp4 --silent --json
 tgc send "Log del fallo" --document error.log --reply-to 42 --json
+tgc send --text-file informe.md --format markdown --json
 ```
 
 ```json
@@ -416,7 +459,13 @@ tgc send "Log del fallo" --document error.log --reply-to 42 --json
 `--file`/`--photo`/`--video`/`--audio`/`--document` son repetibles. `--format`:
 `plain` (por defecto, literal), `markdown` (se convierte a HTML de Telegram) o
 `html` (tu texto ya es HTML válido). `--silent` evita el aviso push;
-`--reply-to ID` responde a un mensaje concreto.
+`--reply-to ID` responde a un mensaje concreto. `--text-file ARCHIVO` lee el
+texto del mensaje de un archivo UTF-8 (útil para multilínea; no lo combines con
+el `TEXTO` posicional).
+
+> En Windows, si `tgc` se invoca mediante un wrapper `.cmd`/`.bat`, los
+> argumentos con saltos de línea se cortan en el primer salto. Para textos
+> multilínea usá `--text-file` (o mandá un `.md` como documento).
 
 ### 4.8 Recibir mensajes del usuario (bandeja de entrada)
 
@@ -502,6 +551,126 @@ en el `--file` de `notify` y en specs: `$captures`, `$inbox`, `$home`, `$logs`,
 `$runtime`, `$backups`, `$pairing` (o `${nombre}`; `$$` = `$` literal).
 Una variable desconocida es exit 2, no una ruta vacía.
 
+### 4.11 Mini app y formularios web
+
+La mini app es el **tercer paso opcional**. Publica el servidor web del daemon
+en la IPv6 de esta máquina con un nombre `sslip.io`/`nip.io` que el chat puede
+abrir. El agente arranca la asociación y entrega enlace + código al owner:
+
+```bash
+tgc setup-app --https --json
+# {"ok":true,"available":false,"url":"https://2803-...-b325.sslip.io:8787",
+#  "local_url":"https://[::1]:8787","code":"0427","https":true,"tls_auto":true,...}
+tgc setup-app --wait --timeout 600     # alternativa bloqueante
+tgc status --json                      # app.available debe pasar a true
+```
+
+Sin `--wait` el comando vuelve enseguida y el servidor sigue abierto en el
+daemon; el owner debe abrir la URL e ingresar el código de 4 dígitos, **o**
+registrarla en BotFather y abrirla desde Telegram. En este último caso la
+página envía el `initData` firmado a `POST /api/telegram-init`; tgc valida la
+firma con el token del bot, que la cuenta sea el owner y que `auth_date` sea
+reciente, y marca `available: true` sin código. BotFather no expone API ni
+aviso de registro: no intentes detectar el momento del alta; la inicialización
+sucede al primer abierto desde Telegram. El código de 4 dígitos vence en 10
+minutos, admite 5 intentos y es el respaldo para navegadores. Para usar la mini app en local:
+`tgc setup-app --host 127.0.0.1 --port 0 --dns-provider none`. Con
+`--https` se obtiene un certificado automático de Let's Encrypt (puerto 80;
+firewall debe permitir TCP 80 y el puerto web; en Windows evitá una regla
+*Block* para `python.exe`). Sin `--https`, `--tls-cert CERT --tls-key KEY` usa
+un certificado propio; HTTPS también es necesario para cámara, micrófono y
+geolocalización en vivo. El certificado se guarda en `~/.tgc/tls/` y el daemon
+lo renueva solo.
+
+Si reiniciás el daemon antes de que el owner la abra, el servidor web se vuelve
+a abrir aunque no esté disponible (`app.pending_initialization: true`) y la
+auto-inicialización desde Telegram sigue funcionando; el código en memoria se
+pierde y, si se necesita, se regenera con `tgc setup-app --https` (el
+certificado vigente se reutiliza). Las páginas de formulario ya desplegadas
+también incluyen ese script cuando la app no está asociada: abrir el botón
+`web_app` de un formulario desde Telegram también la inicializa.
+
+Una vez `app.available` es `true`, desplegá un formulario. **Preferí
+`--json-input`** (un archivo o JSON inline) para no gastar tokens:
+
+```bash
+tgc webform --json-input form.json --json
+tgc webform --title "Briefing" \
+  --field '{"id":"nombre","type":"text","label":"Nombre","required":true}' \
+  --field '{"id":"foto","type":"camera","label":"Foto","mode":"photo"}' \
+  --field '{"id":"temas","type":"multiselect","label":"Temas","options":["A","B"]}' \
+  --markdown '## Instrucciones' --image '$captures/panel.png' --json
+```
+
+Esquema mínimo de `form.json`:
+
+```json
+{
+  "name": "briefing",
+  "title": "Briefing del proyecto",
+  "description": "Markdown introductorio",
+  "uses": 1,
+  "content": [
+    {"type": "markdown", "text": "## Antes de empezar"},
+    {"type": "legend", "text": "Nota breve"},
+    {"type": "image", "src": "asset://logo.png"},
+    {"type": "audio", "src": "https://ejemplo.test/audio.mp3"}
+  ],
+  "fields": [
+    {"id": "nombre", "type": "text", "label": "Nombre", "required": true},
+    {"id": "edad", "type": "number", "label": "Edad", "min": 0, "max": 120},
+    {"id": "temas", "type": "multiselect", "label": "Temas", "options": ["A", "B"]},
+    {"id": "bio", "type": "textarea", "label": "Bio", "max_length": 2000},
+    {"id": "foto", "type": "image", "label": "Foto", "max_mb": 10}
+  ]
+}
+```
+
+Tipos de campo: `text`, `textarea`, `number`, `email`, `url`, `tel`,
+`password`, `select`, `radio`, `multiselect`, `checkbox`, `date`, `time`,
+`datetime-local`, `range`, `rating`, `color`, `file`, `image`, `audio`, `video`,
+`camera`, `motion`, `location` y `signature`. Alias: `files`, `images`,
+`photo`, `voice`, `movement`, `choice`, `multi`. `uses`/`max_uses` es el número de
+respuestas; `0` = ilimitadas. Cada campo admite `required`, `help`,
+`placeholder`, `default`, `options` (objetos `{label,value}` o strings),
+`max_length`, `pattern`, `min`, `max`, `step`, `multiple`, `max_files`,
+`max_mb`, `accept`. `content` admite `markdown`, `text`, `legend`, `heading`,
+`divider`, `image`, `audio` y `video`; `src` puede ser `asset://NOMBRE`
+(adjuntalo con `--asset PATH`), `http(s)://...` o `/form/<id>/...`.
+
+La respuesta JSON del despliegue incluye `form_id`, `url`,
+`responses_url` (con token privado), `json_url`, `manifest_url`, `state_url`,
+`uses_remaining`, `status`, `reused`, `reopened`, `message_ids`,
+`telegram_text` y `webapp_button`. Al crear, actualizar o reutilizar **se envía
+siempre el enlace al chat** con un botón de URL; si es HTTPS, también un botón
+`web_app` de mini app. `--cancel` no envía enlace.
+
+Reutilizar, reabrir, cancelar:
+
+```bash
+tgc webform --id briefing --json            # reutiliza; si estaba agotado/cancelado, reabre
+tgc webform --id briefing --uses 5 --json   # nuevo ciclo con 5 usos
+tgc webform --id briefing --cancel --json
+```
+
+Archivos y rutas:
+
+- `~/.tgc/form/<id>/json-form` (copia literal del JSON si usaste
+  `--json-input`), `manifest.json` (`version`, `id`, `name`), `state.json`
+  (`available`, `cancelled`, `status`, `uses_remaining`, `uses_used`),
+  `responses/` y `assets/`.
+- HTTP público: `/form/<id>`, `/form/<id>/json-form`, `/form/<id>/manifest.json`,
+  `/form/<id>/state.json`, `/form/<id>/assets/*`.
+- HTTP con token (`responses_url` lo trae): `/form/<id>/responses`,
+  `/form/<id>/responses/<rid>`, respuestas y archivos. Sin token: 403.
+- `POST /form/<id>/submit` acepta el JSON de la página y respuestas vía API; los
+  archivos van en base64 (`data:...`). `submission_id` es idempotente.
+
+Las respuestas se pueden leer de `~/.tgc/form/<id>/responses/` o por HTTP. El
+formulario reconecta: guarda borrador en `localStorage`, reintenta con el mismo
+`submission_id` y consulta `state.json` periódicamente. Un formulario agotado o
+cancelado muestra su estado cerrado; reabrilo con `tgc webform --id <id>`.
+
 ## 5. Servidor local (daemon) y recepción
 
 **Qué es.** El *servidor* es el proceso local que hace **polling de Telegram**,
@@ -532,6 +701,12 @@ tgc server shutdown --json      # {"ok":true,"stopped":true,"was_running":true,"
 - Si el servidor no está vinculado, exit **4**: el humano debe hacer `tgc login`.
 - El servidor escucha IPC solo en `127.0.0.1` con secreto; su estado vive en
   `<home>/runtime/daemon.json` y los datos en `state.json`.
+
+Si la mini app está asociada, este mismo daemon sirve el servidor web en `/` y
+`/form/<id>` (ver §4.11). `tgc status --json` reporta `app.available` y
+`app.server_running`; el servidor web se apaga y se vuelve a levantar junto con
+el daemon. Con HTTPS automático (`--https`) el daemon también renueva el
+certificado Let's Encrypt; el puerto 80 debe seguir permitido en el firewall.
 
 **Comandos del bot que el usuario puede escribir en Telegram** (no llegan al
 agente): `/start`, `/help`, `/status`, `/cancel`. Cualquier otra cosa (texto,
@@ -571,6 +746,15 @@ entrega al `ask`, no a la bandeja.
     `tgc server shutdown` al terminar; aísla con `TGC_HOME` y `TGC_API_BASE`.
 12. **Consulta la skill instalada** con `tgc skill` (o `tgc skill --print`) si
     necesitas la versión empaquetada de este documento.
+13. **Mini app opcional:** solo si `tgc status --json` muestra
+    `app.available: true` podés usar `tgc webform`. Si no, ofrecé
+    `tgc setup-app --https` (BotFather exige HTTPS) y pasale al owner el enlace
+    y el código de 4 dígitos; si lo registra en BotFather, que abra la Mini App
+    desde Telegram y se inicializa sola. Para datos estructurados, archivos,
+    imágenes, cámara o audio, preferí un
+    formulario web con `--json-input`; leé las respuestas desde
+    `~/.tgc/form/<id>/responses/` o con el `responses_url` (token privado: no lo
+    mandes al chat).
 
 ## 7. Seguridad
 
@@ -584,6 +768,12 @@ entrega al `ask`, no a la bandeja.
   `TGC_BOT_TOKEN` (no `--token`, que queda en el historial del shell).
 - El servidor escucha solo en `127.0.0.1` con secreto; los códigos de vinculación
   son de un solo uso, hasheados, con TTL e intentos limitados.
+- La mini app es opcional y solo se publica si ejecutás `tgc setup-app`. Su
+  código de 4 dígitos vence en 10 min y admite 5 intentos; las rutas
+  `/responses*` exigen un token privado que no se envía al chat. El puerto web
+  queda expuesto en la IPv6/IP indicada, así que controlá el firewall. Con
+  `--https` se acepta Let's Encrypt (HTTP-01) y el daemon renueva el
+  certificado; el puerto 80 debe estar accesible.
 - En una máquina compartida: `tgc logout --all --yes` al terminar (borra sesión y
   token). Revoca el bot con @BotFather si sospechas compromiso.
 - No envíes secretos por Telegram; el canal es el chat contigo, pero el teléfono
@@ -610,6 +800,13 @@ entrega al `ask`, no a la bandeja.
 | JSON inválido en stdout | se mezcló salida humana | usa `--json` y lee solo stdout; stderr es para humanos |
 | `config` no cambia nada | clave desconocida | `tgc config show --json` y usa claves punteadas existentes |
 | spec de menú/form inválido | JSON/YAML mal formado o `--start` inexistente | validar con `--inline` o revisar `nodes`/`questions` |
+| `webform` falla con «La mini app no está asociada» | falta el paso 3 o no se verificó | ejecutá `tgc setup-app`, mostrale enlace + código al owner y luego `tgc status --json` |
+| BotFather rechaza la URL o el botón `web_app` no aparece | la mini app está en HTTP | reiniciá con `tgc setup-app --https` (Let's Encrypt; puerto 80 y firewall) |
+| `app.available:false` y `app.pending_initialization:true` | La URL está configurada pero aún no se abrió desde Telegram ni se ingresó el código | pedile al owner que abra la Mini App desde Telegram tras registrarla en BotFather, o ejecutá `tgc setup-app --https` para un código nuevo y que lo ingrese en el navegador |
+| `--https` falla con «Timeout during connect (likely firewall problem)» | Let's Encrypt no alcanza el puerto 80 | permití TCP 80 en firewall/router; en Windows deshabilitá una regla *Block* de Python y creá reglas de entrada para 80 y el puerto web |
+| `setup-app` no encuentra IPv6 | la interfaz no tiene IPv6 global | revisar la red del proveedor, o usar `--host` (para pruebas locales: `--host 127.0.0.1`) |
+| cámara/micrófono/ubicación no funcionan en el formulario | el enlace es HTTP (contexto no seguro) | servir con `--https` (Let's Encrypt) o `--tls-cert`/`--tls-key`, o abrir desde `localhost`; mientras tanto usar los campos de archivo/manuales |
+| `webform` creó el formulario pero falló el envío al chat | Telegram/Bot API no respondió | reintentar `tgc webform --id <id>`; las respuestas previas y el estado se conservan |
 
 Para descubrir la superficie completa de forma machine-readable:
 
@@ -619,7 +816,8 @@ tgc capabilities --json
 
 Devuelve el catálogo completo de comandos (`set` con `token`/`api-base`,
 `probe` con `token`/`session`, `screenshot`, `server` con
-`status/restart/shutdown`, `inbox` con `list/get/wait`, `skill`, `login` y
-`logout`), argumentos, ejemplos, esquemas de salida y exit codes. Si algo no
+`status/restart/shutdown`, `inbox` con `list/get/wait`, `setup-app`, `webform`,
+`skill`, `login` y `logout`), argumentos, ejemplos, esquemas de salida y exit
+codes. Si algo no
 coincide con esta skill, **manda `tgc capabilities --json`** (es la fuente real
 del parser).

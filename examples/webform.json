@@ -1,0 +1,93 @@
+{
+  "name": "briefing-web",
+  "title": "Briefing del proyecto",
+  "description": "Contanos lo esencial para arrancar. Podés adjuntar capturas y una nota de voz.",
+  "uses": 1,
+  "content": [
+    {
+      "type": "markdown",
+      "text": "## Antes de empezar\n\nLos campos sin la etiqueta **(opcional)** son obligatorios."
+    },
+    {
+      "type": "legend",
+      "text": "Las respuestas quedan guardadas en esta máquina; el agente las lee con tgc."
+    }
+  ],
+  "fields": [
+    {
+      "id": "nombre",
+      "type": "text",
+      "label": "Nombre del proyecto",
+      "required": true,
+      "placeholder": "mi-proyecto"
+    },
+    {
+      "id": "objetivo",
+      "type": "textarea",
+      "label": "Objetivo",
+      "required": true,
+      "rows": 5,
+      "max_length": 2000
+    },
+    {
+      "id": "presupuesto",
+      "type": "number",
+      "label": "Presupuesto (USD)",
+      "min": 0,
+      "step": 100
+    },
+    {
+      "id": "prioridad",
+      "type": "select",
+      "label": "Prioridad",
+      "required": true,
+      "options": [
+        { "label": "Alta", "value": "alta" },
+        { "label": "Media", "value": "media" },
+        { "label": "Baja", "value": "baja" }
+      ]
+    },
+    {
+      "id": "stack",
+      "type": "multiselect",
+      "label": "Stack",
+      "options": ["Python", "Node", "Go", "Otro"]
+    },
+    {
+      "id": "captura",
+      "type": "image",
+      "label": "Captura de pantalla",
+      "required": false,
+      "max_mb": 10
+    },
+    {
+      "id": "voz",
+      "type": "audio",
+      "label": "Nota de voz",
+      "required": false,
+      "mode": "both",
+      "max_seconds": 120
+    },
+    {
+      "id": "camara",
+      "type": "camera",
+      "label": "Foto del pizarrón",
+      "required": false,
+      "mode": "photo"
+    },
+    {
+      "id": "firma",
+      "type": "signature",
+      "label": "Firma de conformidad",
+      "required": false
+    },
+    {
+      "id": "acepto",
+      "type": "checkbox",
+      "label": "Acepto que el agente use esta información para el proyecto",
+      "required": true
+    }
+  ],
+  "theme": { "mode": "auto" },
+  "reconnect": { "autosave": true, "poll_ms": 6000 }
+}

@@ -47,7 +47,8 @@ class Paths:
     # settings_file, state_file, key_file (clave AES), history_file, inbox_dir,
     # logs_dir, runtime_dir, pairing_dir, lock_file, daemon_info_file, log_file,
     # legacy_link_file (root/link.json), backups_dir (root/backups),
-    # captures_dir (root/captures)
+    # captures_dir (root/captures), miniapp_file (root/miniapp.json),
+    # forms_dir (root/form), tls_dir (root/tls)
     def ensure(self) -> None: ...              # crea dirs (0700 POSIX) idempotente
     def resolve(self, *parts: str) -> Path: ...
 
@@ -114,6 +115,9 @@ Resto del estado bajo `Paths.root`:
 | `captures/<archivo>` | capturas de `tgc screenshot` (png/bmp/jpg) |
 | `logs/daemon.log` | log rotativo del daemon |
 | `backups/<ts>/` | `key.token`+`secrets.json` copiados por `--force`/`logout` |
+| `miniapp.json` | asociación de la mini app: `available`, host/IPv6, puerto, URL, TLS, `verified_at` |
+| `tls/<host>/` | certificado/clave HTTPS automáticos (`fullchain.pem`, `privkey.pem`, `meta.json`) y `tls/acme-account.key`; 0600 |
+| `form/<id>/` | formularios web: `json-form`, `manifest.json`, `state.json`, `access.json`, `assets/`, `responses/` |
 | `link.json` | **legacy**: se migra y se renombra `link.json.migrated` |
 
 ## 2. `telegram_cli/crypto.py` (owner: core)
@@ -279,6 +283,9 @@ def run_daemon(paths: Paths) -> int  # entrada usada por cli `tgc server` / `__d
 | `history` | `{limit?}` | `{items: [HistoryRecord]}` |
 | `set_commands` | `{commands: [{command, description}]}` | `{ok: true}` |
 | `shutdown` | — | `{ok: true}` (el daemon termina) |
+| `app_setup` | `{host?, port?, dns_provider?, public_host?, tls_cert?, tls_key?, auto_tls?, acme_email?, scheme?, force?}` | `{ok, available, verified, already_available, url, local_url, host, port, scheme, https, tls_auto, cert_expires_at, code?, expires_at?, warnings?, app}`; levanta el servidor web y, si falta verificar, devuelve el código de 4 dígitos |
+| `app_wait` | `{timeout?}` | `{ok, verified, available, timed_out, expired?, url, app?}`; bloquea hasta que el owner verifique |
+| `webform` | `{action?, id?, spec?, spec_path?, json_text?, name?, title?, description?, uses?, media_files?, asset_files?, cancel?}` | `{ok, form_id, url, json_url, manifest_url, state_url, responses_url, manifest, state, ...}`; crea/actualiza/reutiliza/reapertura o cancela |
 
 Reglas del daemon:
 - Poll `getUpdates` con offset persistido, `allowed_updates=["message","callback_query"]`,
@@ -287,12 +294,28 @@ Reglas del daemon:
   rechazados salvo `security.allow_groups`. Cada update se filtra y audita.
 - `ask` nativo (v1.2, **cadenas**): recorre `questions` en orden. Para cada una
   envía un mensaje con inline keyboard `tgc:<rid>:<idx>` (opciones 0..N-1) y los
-  controles `ASK_INDEX_TEXT=-2` ("✍️ Otra respuesta") y `ASK_INDEX_CANCEL=-1`
-  ("✖ Cancelar"); en `multi`, `ASK_INDEX_DONE=-3` ("✅ Listo"). Al responder una
-  pregunta se **edita** su mensaje (quitando teclado) y se envía la siguiente.
+  controles `ASK_INDEX_TEXT=-2` ("✍️ Otra respuesta"), `ASK_INDEX_MULTI=-4`
+  ("➕ Responder con varias respuestas") y `ASK_INDEX_CANCEL=-1` ("✖ Cancelar");
+  en `multi`, `ASK_INDEX_DONE=-3` ("✅ Listo"). Al responder una pregunta se
+  **edita** su mensaje (quitando teclado) y se envía la siguiente.
   `allow_free_text` es **True por defecto**: mientras una pregunta está pendiente,
   un mensaje de texto del owner (sin `/`) es su respuesta libre; con varias
-  peticiones abiertas, el *reply* al mensaje de la pregunta desambigua.
+  peticiones abiertas, el *reply* al mensaje de la pregunta desambigua. Si hay
+  una única pregunta abierta, citar **cualquier** otro mensaje del chat también
+  vale como respuesta; un caption cuenta como texto. Los adjuntos sin caption no
+  responden un `ask` (van a la bandeja).
+  **Respuestas múltiples:** `ASK_INDEX_MULTI=-4` pasa la pregunta al modo
+  *respuestas múltiples* (estado visible en el mismo mensaje). El teclado muestra
+  las opciones como seleccionables, `ASK_INDEX_ACCEPT=-5` ("✅ Aceptar y enviar")
+  y `ASK_INDEX_BACK=-6` ("↩️ Volver a modo selección o respuesta única"); el
+  texto libre se acumula aunque la pregunta no lo tuviera habilitado. Cada
+  mensaje/opción se refleja editando el mensaje original (no se mandan mensajes
+  nuevos). Al aceptar se responde con `values[]` en el orden recibido y
+  `value`/`label`/`text` según corresponda. Al volver con al menos una respuesta
+  se pasa a un estado de confirmación con `ASK_INDEX_DISCARD=-7` ("🗑️ Descartar
+  y volver") y `ASK_INDEX_STAY=-8` ("↩️ Seguir respondiendo") y se avisa por
+  `answerCallbackQuery` con `show_alert=true`; al confirmar se limpian las
+  respuestas. Sin respuestas, volver restaura el modo normal directamente.
   `cancelar`/`cancel`/`/cancel` abortan la cadena. El timeout es por pregunta
   (`AskQuestion.timeout` > `timeout` global > `settings.defaults["ask_timeout"]`);
   `total_timeout` acota la cadena completa. `ask_start` guarda el resultado final
@@ -316,6 +339,16 @@ Reglas del daemon:
   `inbox_get` y `message_wait` marcan leído; `message_wait` bloquea en una
   `Condition` sobre `state_lock` y devuelve el mensaje más antiguo sin leer.
 - `/start`, `/help`, `/status`, `/cancel` se responden con texto fijo (locale).
+- **Mini app (v1.2)**: si `miniapp.json` tiene `available: true`, el daemon
+  arranca el servidor web al iniciar y lo detiene al cerrar. La op `status`
+  añade `app` (mismo objeto que `tgc status`). `app_setup` puede reiniciar el
+  servidor con una verificación pendiente; `app_wait` espera. `webform` exige
+  `available: true` y delega en `webform.deploy_form`; el mensaje al chat lo
+  envía la CLI con `send` (no el servidor web).
+- Si `miniapp.json` pide HTTPS automático (`scheme=https`, `tls_auto=true`), el
+  daemon obtiene/renueva el certificado ACME con `acme.ensure_certificate` antes
+  de arrancar el servidor y guarda `tls_cert`, `tls_key` y `cert_expires_at`.
+  Un hilo `tgc-app-renew` revisa cada 12 h y renueva con <=20 días de margen.
 - SIGINT/SIGTERM → cancelar asks, cerrar socket, borrar `runtime/daemon.json`.
 - Exit codes de `run_daemon`: 0 limpio, `EXIT_NOT_LINKED` si no hay link,
   `EXIT_DAEMON` si ya hay otro daemon/409.
@@ -550,6 +583,27 @@ Superficie `tgc` (argparse). Reglas:
   idempotente 0; `link` ya vinculado sin `--force` → 9; `--no-daemon` en una
   operación que lo necesita → 5.
 - Ningún comando imprime el token; `doctor` lo muestra redactado.
+- **Mini app (v1.2)**: `tgc setup-app` es un tercer paso opcional; publica IPv6
+  con DNS wildcard (`sslip.io`/`nip.io`, `auto` por defecto), levanta el
+  servidor web y devuelve `code` de 4 dígitos. Sin `--wait` termina enseguida
+  (el servidor sigue en el daemon); `tgc status --json` expone `app.available`,
+  `app.server_running`, `app.url` y `app.forms_count`.
+- `tgc setup-app --https` obtiene/renueva un certificado Let's Encrypt por ACME
+  HTTP-01 (puerto 80) y expone una URL `https://`; `--acme-email` es opcional.
+  Con `--https` + `--tls-cert/--tls-key` se usa el certificado manual. La URL
+  HTTPS habilita el botón `web_app` de Telegram (BotFather exige HTTPS). El
+  certificado automático y su cuenta se guardan en `<home>/tls/`.
+- `tgc webform` crea/actualiza/reutiliza un formulario y **siempre** envía al
+  chat (salvo `--cancel`) el enlace `/form/<id>` + botón URL, y botón `web_app`
+  si el enlace es HTTPS. Con `--id` reabre un formulario cancelado/agotado y
+  conserva respuestas. `--json-input` copia el JSON tal cual (salvo overrides);
+  `--field/--markdown/--image/--audio/--asset` construyen sin JSON.
+- El servidor web de la mini app solo se abre si `setup-app` configuró
+  `miniapp.json`; puede estar pendiente de inicialización. Sus rutas son `/`,
+  `/verify`, `POST /api/telegram-init`, `/form/<id>`,
+  `/form/<id>/{json-form,manifest.json,state.json,assets/*,submit}` y
+  `/form/<id>/responses/*` (estas últimas con token privado). `webform` exige
+  `config.available`.
 - `tgc capabilities --json` devuelve el catálogo de comandos (fuente de verdad
   para el SKILL.md).
 - `tgc skill [--print|--install DIR]` imprime/instala `skill/SKILL.md`.
@@ -565,6 +619,10 @@ tgc login [--method code|qr|lan] [--force] [--timeout S] [--no-qr]
          [--token T] [--api-base URL] [--json]
 tgc login lan --serve [--yes] [--code X] | tgc login lan --join [--code X] [--peer IP:PORT]
 tgc logout [--all] [--yes] [--json]     # --all borra también key.token
+tgc setup-app [--host IP] [--port N] [--dns-provider auto|sslip.io|nip.io|none]
+              [--public-host HOST] [--https [--acme-email EMAIL]]
+              [--tls-cert CERT --tls-key KEY] [--scheme http|https]
+              [--force] [--wait] [--timeout S] [--json]
 
 # --- compatibilidad con v1.0 (atajo: set token + login en un paso) ---
 tgc link [--method token|qr|lan|code] [--token T] [--api-base URL] [--force]
@@ -577,13 +635,13 @@ tgc probe token [--json]     tgc probe session [--no-send] [--json]
 tgc serve [--foreground]     tgc stop [--json]     tgc logs [--follow] [--lines N]
 tgc server [--foreground] [--json]     # v1.4: arranca/estado (alias serve)
 tgc server status|restart|shutdown [--json]   # restart conserva state.json
-tgc send TEXT [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
+tgc send [TEXT] [--text-file P] [--file P ...] [--photo P] [--video P] [--audio P] [--document P]
              [--caption C] [--format html|markdown|plain] [--silent] [--reply-to ID]
              [--json]
 tgc screenshot [--display primary|all|N] [--offset x,y] [--size x,y]
               [--output nombre.png|bmp|jpg] [--json]
 tgc display list [--json]             # cuenta/rects de monitores; `tgc display` = list
-tgc ask [TEXTO] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
+tgc ask [TEXTO|--text-file P] [--option VAL[,ETIQUETA]]... [--options "a,b,c"]
         [--next TEXTO [--option ...] [--options ...] [--free-text|--no-free-text]
          [--multi] [--timeout S] [--header T]]...
         [--free-text|--no-free-text] [--multi] [--no-cancel]
@@ -592,6 +650,11 @@ tgc wait RID [--timeout S] [--json]
 tgc cancel RID [--json]      tgc pending [--json]
 tgc menu [--file SPEC|--inline JSON] [--start NODE] [--timeout S] [--json]
 tgc form [--file SPEC|--inline JSON] [--timeout S] [--json]
+tgc webform [--id ID] [--json-input JSON|ARCHIVO|-] [--name N] [--title T]
+            [--description MD|--description-file P] [--uses N]
+            [--field JSON|id:type:label]... [--text T]... [--markdown T]...
+            [--legend T]... [--image P]... [--audio P]... [--asset P]...
+            [--cancel] [--json]
 tgc notify done|error|info|progress TEXT [--title T] [--details K=V ...]
            [--duration S] [--file P] [--json]
 tgc inbox list [--limit N] [--type all|messages|files] [--unread] [--json]
@@ -613,6 +676,21 @@ Semántica v1.2 (`ask` encadenado):
   de con los botones) y cada pregunta incluye "✍️ Otra respuesta" y "✖ Cancelar"
   (`--no-cancel` los quita explícitamente). `cancelar`/`cancel`/`/cancel`
   también cancelan la cadena. `--no-free-text` restringe a las opciones.
+- **Responder con varias respuestas**: cada pregunta ofrece
+  "➕ Responder con varias respuestas". La pregunta pasa a estado *respuestas
+  múltiples*; el teclado muestra las opciones como seleccionables, "✅ Aceptar y
+  enviar" y "↩️ Volver a modo selección o respuesta única". Los textos/opciones
+  se acumulan editando el mismo mensaje (sin mensajes nuevos); al aceptar se
+  envían todas en `values[]` (orden de llegada). Volver con respuestas pide
+  confirmación ("🗑️ Descartar y volver" / "↩️ Seguir respondiendo") y avisa por
+  callback; sin respuestas vuelve directo.
+- **Respuestas citando mensajes**: con una sola pregunta abierta, citar
+  cualquier mensaje del chat vale como respuesta; también cuenta el caption.
+  Con varias preguntas abiertas, citar el mensaje de la pregunta desambigua.
+- **Multilínea**: `tgc ask --text-file P` lee la primera pregunta de un archivo
+  UTF-8; `tgc send --text-file P` lee el texto del mensaje. Útil en Windows
+  cuando `tgc` se invoca mediante un wrapper `.cmd`/`.bat` (corta argumentos con
+  saltos de línea).
 - Cada pregunta se envía en su propio mensaje; al responderse se **edita** ese
   mensaje (quitando el teclado) y se envía la siguiente. `--multi` acumula
   opciones y cierra con "✅ Listo". El timeout es **por pregunta** (`--timeout`,
@@ -705,3 +783,207 @@ entrada** (`getpass`).
 | tests | `tests/**`, `scripts/**`, `docs/TEST_REPORT.md` |
 
 Nadie escribe fuera de su lista. `README.md` lo escribe el Lead al final.
+
+## 15. Mini app y formularios web (v1.2)
+
+### `telegram_cli/miniapp.py`
+
+```python
+class MiniAppError(errors.TgcError): ...
+class TelegramInitError(Exception):
+    http_status: int; code: str
+
+@dataclass
+class MiniAppConfig:
+    version: int = 1
+    available: bool = False
+    host: str = ""            # IP publicada
+    bind_host: str = ""       # "::" para IPv6 global, o la IP de loopback
+    local_host: str = ""
+    port: int = 8787
+    scheme: str = "http"      # http | https
+    dns_provider: str = "sslip.io"
+    public_host: str = ""
+    public_url: str = ""
+    local_url: str = ""
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    tls_auto: bool = False          # Let's Encrypt gestionado por tgc
+    cert_expires_at: float | None = None
+    verified_at: float | None = None
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+
+def detect_global_ipv6() -> str | None
+def build_public_host(ip: str, provider: str = "sslip.io") -> str
+def build_url(scheme: str, host: str, port: int) -> str
+def load_config(paths: config.Paths) -> MiniAppConfig
+def save_config(paths: config.Paths, cfg: MiniAppConfig) -> None
+def prepare_setup(params, *, existing: MiniAppConfig | None = None) -> tuple[MiniAppConfig, list[str]]
+def summarize(paths, *, server_running=False, pending=False,
+              pending_expires_at=None, last_error=None, forms_count=None) -> dict
+def validate_telegram_init_data(init_data, *, bot_token, owner_user_id,
+                                max_age=3600.0, now_ts=None) -> dict
+
+class MiniAppServer:
+    def __init__(self, paths, cfg, *, settings=None, verification=False,
+                 verification_ttl=600.0, max_attempts=5,
+                 bot_token_provider=None, owner_user_id=None): ...
+    def start(self) -> None
+    def stop(self) -> None
+    def verify_code(self, code) -> dict      # {ok, status, http_status, attempts_left, ...}
+    def verify_telegram_init(self, init_data) -> dict  # via="telegram"
+    def verification_info(self) -> dict      # {available, pending, expired, expires_at, ...}
+    def wait_verified(self, timeout=600.0) -> bool
+    @property verification_code: str | None
+    @property started: bool
+    @property port: int
+```
+
+- `prepare_setup` elige host/IPv6, DNS (`auto` prueba `sslip.io` y `nip.io`),
+  valida TLS y devuelve URLs. No hace I/O de red salvo la comprobación DNS con
+  timeout corto; nunca persiste el código, solo se guarda su hash en memoria.
+  Al verificar, `verify_code` escribe `available: true` en `miniapp.json`.
+- `MiniAppServer` usa `ThreadingHTTPServer` IPv4/IPv6 (TLS opcional con
+  `ssl.SSLContext`). Sirve `/`, `/verify` (y `/api/verify` JSON), `/healthz`,
+  `POST /api/telegram-init` (`{init_data}` JSON o `application/x-www-form-urlencoded`),
+  `/form/<id>` y sus subrutas; los POST de respuestas se delegan a
+  `webform.submit_response`. Las rutas `/responses*` exigen
+  `X-TGC-Token`, `Authorization: Bearer` o `?token=`.
+- Setup y verificación externos: código de 4 dígitos, TTL 600 s, máx. 5
+  intentos. El HTML de `/` muestra el formulario mientras está pendiente y el
+  estado asociado una vez disponible; en páginas no disponibles incluye
+  `INIT_JS`, que toma `tgWebAppData` del hash/query de Telegram y lo envía a
+  `/api/telegram-init`. La verificación por `initData` usa
+  `validate_telegram_init_data`: firma HMAC-SHA-256 oficial
+  (`key="WebAppData"`, `msg=bot_token`), campos ordenados excepto `hash`,
+  `user.id == owner`, `is_bot` falso y `auth_date` dentro de 3600 s (tolera
+  300 s de reloj adelantado). Firma inválida → 401, otra cuenta → 403, sin
+  token/owner → 503, éxito → `available=true`, limpia `_verification`, guarda
+  `miniapp.json` y devuelve `via="telegram"`. No registra `initData` ni el
+  token.
+- `summarize` añade `pending_initialization` (configurada, no disponible y sin
+  código pendiente). El daemon inyecta a cada `MiniAppServer`
+  `bot_token_provider` (descifra el token en memoria) y `owner_user_id`
+  (`link.owner.user_id`).
+- Al arrancar, el daemon abre el servidor web si `miniapp.json` está
+  configurado aunque `available` sea falso, para permitir la inicialización
+  desde Telegram tras un reinicio; el código de 4 dígitos solo vive en memoria.
+- `render_form_page`/`render_closed_page` aceptan `auto_init=False`; el handler
+  pasa `auto_init=not config.available` para que un botón `web_app` de un
+  formulario ya desplegado también auto-inicialice la app (incluye `INIT_JS` y
+  el nodo `telegram-init-status`).
+
+### `telegram_cli/acme.py`
+
+```python
+class AcmeError(errors.TgcError): ...
+
+ACME_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory"
+
+def has_acme() -> bool                         # cryptography disponible
+def certificate_info(cert_path) -> dict | None # not_after, days_left, hosts, issuer...
+def ensure_certificate(paths, host, *, email=None, directory=None,
+                       renew_days=30.0, force=False,
+                       timeout=120.0) -> dict
+```
+
+- `ensure_certificate` reutiliza `tls/<host>/{fullchain.pem,privkey.pem}` si el
+  certificado es válido, corresponde al host y le quedan más de `renew_days`
+  días. Si no, emite uno nuevo con ACME v2 HTTP-01:
+  levanta un servidor temporal en el puerto 80 (`TGC_ACME_CHALLENGE_PORT` solo
+  para pruebas locales), registra/usa una cuenta con clave ECDSA P-256 en
+  `tls/acme-account.key`, crea la orden, responde el desafío y descarga la
+  cadena PEM. La URL del directorio se puede sobrescribir con
+  `TGC_ACME_DIRECTORY` (staging/pruebas); por defecto es producción.
+- Resultado: `{host, cert, key, host_dir, not_after, days_left, issuer, reused,
+  warnings, directory, account_url}`. Si había un certificado vigente y la
+  renovación falla, devuelve el vigente con `warnings`; si no hay ninguno
+  utilizable, lanza `AcmeError`.
+- Requiere `cryptography` (dependencia opcional del extra `crypto`); sin ella
+  falla con una pista para usar `--tls-cert`/`--tls-key`. El puerto 80 debe
+  estar libre y accesible desde internet. `--https` implica aceptar los términos
+  de Let's Encrypt.
+- `detect_global_ipv6()` (en `miniapp.py`) prefiere direcciones globales
+  **estables** a las temporales de privacidad (consulta el SO con
+  `Get-NetIPAddress`, `ip` o `ifconfig`; si falla, conserva el orden del
+  socket).
+
+### `telegram_cli/webform.py`
+
+```python
+class WebformError(errors.TgcError): ...
+class WebformValidationError(errors.TgcError):  # .errors: dict[str, str]
+
+@dataclass
+class FormDefinition:
+    id: str; name: str; title: str; description: str
+    fields: list[dict]; content: list[dict]; max_uses: int
+    submit_label: str; success_message: str; closed_message: str
+    theme: dict; reconnect: dict; lang: str
+    def public_dict(self) -> dict
+    def as_spec(self) -> dict
+
+def normalize_spec(spec, *, form_id: str | None = None) -> FormDefinition
+def normalize_form(spec, *, form_id: str | None = None) -> FormDefinition
+def validate_form_id(value) -> str
+def deploy_form(paths, params, *, public_url: str, local_url: str = "") -> dict
+def cancel_form(paths, form_id, *, public_url: str, local_url: str = "") -> dict
+def reopen_form(paths, form_id, *, public_url: str, local_url: str = "", uses: int | None = None) -> dict
+def submit_response(paths, form_id, payload, *, max_upload_mb: int = 50) -> dict
+def list_responses(paths, form_id) -> dict
+def get_response(paths, form_id, response_id) -> dict
+def load_form_definition(paths, form_id) -> FormDefinition
+def load_manifest(paths, form_id) -> dict
+def load_state(paths, form_id) -> dict
+def get_access_token(paths, form_id) -> str
+def telegram_form_message(info, *, description_limit=500) -> str
+def telegram_form_markup(info) -> dict
+def render_form_page(paths, form_id, *, base_url: str) -> str
+def render_home_page(*, available, url, pending, expires_at, verified, ...) -> str
+```
+
+- Layout: `<home>/form/<id>/{json-form,manifest.json,state.json,access.json,
+  assets/,responses/}`. Todas las escrituras pasan por `deploy_form` y
+  `submit_response` bajo un lock de proceso y usan escrituras atómicas.
+- `state.json`: `{version,id,status: available|cancelled|completed,
+  available,cancelled,max_uses,uses_remaining,uses_used,total_responses,
+  created_at,updated_at,reopened_at,reopen_count}`. `max_uses == 0` implica
+  usos ilimitados (`uses_remaining: null`).
+- `json-form` conserva el texto original cuando la fuente es `spec_path`/
+  `json_text` y no hay overrides; si no, se guarda la definición canónica.
+  Los assets `asset://NOMBRE` se resuelven a `/form/<id>/assets/NOMBRE`.
+- Tipos de campo canónicos: `text`, `textarea`, `number`, `email`, `url`, `tel`,
+  `password`, `select`, `radio`, `multiselect`, `checkbox`, `date`, `time`,
+  `datetime-local`, `range`, `rating`, `color`, `file`, `image`, `audio`,
+  `video`, `camera`, `motion`, `location`, `signature`. `fields` y `questions`
+  son alias; también se acepta una lista raíz de campos.
+- `submit_response` valida obligatoriedad, opciones, rangos, longitudes,
+  `pattern`, cantidades y tamaños (`security.max_upload_mb` como techo). Los
+  archivos se guardan en `responses/<submission_id>/files/<campo>/NN-nombre`.
+  `submission_id` es idempotente: un reintento devuelve la misma respuesta sin
+  consumir otro uso, incluso si el formulario ya quedó `completed`.
+- Reabrir (`deploy_form` con `reuse` o `--id`) reinicia el ciclo
+  (`uses_used`/`uses_remaining`) y preserva `responses/`. Actualizar la
+  definición también reinicia el ciclo.
+
+### Rutas HTTP (servidas por `MiniAppServer`)
+
+| Ruta | Auth | Respuesta |
+|---|---|---|
+| `GET /` | — | Página de verificación o estado asociado |
+| `POST /verify` / `POST /api/verify` | código | Asocia la mini app |
+| `GET /healthz` | — | `{ok, version, available, pending, expires_at}` |
+| `GET /form/<id>` | — | HTML del formulario o estado cerrado |
+| `GET /form/<id>/json-form` | — | copia del JSON |
+| `GET /form/<id>/manifest.json` | — | `manifest.json` |
+| `GET /form/<id>/state.json` | — | `state.json` |
+| `GET /form/<id>/assets/<archivo>` | — | asset del formulario |
+| `POST /form/<id>/submit` | — | valida, guarda y devuelve 201/409/422 |
+| `GET /form/<id>/responses[?token]` | token | listado de respuestas |
+| `GET /form/<id>/responses/<rid>[?token]` | token | respuesta completa |
+| `GET /form/<id>/responses/<rid>/files/...` | token | archivo subido |
+
+`responses_url` en el JSON de `webform` incluye el token. El HTML de formulario
+envía por `fetch` JSON; los archivos van en base64 con prefijo `data:`.

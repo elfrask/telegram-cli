@@ -130,6 +130,36 @@ def test_send_long_text_is_split(linked_ctx: TgcContext, shared_fake) -> None:
     assert joined.replace("\n", "") == text.replace("\n", "")
 
 
+def test_send_text_file_multiline(linked_ctx: TgcContext, shared_fake, tmp_path: Path) -> None:
+    mark = _marker("TEXTFILE")
+    path = tmp_path / "mensaje.md"
+    path.write_text(
+        f"{mark} línea 1\n\n**línea 2** con *énfasis*\n",
+        encoding="utf-8",
+    )
+    since = baseline(shared_fake)
+    result = linked_ctx.run(
+        "send", "--text-file", str(path), "--format", "markdown", "--json"
+    )
+    assert result.code == 0, result.stderr
+    sent = wait_message(shared_fake, mark, since=since)
+    assert "línea 1" in sent["text"]
+    assert "<b>línea 2</b>" in sent["text"]
+    assert "<i>énfasis</i>" in sent["text"]
+
+
+def test_send_text_file_conflicts_with_text(
+    linked_ctx: TgcContext, tmp_path: Path
+) -> None:
+    path = tmp_path / "mensaje.txt"
+    path.write_text("desde archivo", encoding="utf-8")
+    result = linked_ctx.run(
+        "send", "desde argumento", "--text-file", str(path), "--json"
+    )
+    assert result.code == 2, f"{result.code}\n{result.stdout}\n{result.stderr}"
+    assert result.json()["ok"] is False
+
+
 # ---------------------------------------------------------------------------
 # Errores de uso / estado
 # ---------------------------------------------------------------------------

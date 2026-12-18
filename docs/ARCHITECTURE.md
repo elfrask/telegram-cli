@@ -131,6 +131,61 @@ una `Condition` sobre `state_lock` (tope 1 h) y devuelve el mensaje más antiguo
 sin leer. Así la recepción **no depende de ningún proceso del agente**: si el
 agente no está, los mensajes esperan en la cola persistida.
 
+### Mini app y formularios web (v1.2)
+
+`tgc setup-app` es un tercer paso **opcional** de la autenticación. El daemon
+detecta la IPv6 global **estable** de la máquina (descarta las temporales de
+privacidad), construye un nombre wildcard
+(`2001-db8-...-1.sslip.io` o `nip.io`) y levanta dentro del mismo proceso un
+servidor HTTP(S) (`telegram_cli/miniapp.py`). El servidor sirve la página `/`
+con un código de 4 dígitos (TTL 10 min, 5 intentos) y, al verificarlo, escribe
+`available: true` en `~/.tgc/miniapp.json`. En los arranques posteriores del
+daemon, la mini app se levanta sola si estaba disponible.
+
+```
+owner ──HTTP(S)──► MiniAppServer (daemon) ──► /form/<id>
+                        │                         │
+                   / (código)                webform.deploy_form/submit_response
+                        │                         │
+                ~/.tgc/miniapp.json        ~/.tgc/form/<id>/...
+```
+
+Los formularios se crean con `tgc webform` (flags o `--json-input`) y se
+guardan bajo `~/.tgc/form/<id>/` (`json-form`, `manifest.json`, `state.json`,
+`access.json`, `assets/`, `responses/`). El servidor sirve la página HTML, el
+JSON, el estado y los assets; `/responses/*` exige un token privado por
+formulario. Las respuestas se validan en el servidor, se guardan con
+`submission_id` idempotente y descuentan usos de forma atómica. El navegador
+mantiene un borrador local, reintenta el envío con el mismo id y consulta
+`state.json` para detectar cierre/cancelación. El daemon aloja el servidor, pero
+el mensaje con el enlace al chat lo envía la CLI mediante `Op.SEND`, después de
+crear el formulario.
+
+El puerto web se publica en la IPv6; el firewall/router debe permitirlo. HTTPS
+es opcional con certificado manual (`--tls-cert`/`--tls-key`) y automático con
+`--https`: `telegram_cli/acme.py` implementa ACME v2 HTTP-01 contra Let's
+Encrypt, levanta un servidor temporal en el puerto 80, valida el hostname y
+guarda la cadena y la clave en `~/.tgc/tls/<host>/`. El daemon renueva al
+arrancar y desde un hilo `tgc-app-renew` cada 12 h cuando quedan <=20 días. HTTPS
+es lo que acepta BotFather para una Mini App (botón `web_app`) y habilita
+captura en vivo de cámara/micrófono y geolocalización; con HTTP esos campos usan
+archivo/manual. En Windows, una regla *Block* explícita para `python.exe` impide
+el puerto 80 (ACME) y el web aunque existan reglas *Allow*.
+
+BotFather no expone a tgc ninguna API ni aviso cuando se registra la Mini App.
+La inicialización posterior ocurre al abrir la URL desde Telegram: el cliente
+agrega al hash `tgWebAppData` con `initData` firmado por Telegram. La página
+(`INIT_JS`) lo envía a `POST /api/telegram-init`; el servidor valida el
+HMAC-SHA-256 oficial con el token del bot, exige que `user.id` sea el owner y
+`auth_date` reciente, y marca `available: true` sin usar el código de 4 dígitos.
+El daemon inyecta el token (descifrado en memoria) y el owner en cada
+`MiniAppServer`. Las páginas de formulario ya desplegadas incluyen el mismo
+script cuando la app no está asociada, así que abrir su botón `web_app` también
+la inicializa. Al reiniciar, el servidor web se abre si `miniapp.json` está
+configurado aunque no esté disponible, para que esa auto-inicialización siga
+funcionando; el código de 4 dígitos es solo en memoria y se usa como respaldo
+desde un navegador normal.
+
 ## 4. Protocolo IPC
 - NDJSON UTF-8, una línea = un mensaje, máximo 1 MiB.
 - Primera línea del cliente: `{"auth":"<secreto>"}`. 3 fallos → cierre.
@@ -166,7 +221,9 @@ sin_token ──set token──► token_guardado ──login──► logueado
                               └──login --force──► backup/ ──► logueado de nuevo
 ```
 
-`set token` solo escribe `key.token`; `login` solo escribe `secrets.json`. El
+`set token` solo escribe `key.token`; `login` solo escribe `secrets.json`.
+`setup-app` es un paso posterior **opcional**: no cambia las credenciales de
+Telegram, solo agrega `~/.tgc/miniapp.json` tras verificar el código. El
 login usa el mismo pairing one-time que la v1.0 (código hasheado, TTL, intentos,
 solo chat privado) y fija `session.owner` = cuenta destino. `link` ejecuta ambos
 pasos (compatibilidad).
@@ -185,6 +242,10 @@ pasos (compatibilidad).
 | Archivos | límite de subida (`max_upload_mb`, 50 MB API pública) y descarga (`max_download_mb`), nombres saneados |
 | URI de QR (método `qr`) | secreto de 256 bits en la URL, single-use, TTL, sólo LAN |
 | Backups | `backups/<ts>/{key.token,secrets.json}` con 0600 en `--force`/`logout` |
+| Mini app | Código de 4 dígitos hasheado, TTL 10 min, 5 intentos; `miniapp.json` solo guarda `available`/URL; el puerto se abre solo tras `setup-app` |
+| HTTPS automático | Cuenta, clave y certificado ACME se guardan con 0600; `--https` implica aceptar los términos de Let's Encrypt; HTTP-01 requiere el puerto 80 accesible |
+| Auto-inicialización Telegram | `initData` se valida con HMAC-SHA-256 y el token del bot; solo el owner; `auth_date` dentro de 1 h; nunca se registra el `initData` |
+| Formularios web | `/responses/*` exige token 256 bits; markdown/HTML escapados; assets con `asset://`, `http(s)` o `/form/...`; archivos con nombre saneado y tope de MB |
 
 Lo que **no** cubre el producto: malware con tu sesión de usuario (podría leer
 `key.token` si no está cifrado), teléfono comprometido, servidores de Telegram, y
@@ -209,6 +270,12 @@ LAN hostil (el método `qr` usa HTTP en LAN: úsalo sólo en redes de confianza;
 | Reinicio con asks abiertos | Se restauran desde `state.json`; si expiraron se cancelan |
 | Consola cp1252 | Escritura tolerante + QR ASCII; nunca `UnicodeEncodeError` |
 | Sin Pillow/PyYAML/cryptography | Degradación avisada, funcionalidad principal intacta |
+| Mini app no verificada | `app.available:false`; `webform` falla con salida clara y pista `tgc setup-app` |
+| Puerto web ocupado o IPv6 ausente | `setup-app` falla con mensaje; no tumba el daemon ni el polling |
+| Mini app reiniciada | Se vuelve a abrir el servidor con la misma config; los formularios y respuestas viven en disco |
+| Formulario agotado/cancelado | `state.json` en `completed`/`cancelled`; `tgc webform --id` reinicia el ciclo conservando respuestas |
+| Puertos 80/8787 bloqueados por firewall | `--https` falla en HTTP-01 (`timeout during connect`) o el enlace no es accesible desde internet; `warnings` y el error indican permitir TCP 80/8787 y revisar reglas *Block* de Python |
+| Certificado ACME por vencer | El daemon lo renueva al arrancar y cada 12 h cuando quedan <=20 días; si falla, conserva el vigente y avisa |
 
 ## 8. Puntos de extensión
 
